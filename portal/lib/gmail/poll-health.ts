@@ -27,7 +27,19 @@
  *      and mail sitting unhandled past {@link QUEUE_STALL_MS} alerts — once,
  *      then at most once per {@link RE_ALERT_MS} while the same thing is wrong.
  *      This is the check that would have caught the outage on day one.
+ *
+ * Two corollaries, learned from getting rule 3 wrong for four days:
+ *
+ *   - **A stall is measured from first sighting, not from receipt.** See
+ *     {@link reconcileQueue}. Mail that arrives while nothing is polling is
+ *     already hours old when it is first seen, and a receipt-based age called
+ *     that a stall on the very poll that handled it.
+ *   - **A deadline over a run must outlast the run.** See
+ *     {@link DISPATCH_GRACE_MS}. A dispatch deadline shorter than the agent's
+ *     own hard timeout re-dispatches live runs instead of dead ones.
  */
+
+import { DEFAULT_AGENT_TIMEOUT_MS } from "@caddie/harness";
 
 // ── Deadlines ─────────────────────────────────────────────────────────
 
@@ -35,11 +47,34 @@
 export const FETCH_TIMEOUT_MS = 30_000;
 
 /**
+ * Grace added to the agent's own hard timeout to get the dispatch deadline.
+ *
+ * The deadline must *outlast* the run it awaits. When it is shorter, every run
+ * that overruns it is still alive when the dispatcher gives up: the claim is
+ * released, the next tick re-dispatches the same message, and the agent
+ * answers it a second time. On 2026-11-28 a 15-minute deadline over a
+ * 30-minute run budget turned one inbound email into three runs and ~7.3M
+ * tokens, and then quarantined it and reported it as never answered — when it
+ * had in fact been handled twice. The claim in Redis cannot help here: the
+ * timeout path releases it deliberately, so retrying a dead run works and
+ * retrying a live one duplicates it.
+ */
+export const DISPATCH_GRACE_MS = 2 * 60_000;
+
+/**
  * One message's dispatch — which awaits the whole agent run, so this is
  * generous by necessity. It is a backstop against a hang, not a performance
- * budget: a run that legitimately takes this long has other problems.
+ * budget: by the time it fires the runtime has already killed the run, so a
+ * timeout here means the run is genuinely gone and the message is safe to
+ * retry.
+ *
+ * Derived from the runtime's own budget rather than written down a second
+ * time, because the two disagreeing is the whole bug. An install that raises
+ * `options.timeoutMs` in `agent.json` above the runtime default must raise it
+ * here too: {@link DISPATCH_GRACE_MS} is grace, not headroom for a different
+ * budget.
  */
-export const DISPATCH_TIMEOUT_MS = 15 * 60_000;
+export const DISPATCH_TIMEOUT_MS = DEFAULT_AGENT_TIMEOUT_MS + DISPATCH_GRACE_MS;
 
 /**
  * How long a poll may go without finishing a step before it is abandoned and
@@ -48,7 +83,11 @@ export const DISPATCH_TIMEOUT_MS = 15 * 60_000;
  */
 export const NO_PROGRESS_MS = DISPATCH_TIMEOUT_MS + 5 * 60_000;
 
-/** How old the oldest unhandled message may get before inbound counts as stalled. */
+/**
+ * How long the oldest unhandled message may sit undispatched before inbound
+ * counts as stalled. Measured from when the poller first saw the message, not
+ * from when it was received — see {@link reconcileQueue}.
+ */
 export const QUEUE_STALL_MS = 15 * 60_000;
 
 /** Dispatch attempts for one message before it is quarantined rather than retried forever. */
@@ -117,10 +156,24 @@ export interface PollerStatus {
   abandonedPolls: number;
   /** Messages given up on after {@link MAX_DISPATCH_ATTEMPTS}. */
   quarantined: number;
-  /** Unread messages seen in the queue on the last poll. */
+  /**
+   * Unread messages left in the queue after the last poll's dispatch loop —
+   * the queue as it stands, not as it was found. A message picked up and
+   * handled within the poll is not in this count.
+   */
   queueDepth?: number;
-  /** Epoch ms of the oldest unhandled message in the queue. */
+  /**
+   * Epoch ms the oldest still-queued message was first *seen* undispatched.
+   * Not its receipt time: see {@link reconcileQueue}.
+   */
   oldestQueuedAt?: number;
+  /**
+   * Epoch ms the oldest still-queued message was received (Gmail
+   * `internalDate`). Diagnostic only, never an input to stall detection:
+   * receipt-to-pickup lag is worth seeing in an alert — it is how you notice
+   * that nothing polled overnight — but it is not itself a stall.
+   */
+  oldestReceivedAt?: number;
 }
 
 /** A fresh status for a poller that is configured but hasn't polled yet. */
@@ -142,6 +195,65 @@ export function isPollStuck(status: PollerStatus, now: number): boolean {
   if (status.lastPollStartedAt === undefined) return false;
   const since = status.lastProgressAt ?? status.lastPollStartedAt;
   return now - since > NO_PROGRESS_MS;
+}
+
+// ── Queue bookkeeping ─────────────────────────────────────────────────
+
+/** The part of a queued message this module needs. */
+export interface QueuedMessage {
+  id: string;
+  /** Gmail `internalDate` — when the message was received, as epoch ms. */
+  receivedAt?: number;
+}
+
+/** The queue fields of {@link PollerStatus}, as {@link reconcileQueue} computes them. */
+export interface QueueSnapshot {
+  queueDepth: number;
+  oldestQueuedAt?: number;
+  oldestReceivedAt?: number;
+}
+
+/**
+ * Compute the queue fields for the queue as it stands *now*, age-stamping
+ * anything newly seen and forgetting anything that has left.
+ *
+ * Age is measured from first sighting because receipt age answers the wrong
+ * question. Mail that lands while nothing is polling — overnight, or across a
+ * restart — is already hours old the instant it is first seen, so a
+ * receipt-based age trips {@link QUEUE_STALL_MS} on the very poll that handles
+ * it correctly. That produced a daily false "inbound email is not reaching the
+ * agent" alert, each one followed ~25 seconds later by a recovery note, off
+ * the back of a single punctual overnight message. A stall means "seen, and
+ * still not dispatched", which is what this measures; the receipt time is kept
+ * as {@link PollerStatus.oldestReceivedAt} so the lag stays visible without
+ * being alarming.
+ *
+ * The caller owns `firstSeenAt` and it is mutated in place: entries are added
+ * for ids not seen before and dropped for ids no longer queued, so a message
+ * that leaves the queue and returns is timed from when it returned.
+ */
+export function reconcileQueue(
+  firstSeenAt: Map<string, number>,
+  queued: QueuedMessage[],
+  now: number,
+): QueueSnapshot {
+  const ids = new Set(queued.map((m) => m.id));
+  for (const id of [...firstSeenAt.keys()]) {
+    if (!ids.has(id)) firstSeenAt.delete(id);
+  }
+  for (const msg of queued) {
+    if (!firstSeenAt.has(msg.id)) firstSeenAt.set(msg.id, now);
+  }
+
+  if (queued.length === 0) return { queueDepth: 0 };
+  const received = queued
+    .map((m) => m.receivedAt)
+    .filter((d): d is number => typeof d === "number" && d > 0);
+  return {
+    queueDepth: queued.length,
+    oldestQueuedAt: Math.min(...queued.map((m) => firstSeenAt.get(m.id) ?? now)),
+    oldestReceivedAt: received.length > 0 ? Math.min(...received) : undefined,
+  };
 }
 
 // ── Stall detection ───────────────────────────────────────────────────
@@ -169,8 +281,11 @@ export interface Stall {
 export function detectStall(status: PollerStatus, now: number): Stall | null {
   if (!status.enabled) return null;
 
-  // Mail is sitting in the mailbox unhandled. This is the symptom that matters
-  // regardless of which mechanism caused it, so it is checked first.
+  // Mail has been seen and is still sitting unhandled. This is the symptom that
+  // matters regardless of which mechanism caused it, so it is checked first.
+  // `oldestQueuedAt` is a first-sighting stamp, so this cannot fire for mail
+  // that was merely old on arrival — only for mail the poller is failing to
+  // dispatch. See reconcileQueue.
   if (status.oldestQueuedAt !== undefined && status.queueDepth) {
     const age = now - status.oldestQueuedAt;
     if (age > QUEUE_STALL_MS) {
@@ -178,7 +293,8 @@ export function detectStall(status: PollerStatus, now: number): Stall | null {
         kind: "queue-backlog",
         detail:
           `${status.queueDepth} unread message(s) in the inbox queue; the oldest has been ` +
-          `waiting ${Math.round(age / 60_000)} minutes. Inbound email is not being dispatched.`,
+          `undispatched for ${Math.round(age / 60_000)} minutes since it was first seen. ` +
+          `Inbound email is not being dispatched.`,
         signature: "queue-backlog",
       };
     }
@@ -229,6 +345,9 @@ export function formatStallAlert(agent: string, stall: Stall, status: PollerStat
     `Last successful dispatch: ${stamp(status.lastDispatchAt)}`,
     `Last clean poll: ${stamp(status.lastPollCompletedAt)}`,
   ];
+  if (status.oldestReceivedAt !== undefined) {
+    lines.push(`Oldest queued message was received: ${stamp(status.oldestReceivedAt)}`);
+  }
   if (status.abandonedPolls > 0) lines.push(`Polls abandoned for lack of progress: ${status.abandonedPolls}`);
   if (status.quarantined > 0) lines.push(`Messages quarantined after repeated failures: ${status.quarantined}`);
   lines.push(

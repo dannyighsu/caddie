@@ -13,6 +13,11 @@
  * redelivered. Messages are dispatched oldest first, so a backlog on one thread
  * reaches the agent in the order it was sent.
  *
+ * The queue is snapshotted both before and after the dispatch loop, so the
+ * stall check at the end of a poll sees the queue as it is rather than as it
+ * was found. Reporting the pre-dispatch queue was a daily false alarm about
+ * mail the poll had just delivered.
+ *
  * Every await here has a deadline and the loop reports on itself — see
  * ./poll-health for why, and for the outage that put it there. The short
  * version: a single await that never settled held the `syncing` latch up
@@ -36,6 +41,7 @@ import {
   initialStatus,
   isPollStuck,
   detectStall,
+  reconcileQueue,
   shouldAlert,
   formatStallAlert,
   formatRecoveryAlert,
@@ -45,6 +51,7 @@ import {
   DISPATCH_TIMEOUT_MS,
   MAX_DISPATCH_ATTEMPTS,
   type PollerStatus,
+  type QueuedMessage,
   type AlertState,
   type Stall,
 } from "./poll-health";
@@ -66,6 +73,13 @@ let status: PollerStatus = initialStatus(false, Date.now());
 let alertState: AlertState = {};
 /** Consecutive dispatch failures per Gmail message id, for the quarantine rule. */
 const attempts = new Map<string, number>();
+/**
+ * Epoch ms each currently-queued message was first seen undispatched. Queue age
+ * — and therefore the stall alert — is measured from here rather than from the
+ * message's own receipt time; {@link reconcileQueue} explains why, and owns the
+ * bookkeeping.
+ */
+const firstSeenAt = new Map<string, number>();
 
 /** A snapshot of inbound polling liveness, for the health check and the portal. */
 export function pollerStatus(): PollerStatus {
@@ -145,18 +159,22 @@ async function pollOnce(): Promise<void> {
     }
     inbound.sort((a, b) => Number(a.internalDate ?? 0) - Number(b.internalDate ?? 0));
 
-    if (myGen === generation) {
-      status.queueDepth = inbound.length;
-      status.oldestQueuedAt = inbound.length > 0 ? Number(inbound[0].internalDate ?? 0) || undefined : undefined;
-    }
+    // The queue as found, so a poll that is abandoned or throws mid-loop still
+    // leaves a truthful snapshot behind.
+    if (myGen === generation) applyQueue(inbound);
 
+    const stillQueued: GmailInbound[] = [];
     for (const msg of inbound) {
       if (myGen !== generation) return; // abandoned mid-loop; the new poll owns the queue
-      await handleOne(msg);
+      if (!(await handleOne(msg))) stillQueued.push(msg);
       progress();
     }
 
     if (myGen === generation) {
+      // And again, with what is actually left. Without this second pass the
+      // stall check below runs against the pre-dispatch queue and reports mail
+      // this poll just delivered as a backlog — the false alarm this replaces.
+      applyQueue(stillQueued);
       status.lastPollCompletedAt = Date.now();
       status.consecutivePollErrors = 0;
       status.lastPollError = undefined;
@@ -176,8 +194,27 @@ async function pollOnce(): Promise<void> {
   await reportStallOrRecovery();
 }
 
-/** Claim, dispatch and de-queue a single message. Never throws. */
-async function handleOne(msg: GmailInbound): Promise<void> {
+/** The queued messages, as {@link reconcileQueue} wants them. */
+function queueView(msgs: GmailInbound[]): QueuedMessage[] {
+  return msgs.map((m) => ({ id: m.id, receivedAt: Number(m.internalDate ?? 0) || undefined }));
+}
+
+/** Fold the current queue into `status`, age-stamping anything newly seen. */
+function applyQueue(queued: GmailInbound[]): void {
+  const snapshot = reconcileQueue(firstSeenAt, queueView(queued), Date.now());
+  status.queueDepth = snapshot.queueDepth;
+  status.oldestQueuedAt = snapshot.oldestQueuedAt;
+  status.oldestReceivedAt = snapshot.oldestReceivedAt;
+}
+
+/**
+ * Claim, dispatch and de-queue a single message. Never throws.
+ *
+ * Returns true when the message is off the queue — handled, quarantined, or
+ * already handled elsewhere — and false when it is still queued for a later
+ * tick, so the caller can report the queue as it now stands.
+ */
+async function handleOne(msg: GmailInbound): Promise<boolean> {
   if (!(await claimInboundMessage(msg.id))) {
     console.log(
       `[Gmail Poller] Skipping ${msg.id} (thread ${msg.threadId}): already handled, marking read`,
@@ -185,7 +222,7 @@ async function handleOne(msg: GmailInbound): Promise<void> {
     await markMessageRead(msg.id).catch((err) =>
       console.error(`[Gmail Poller] Failed to mark handled message ${msg.id} read:`, err),
     );
-    return;
+    return true;
   }
 
   try {
@@ -212,7 +249,7 @@ async function handleOne(msg: GmailInbound): Promise<void> {
       await releaseInboundMessage(msg.id).catch((e) =>
         console.error(`[Gmail Poller] Failed to release ${msg.id}:`, e),
       );
-      return;
+      return false;
     }
 
     // Out of attempts. Retrying forever is what made this invisible: the queue
@@ -234,7 +271,7 @@ async function handleOne(msg: GmailInbound): Promise<void> {
         `The mail is still in the mailbox (now marked read) — it was never answered.`,
       signature: `quarantined:${errorSignature(detail)}`,
     });
-    return;
+    return true;
   }
 
   // De-queue this message and only this message. Clearing UNREAD across
@@ -245,6 +282,7 @@ async function handleOne(msg: GmailInbound): Promise<void> {
   await markMessageRead(msg.id).catch((err) =>
     console.error(`[Gmail Poller] Failed to mark ${msg.id} read:`, err),
   );
+  return true;
 }
 
 // ── Alerting ──────────────────────────────────────────────────────────
