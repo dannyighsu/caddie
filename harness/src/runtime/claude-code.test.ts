@@ -25,6 +25,21 @@ describe("ClaudeCodeRuntime", () => {
     });
   });
 
+  describe("runTimeoutMs", () => {
+    const rt = new ClaudeCodeRuntime({ timeoutMs: 1000 });
+    const runTimeoutMs = (rt as any).runTimeoutMs.bind(rt);
+
+    it("uses the configured default when the run doesn't ask for one", () => {
+      expect(runTimeoutMs({ prompt: "x", maxTurns: 5, workingDirectory: "/tmp" })).toBe(1000);
+    });
+
+    it("lets a run raise its own ceiling above the configured default", () => {
+      expect(
+        runTimeoutMs({ prompt: "x", maxTurns: 5, workingDirectory: "/tmp", timeoutMs: 7_200_000 })
+      ).toBe(7_200_000);
+    });
+  });
+
   describe("buildArgs", () => {
     const rt = new ClaudeCodeRuntime({ model: "opus" });
     const buildArgs = (rt as any).buildArgs.bind(rt);
@@ -201,6 +216,30 @@ describe("ClaudeCodeRuntime", () => {
       expect(env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS).toBe(
         String(DEFAULT_TIMEOUT_MS)
       );
+    });
+
+    it("tracks a per-run timeout in CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", () => {
+      // The runtime is constructed once per process and shared by runs with
+      // different ceilings, so a long run's background tasks must not be
+      // reaped at the construction-time default.
+      const env = buildEnv({
+        prompt: "test",
+        maxTurns: 100,
+        workingDirectory: "/tmp",
+        timeoutMs: 7_200_000,
+      });
+      expect(env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS).toBe("7200000");
+    });
+
+    it("keeps an explicit bgWaitCeilingMs even when the run has its own timeout", () => {
+      const explicit = new ClaudeCodeRuntime({ bgWaitCeilingMs: 0 });
+      const env = (explicit as any).buildEnv({
+        prompt: "test",
+        maxTurns: 100,
+        workingDirectory: "/tmp",
+        timeoutMs: 7_200_000,
+      });
+      expect(env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS).toBe("0");
     });
 
     it("leaves PATH alone when the agent venv hasn't been built", () => {

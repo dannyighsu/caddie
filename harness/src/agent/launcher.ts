@@ -357,6 +357,7 @@ export function createLauncher(runtime: AgentRuntime, config: LauncherConfig) {
       capabilities: resolveProfileCapabilities(baseAgent.capabilities, profile),
       resolvers: profile?.resolvers ?? baseAgent.resolvers,
       maxTurns: profile?.maxTurns ?? baseAgent.maxTurns,
+      timeoutMs: profile?.timeoutMs ?? baseAgent.timeoutMs,
       enableChrome: profile?.enableChrome ?? baseAgent.enableChrome,
       configFiles: { ...baseAgent.configFiles, ...profile?.configFiles },
     };
@@ -626,6 +627,7 @@ export function createLauncher(runtime: AgentRuntime, config: LauncherConfig) {
         prompt: fullPrompt,
         outputSchema: agent.outputSchema,
         maxTurns: agent.maxTurns ?? DEFAULT_MAX_TURNS,
+        timeoutMs: agent.timeoutMs,
         workingDirectory,
         sessionId: input.sessionId,
         mcpServers,

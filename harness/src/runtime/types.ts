@@ -19,6 +19,13 @@ export interface AgentRuntimeInput {
   outputSchema?: Record<string, unknown>;
   /** Maximum agent loop iterations before forced termination. */
   maxTurns: number;
+  /**
+   * Wall-clock ceiling in ms for this run. Omit to use the runtime's own
+   * default. This is a hard kill, not a graceful wind-down: a run that hits it
+   * dies mid-turn with no reply sent and no state written, so it has to be at
+   * least as long as the slowest work the agent is asked to do inline.
+   */
+  timeoutMs?: number;
   /** The directory the agent operates in. */
   workingDirectory: string;
   /** If provided, resume a previous session instead of starting a new one. */
