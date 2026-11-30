@@ -7,6 +7,11 @@
  * shape of the 2026-11-20 outage, and before the deadline existed it stopped
  * inbound email for five days without throwing anything.
  *
+ * The cases after it are the three ways the fix for that outage then cried
+ * wolf: a queue snapshot taken before the dispatch loop and read after it, an
+ * age measured from receipt rather than from first sighting, and a dispatch
+ * deadline shorter than the run it awaits.
+ *
  * Run: node --test --experimental-strip-types lib/gmail/poll-health.test.ts
  * (also wired as `pnpm test` in package.json)
  */
@@ -19,6 +24,7 @@ import {
   initialStatus,
   isPollStuck,
   detectStall,
+  reconcileQueue,
   shouldAlert,
   formatStallAlert,
   describePollerHealth,
@@ -26,8 +32,10 @@ import {
   NO_PROGRESS_MS,
   QUEUE_STALL_MS,
   RE_ALERT_MS,
+  DISPATCH_TIMEOUT_MS,
   type PollerStatus,
 } from "./poll-health.ts";
+import { DEFAULT_AGENT_TIMEOUT_MS } from "@caddie/harness";
 
 const T0 = Date.UTC(2026, 10, 20, 19, 14, 0); // the last good dispatch
 const MIN = 60_000;
@@ -122,6 +130,92 @@ test("one failed poll is noise; three in a row is news", () => {
 test("a disabled poller never alerts", () => {
   const s = { ...initialStatus(false, T0), queueDepth: 9, oldestQueuedAt: T0 };
   assert.equal(detectStall(s, T0 + 10 * QUEUE_STALL_MS), null);
+});
+
+// --- deadline invariants ---
+
+test("the dispatch deadline outlasts the run it awaits", () => {
+  // Shorter, and the dispatcher releases the claim on a run that is still
+  // going: the next tick re-dispatches it and the agent answers twice. This is
+  // the 2026-11-28 duplicate-dispatch bug, as an invariant.
+  assert.ok(DISPATCH_TIMEOUT_MS > DEFAULT_AGENT_TIMEOUT_MS);
+  // ...and the no-progress bound outlasts the dispatch deadline, or a slow but
+  // healthy dispatch would be abandoned mid-run.
+  assert.ok(NO_PROGRESS_MS > DISPATCH_TIMEOUT_MS);
+});
+
+// --- reconcileQueue ---
+
+const RECEIVED_OVERNIGHT = T0 - 10 * 60 * MIN; // landed ~10.5h before anything polled
+
+test("mail that was old on arrival is not a stall on the poll that first sees it", () => {
+  // The daily false alarm: one punctual overnight message, picked up on the
+  // first poll after it landed, reported as a ten-hour backlog.
+  const seen = new Map<string, number>();
+  const q = reconcileQueue(seen, [{ id: "dmarc", receivedAt: RECEIVED_OVERNIGHT }], T0);
+  assert.equal(q.queueDepth, 1);
+  assert.equal(q.oldestQueuedAt, T0);
+  assert.equal(detectStall(status({ ...q }), T0 + 2 * MIN), null);
+});
+
+test("the receipt time is still reported, so an overnight pickup lag stays visible", () => {
+  const q = reconcileQueue(new Map(), [{ id: "dmarc", receivedAt: RECEIVED_OVERNIGHT }], T0);
+  assert.equal(q.oldestReceivedAt, RECEIVED_OVERNIGHT);
+  const backlog = { kind: "queue-backlog" as const, detail: "1 unread", signature: "queue-backlog" };
+  const body = formatStallAlert("the agent", backlog, status({ ...q, lastDispatchAt: T0 }));
+  assert.ok(body.includes(`Oldest queued message was received: ${new Date(RECEIVED_OVERNIGHT).toISOString()}`));
+});
+
+test("a message seen and still undispatched past the window is a stall", () => {
+  const seen = new Map<string, number>();
+  reconcileQueue(seen, [{ id: "m1", receivedAt: T0 }], T0);
+  // Two more polls, each finding it still queued: the stamp must not be reset.
+  const q = reconcileQueue(seen, [{ id: "m1", receivedAt: T0 }], T0 + QUEUE_STALL_MS + MIN);
+  assert.equal(q.oldestQueuedAt, T0);
+  const stalled = detectStall(status({ ...q }), T0 + QUEUE_STALL_MS + MIN);
+  assert.ok(stalled);
+  assert.equal(stalled.kind, "queue-backlog");
+  assert.match(stalled.detail, /since it was first seen/);
+});
+
+test("a queue emptied by the dispatch loop reports empty, not the queue it was found with", () => {
+  // The other half of the false alarm: the stall check ran against the
+  // pre-dispatch snapshot, so mail the poll had just delivered looked like
+  // a backlog. Re-reconciling with what is left is what fixes it.
+  const seen = new Map<string, number>();
+  reconcileQueue(seen, [{ id: "dmarc", receivedAt: RECEIVED_OVERNIGHT }], T0);
+  const after = reconcileQueue(seen, [], T0 + 25_000);
+  assert.deepEqual(after, { queueDepth: 0 });
+  assert.equal(seen.size, 0); // and the handled message is forgotten
+  assert.equal(detectStall(status({ ...after }), T0 + 25_000), null);
+});
+
+test("a message that leaves the queue and returns is timed from when it returned", () => {
+  const seen = new Map<string, number>();
+  reconcileQueue(seen, [{ id: "m1" }], T0);
+  reconcileQueue(seen, [], T0 + MIN);
+  const q = reconcileQueue(seen, [{ id: "m1" }], T0 + 2 * MIN);
+  assert.equal(q.oldestQueuedAt, T0 + 2 * MIN);
+});
+
+test("the oldest queued message sets the age, not the newest", () => {
+  const seen = new Map<string, number>();
+  reconcileQueue(seen, [{ id: "old", receivedAt: T0 }], T0);
+  const q = reconcileQueue(
+    seen,
+    [{ id: "old", receivedAt: T0 }, { id: "new", receivedAt: T0 + 10 * MIN }],
+    T0 + 10 * MIN,
+  );
+  assert.equal(q.queueDepth, 2);
+  assert.equal(q.oldestQueuedAt, T0);
+  assert.equal(q.oldestReceivedAt, T0);
+});
+
+test("a queue with no usable receipt dates still reports a depth and an age", () => {
+  const q = reconcileQueue(new Map(), [{ id: "m1" }, { id: "m2", receivedAt: 0 }], T0);
+  assert.equal(q.queueDepth, 2);
+  assert.equal(q.oldestQueuedAt, T0);
+  assert.equal(q.oldestReceivedAt, undefined);
 });
 
 // --- shouldAlert ---
