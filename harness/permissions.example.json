@@ -1,0 +1,89 @@
+{
+  "_doc": "EXAMPLE of the two-axis permission policy. Copy this over `permissions.json` when adopting the grant axis — this file is a template and is never read at runtime. Keyed by trust tier → grant → permission key → allowed. Trust tier answers who is asking (resolved at the channel auth gate); grant answers what the run may touch (declared by the job or profile). The effective permission is the intersection. Keys are capability names (see capabilities/) plus 'base-tools' (the built-in agent tools: Bash, Read, Write, Edit, WebFetch, ...). DEFAULT-DENY: anything not explicitly true is denied, so a new capability is off until granted here, and a tier/grant pair that isn't listed grants nothing. See docs/PERMISSIONS.md.",
+
+  "team": {
+    "_doc": "A verified team member is asking. What the run may reach still depends on its grant.",
+
+    "admin": {
+      "_doc": "Infrastructure work: OpenTofu, cloud configuration, credentials. Only reachable from a job or profile that declares grant 'admin', and only on team trust.",
+      "artifacts": true,
+      "browser": true,
+      "chrome": true,
+      "egress": true,
+      "email": true,
+      "email-team": true,
+      "google-calendar": true,
+      "google-gmail": true,
+      "introspect": true,
+      "linear": true,
+      "local-rag": true,
+      "notion": true,
+      "purge": true,
+      "reply": true,
+      "web-search": true,
+      "base-tools": true
+    },
+
+    "user": {
+      "_doc": "The default grant for every run. Everything the agent does today: run the application, edit code, push a branch, open a PR, and all of its own capabilities. No infrastructure writes — but note that base-tools is a superset (see docs/PERMISSIONS.md), so that limit is not yet enforced at the command level. Narrowing it is MAT-151.",
+      "artifacts": true,
+      "browser": true,
+      "chrome": true,
+      "egress": true,
+      "email": true,
+      "email-team": true,
+      "google-calendar": true,
+      "google-gmail": true,
+      "introspect": true,
+      "linear": true,
+      "local-rag": true,
+      "notion": true,
+      "purge": true,
+      "reply": true,
+      "web-search": true,
+      "base-tools": true
+    }
+  },
+
+  "guest": {
+    "_doc": "An unverified sender. A guest run is always clamped to the 'user' grant by resolveGrant(), so the 'admin' block below exists only to keep the grid total and must stay identical to 'user'.",
+
+    "admin": {
+      "artifacts": false,
+      "browser": false,
+      "chrome": false,
+      "egress": false,
+      "email": false,
+      "email-team": true,
+      "google-calendar": false,
+      "google-gmail": false,
+      "introspect": false,
+      "linear": false,
+      "local-rag": false,
+      "notion": false,
+      "purge": true,
+      "reply": true,
+      "web-search": false,
+      "base-tools": false
+    },
+
+    "user": {
+      "artifacts": false,
+      "browser": false,
+      "chrome": false,
+      "egress": false,
+      "email": false,
+      "email-team": true,
+      "google-calendar": false,
+      "google-gmail": false,
+      "introspect": false,
+      "linear": false,
+      "local-rag": false,
+      "notion": false,
+      "purge": true,
+      "reply": true,
+      "web-search": false,
+      "base-tools": false
+    }
+  }
+}

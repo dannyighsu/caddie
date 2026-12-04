@@ -67,3 +67,21 @@ export interface AgentRuntime {
   readonly name: string;
   execute(input: AgentRuntimeInput): Promise<AgentRuntimeOutput>;
 }
+
+/**
+ * How to build a runtime. Lives here rather than in the factory so an agent
+ * profile can name one (`AgentProfile.runtime`) without importing the factory.
+ */
+export interface RuntimeConfig {
+  /** Runtime type identifier. Defaults to "claude-code". */
+  type?: string;
+  /** Runtime-specific options. */
+  options?: Record<string, unknown>;
+}
+
+/**
+ * Builds a runtime from config. `createRuntime` is the implementation; the
+ * launcher takes one so a run whose profile names a runtime gets that one
+ * instead of the process-wide default.
+ */
+export type RuntimeFactory = (config: RuntimeConfig) => AgentRuntime;

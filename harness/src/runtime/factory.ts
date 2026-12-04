@@ -5,15 +5,10 @@
  * Extensible — add new runtime types here as they become available.
  */
 
-import type { AgentRuntime } from "./types.js";
+import type { AgentRuntime, RuntimeConfig } from "./types.js";
 import { ClaudeCodeRuntime, type ClaudeCodeRuntimeOptions } from "./claude-code.js";
 
-export interface RuntimeConfig {
-  /** Runtime type identifier. Defaults to "claude-code". */
-  type?: string;
-  /** Runtime-specific options. */
-  options?: Record<string, unknown>;
-}
+export type { RuntimeConfig } from "./types.js";
 
 /**
  * Create a runtime from configuration.

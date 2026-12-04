@@ -3,7 +3,7 @@ import { createLauncher, resolveProfileCapabilities } from "./launcher.js";
 import type { AgentRuntime, AgentRuntimeOutput } from "../runtime/types.js";
 import * as fs from "fs/promises";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
-import { filterCapabilitiesByPolicy } from "../policy/permissions.js";
+import { filterCapabilitiesByPolicy, isAllowed, resolveGrant } from "../policy/permissions.js";
 import { journalConfig, detectConfigDrift, describeConfigDrift } from "./config-journal.js";
 
 vi.mock("fs/promises");
@@ -23,6 +23,10 @@ vi.mock("../policy/permissions.js", () => ({
     kept: names,
     dropped: [],
   })),
+  // Mirrors the real clamp: an admin grant only survives on team trust.
+  resolveGrant: vi.fn((declared?: string, tier?: string) =>
+    tier === "team" ? (declared ?? "user") : "user"
+  ),
   BASE_TOOLS_KEY: "base-tools",
 }));
 vi.mock("../resolver/runner.js", () => ({
@@ -469,6 +473,7 @@ describe("createLauncher", () => {
       ["calendar", "web-search"],
       expect.anything(),
       "guest",
+      "user",
     );
   });
 
@@ -496,6 +501,7 @@ describe("createLauncher", () => {
       ["calendar"],
       expect.anything(),
       "team",
+      "user",
     );
   });
 
@@ -1077,5 +1083,172 @@ describe("config journal", () => {
 
     expect(result.success).toBe(true);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Config journal failed"));
+  });
+});
+
+describe("per-profile runtime", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockFs.mkdir.mockResolvedValue(undefined as any);
+    mockFs.lstat.mockRejectedValue(new Error("ENOENT"));
+    mockFs.symlink.mockResolvedValue(undefined);
+    mockFs.readdir.mockResolvedValue([] as any);
+  });
+
+  /** agent.json with the given profiles, plus the usual prompt files. */
+  function mockAgent(config: Record<string, unknown>) {
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      if (String(path).endsWith("agent.json")) return JSON.stringify(config);
+      if (/(PERSONA|SYSTEM)\.md$/.test(String(path))) return "persona";
+      throw new Error(`Unmocked readFile: ${path}`);
+    });
+  }
+
+  it("uses the default runtime when nothing names one", async () => {
+    mockAgent({ capabilities: [] });
+    const fallback = mockRuntime();
+    const other = mockRuntime();
+    const runtimeFor = vi.fn().mockReturnValue(other);
+
+    const launcher = createLauncher(fallback, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+      runtimeFor,
+    });
+    await launcher.launch({ identity: ID, prompt: "go" });
+
+    expect(runtimeFor).not.toHaveBeenCalled();
+    expect(fallback.execute).toHaveBeenCalled();
+    expect(other.execute).not.toHaveBeenCalled();
+  });
+
+  it("builds the runtime a profile names, and runs on that one", async () => {
+    mockAgent({
+      capabilities: [],
+      profiles: { compliant: { runtime: { type: "opencode", options: { model: "m" } } } },
+    });
+    const fallback = mockRuntime();
+    const compliant = mockRuntime();
+    const runtimeFor = vi.fn().mockReturnValue(compliant);
+
+    const launcher = createLauncher(fallback, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+      runtimeFor,
+    });
+    await launcher.launch({ identity: ID, prompt: "go", profile: "compliant" });
+
+    expect(runtimeFor).toHaveBeenCalledWith({ type: "opencode", options: { model: "m" } });
+    expect(compliant.execute).toHaveBeenCalled();
+    expect(fallback.execute).not.toHaveBeenCalled();
+  });
+
+  it("a profile's runtime overrides the agent's", async () => {
+    mockAgent({
+      capabilities: [],
+      runtime: { type: "claude-code" },
+      profiles: { compliant: { runtime: { type: "opencode" } } },
+    });
+    const runtimeFor = vi.fn().mockReturnValue(mockRuntime());
+
+    const launcher = createLauncher(mockRuntime(), {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+      runtimeFor,
+    });
+    await launcher.launch({ identity: ID, prompt: "go", profile: "compliant" });
+
+    expect(runtimeFor).toHaveBeenCalledWith({ type: "opencode" });
+  });
+
+  it("falls back to the default runtime, loudly, when no factory was supplied", async () => {
+    mockAgent({
+      capabilities: [],
+      profiles: { compliant: { runtime: { type: "opencode" } } },
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fallback = mockRuntime();
+
+    const launcher = createLauncher(fallback, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    await launcher.launch({ identity: ID, prompt: "go", profile: "compliant" });
+
+    expect(fallback.execute).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("no runtimeFor factory"));
+  });
+});
+
+describe("grant axis", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockFs.mkdir.mockResolvedValue(undefined as any);
+    mockFs.lstat.mockRejectedValue(new Error("ENOENT"));
+    mockFs.symlink.mockResolvedValue(undefined);
+    mockFs.readdir.mockResolvedValue([] as any);
+  });
+
+  function mockAgent(config: Record<string, unknown>) {
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      if (String(path).endsWith("agent.json")) return JSON.stringify(config);
+      if (/(PERSONA|SYSTEM)\.md$/.test(String(path))) return "persona";
+      throw new Error(`Unmocked readFile: ${path}`);
+    });
+  }
+
+  it("applies the policy on both axes, defaulting the grant to user", async () => {
+    mockAgent({ capabilities: ["notion"] });
+    const launcher = createLauncher(mockRuntime(), {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    await launcher.launch({ identity: ID, prompt: "go" });
+
+    expect(filterCapabilitiesByPolicy).toHaveBeenCalledWith(
+      ["notion"],
+      expect.anything(),
+      "team",
+      "user"
+    );
+    expect(isAllowed).toHaveBeenCalledWith(expect.anything(), "team", "user", "base-tools");
+  });
+
+  it("passes a profile's declared grant through on a team run", async () => {
+    mockAgent({ capabilities: ["notion"], profiles: { infra: { grant: "admin" } } });
+    const launcher = createLauncher(mockRuntime(), {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    await launcher.launch({ identity: ID, prompt: "go", profile: "infra" });
+
+    expect(resolveGrant).toHaveBeenCalledWith("admin", "team");
+    expect(filterCapabilitiesByPolicy).toHaveBeenCalledWith(
+      ["notion"],
+      expect.anything(),
+      "team",
+      "admin"
+    );
+  });
+
+  it("clamps an admin profile down to user on a guest run", async () => {
+    mockAgent({ capabilities: ["notion"], profiles: { infra: { grant: "admin" } } });
+    const launcher = createLauncher(mockRuntime(), {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    await launcher.launch({
+      identity: { ...ID, trustTier: "guest" },
+      prompt: "go",
+      profile: "infra",
+    });
+
+    expect(filterCapabilitiesByPolicy).toHaveBeenCalledWith(
+      ["notion"],
+      expect.anything(),
+      "guest",
+      "user"
+    );
+    expect(isAllowed).toHaveBeenCalledWith(expect.anything(), "guest", "user", "base-tools");
   });
 });
