@@ -26,6 +26,11 @@ export {
   DEFAULT_TIMEOUT_MS as DEFAULT_AGENT_TIMEOUT_MS,
   type ClaudeCodeRuntimeOptions,
 } from "./runtime/claude-code.js";
+export {
+  OpenCodeRuntime,
+  OpenCodePolicyError,
+  type OpenCodeRuntimeOptions,
+} from "./runtime/opencode.js";
 export { createRuntime, type RuntimeConfig } from "./runtime/factory.js";
 
 // Agent

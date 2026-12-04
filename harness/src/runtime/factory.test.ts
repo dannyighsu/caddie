@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createRuntime } from "./factory.js";
 import { ClaudeCodeRuntime, DEFAULT_TIMEOUT_MS } from "./claude-code.js";
+import { OpenCodeRuntime } from "./opencode.js";
 
 describe("createRuntime", () => {
   afterEach(() => {
@@ -61,5 +62,41 @@ describe("createRuntime", () => {
   it("falls back to the runtime default when neither is set", () => {
     const runtime = createRuntime({ type: "claude-code" });
     expect((runtime as any).timeoutMs).toBe(DEFAULT_TIMEOUT_MS);
+  });
+
+  describe("opencode", () => {
+    it("returns OpenCodeRuntime when a profile names it", () => {
+      const runtime = createRuntime({ type: "opencode" });
+      expect(runtime).toBeInstanceOf(OpenCodeRuntime);
+      expect(runtime.name).toBe("opencode");
+    });
+
+    it("passes the profile's model and provider settings through", () => {
+      const runtime = createRuntime({
+        type: "opencode",
+        options: {
+          model: "amazon-bedrock/us.anthropic.claude-sonnet-5-5",
+          smallModel: "amazon-bedrock/us.zai.glm-5.3",
+          enabledProviders: ["amazon-bedrock"],
+          provider: { "amazon-bedrock": { options: { region: "us-east-1" } } },
+        },
+      });
+      expect((runtime as any).model).toBe("amazon-bedrock/us.anthropic.claude-sonnet-5-5");
+      expect((runtime as any).smallModel).toBe("amazon-bedrock/us.zai.glm-5.3");
+      expect((runtime as any).enabledProviders).toEqual(["amazon-bedrock"]);
+      expect((runtime as any).provider).toEqual({
+        "amazon-bedrock": { options: { region: "us-east-1" } },
+      });
+    });
+
+    it("takes no model from the environment — the profile has to name one", () => {
+      // CLAUDE_MODEL is the install's default for the ordinary runtime. A
+      // compliant run must not pick up a model nobody chose for it; execute()
+      // refuses the run instead.
+      process.env.CLAUDE_MODEL = "claude-opus-5";
+      const runtime = createRuntime({ type: "opencode" });
+      expect((runtime as any).model).toBeUndefined();
+      delete process.env.CLAUDE_MODEL;
+    });
   });
 });

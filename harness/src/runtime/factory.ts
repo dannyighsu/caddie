@@ -7,6 +7,7 @@
 
 import type { AgentRuntime, RuntimeConfig } from "./types.js";
 import { ClaudeCodeRuntime, type ClaudeCodeRuntimeOptions } from "./claude-code.js";
+import { OpenCodeRuntime } from "./opencode.js";
 
 export type { RuntimeConfig } from "./types.js";
 
@@ -33,6 +34,25 @@ export function createRuntime(config: RuntimeConfig = {}): AgentRuntime {
           (process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
             ? Number(process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS)
             : undefined),
+      });
+    // Compliant mode: a provider cleared for student data, via `opencode run`.
+    // Everything the allowance rests on — the model ids, the enabled providers,
+    // the Bedrock whitelist — is named by the profile rather than defaulted
+    // here or read from the process environment, because a default that drifts
+    // is a run executing somewhere nobody chose.
+    case "opencode":
+      return new OpenCodeRuntime({
+        opencodeBinary: (config.options?.opencodeBinary as string) ?? process.env.OPENCODE_BINARY,
+        model: config.options?.model as string | undefined,
+        smallModel: config.options?.smallModel as string | undefined,
+        enabledProviders: config.options?.enabledProviders as string[] | undefined,
+        provider: config.options?.provider as Record<string, unknown> | undefined,
+        timeoutMs:
+          (config.options?.timeoutMs as number | undefined) ??
+          (process.env.HARNESS_RUN_TIMEOUT_MS
+            ? Number(process.env.HARNESS_RUN_TIMEOUT_MS)
+            : undefined),
+        configDir: config.options?.configDir as string | undefined,
       });
     default:
       console.warn(
