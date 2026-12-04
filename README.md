@@ -101,6 +101,7 @@ harness/agent/
 | `capabilities` | yes | Capability names (references JSON files in `harness/capabilities/`) |
 | `resolvers` | no | Pre-run resolver names (references files in `harness/resolvers/`) |
 | `maxTurns` | no | Max agent loop iterations. Default: 150 |
+| `timeoutMs` | no | Wall-clock ceiling for a run, in ms. Default: 1800000 (30 min), overridable for the install with the `HARNESS_RUN_TIMEOUT_MS` env var |
 | `enableChrome` | no | Enable Chrome browser automation. Can also be set via the `chrome` capability |
 | `outputSchema` | no | JSON Schema for structured output. Omit for free-form mode |
 | `configFiles` | no | Workspace files injected into the run context, as `{ name: path }` |
@@ -117,8 +118,24 @@ and how long it may run.
 | `addCapabilities` | Capability names added to the agent's base set |
 | `removeCapabilities` | Capability names removed from it (applied before adds) |
 | `skills` | Skill directory names this run may use. Omit for all of them |
-| `resolvers` · `maxTurns` · `enableChrome` | Replace the agent's value |
+| `resolvers` · `maxTurns` · `enableChrome` · `timeoutMs` | Replace the agent's value |
 | `configFiles` | Merged over the agent's |
+
+A run has two independent ceilings, and work stops at whichever comes first:
+`maxTurns` (agent loop iterations) and `timeoutMs` (wall clock). The wall-clock
+one is a hard kill — the run dies mid-turn, so nothing is replied and no state
+is written — which makes it the one to raise when a run does long inline work.
+Prefer raising it **per profile** rather than on the agent: the scheduler takes
+its active-run lock per profile, so a long-running profile gets its own lane
+instead of holding up every other job for the duration.
+
+```json
+{
+  "profiles": {
+    "long": { "maxTurns": 300, "timeoutMs": 7200000 }
+  }
+}
+```
 
 Capabilities are **adjusted, not replaced**. A profile that replaced the list
 could silently drop something every run depends on — `reply` being the

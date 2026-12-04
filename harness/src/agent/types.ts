@@ -70,6 +70,16 @@ export interface AgentConfig {
   outputSchema?: Record<string, unknown>;
   /** Maximum agent loop iterations. Defaults to 150 (DEFAULT_MAX_TURNS). */
   maxTurns?: number;
+  /**
+   * Wall-clock ceiling in ms for a run. Defaults to the runtime's own default
+   * (30 minutes). A run is killed hard at this ceiling — mid-turn, with no
+   * reply sent and no state written — so it has to cover the slowest work the
+   * agent does inline. Raise it per profile rather than globally where only
+   * some runs are long: the scheduler's active-run lock is per profile, so a
+   * long-running profile also gets its own lane instead of blocking every
+   * other job behind it.
+   */
+  timeoutMs?: number;
   /** Whether this agent needs Chrome browser automation. */
   enableChrome?: boolean;
   /** Config files to read and inject as context variables. Maps var name to workspace-relative path. */
@@ -113,6 +123,8 @@ export interface AgentProfile {
   resolvers?: string[];
   /** Replaces the agent's turn ceiling. */
   maxTurns?: number;
+  /** Replaces the agent's wall-clock ceiling (ms). */
+  timeoutMs?: number;
   /** Replaces the agent's Chrome setting. */
   enableChrome?: boolean;
   /** Profile-specific config files, merged over the agent's. */

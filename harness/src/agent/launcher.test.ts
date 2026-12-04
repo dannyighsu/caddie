@@ -436,6 +436,33 @@ describe("createLauncher", () => {
     );
   });
 
+  it("passes a profile's timeoutMs to the runtime, and nothing when unset", async () => {
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      if (String(path).endsWith("agent.json")) {
+        return JSON.stringify({
+          ...baseAgentConfig,
+          profiles: { long: { timeoutMs: 7_200_000 } },
+        });
+      }
+      if (/(PERSONA|SYSTEM)\.md$/.test(String(path))) {
+        return "persona";
+      }
+      throw new Error(`Unmocked: ${path}`);
+    });
+
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+
+    await launcher.launch({ identity: ID, prompt: "go", profile: "long" });
+    expect((runtime.execute as any).mock.calls[0][0].timeoutMs).toBe(7_200_000);
+
+    await launcher.launch({ identity: ID, prompt: "go" });
+    expect((runtime.execute as any).mock.calls[1][0].timeoutMs).toBeUndefined();
+  });
+
   it("uses default maxTurns when not specified", async () => {
     const runtime = mockRuntime();
     const launcher = createLauncher(runtime, {

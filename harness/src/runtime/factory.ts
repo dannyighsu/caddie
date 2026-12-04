@@ -23,7 +23,11 @@ export function createRuntime(config: RuntimeConfig = {}): AgentRuntime {
         claudeBinary: (config.options?.claudeBinary as string) ?? process.env.CLAUDE_BINARY,
         model: (config.options?.model as string) ?? process.env.CLAUDE_MODEL,
         effort: (config.options?.effort as string) ?? process.env.CLAUDE_EFFORT,
-        timeoutMs: config.options?.timeoutMs as number | undefined,
+        timeoutMs:
+          (config.options?.timeoutMs as number | undefined) ??
+          (process.env.HARNESS_RUN_TIMEOUT_MS
+            ? Number(process.env.HARNESS_RUN_TIMEOUT_MS)
+            : undefined),
         bgWaitCeilingMs:
           (config.options?.bgWaitCeilingMs as number | undefined) ??
           (process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS

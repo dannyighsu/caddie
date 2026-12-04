@@ -83,14 +83,19 @@ export interface ClaudeCodeRuntimeOptions {
    * level, Claude Code falls back to the highest supported level at or below it.
    */
   effort?: string;
-  /** Timeout in ms. Defaults to 10 minutes. */
+  /**
+   * Default wall-clock ceiling in ms for a run. Defaults to
+   * `DEFAULT_TIMEOUT_MS` (30 minutes). A per-run `timeoutMs` on the execute
+   * input overrides it, which is how a profile gets a longer ceiling than the
+   * install's default.
+   */
   timeoutMs?: number;
   /**
    * How long (ms) the CLI waits in print mode for still-running background
    * Bash tasks to finish before terminating them. Maps to the CLI's
    * CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS env var. `0` waits indefinitely.
-   * Defaults to `timeoutMs`, so background tasks get the full process budget
-   * instead of the CLI's built-in 600s ceiling.
+   * Defaults to the run's effective timeout, so background tasks get the full
+   * process budget instead of the CLI's built-in 600s ceiling.
    */
   bgWaitCeilingMs?: number;
 }
@@ -101,14 +106,22 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   private model?: string;
   private effort?: string;
   private timeoutMs: number;
-  private bgWaitCeilingMs: number;
+  private bgWaitCeilingMs?: number;
 
   constructor(options: ClaudeCodeRuntimeOptions = {}) {
     this.binary = options.claudeBinary ?? "claude";
     this.model = options.model;
     this.effort = options.effort;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.bgWaitCeilingMs = options.bgWaitCeilingMs ?? this.timeoutMs;
+    // Left undefined when not configured so it can track the *run's* timeout
+    // rather than the construction-time default — the runtime is built once per
+    // process and shared by runs with different ceilings.
+    this.bgWaitCeilingMs = options.bgWaitCeilingMs;
+  }
+
+  /** This run's wall-clock ceiling: the per-run value if given, else the configured default. */
+  private runTimeoutMs(input: AgentRuntimeInput): number {
+    return input.timeoutMs ?? this.timeoutMs;
   }
 
   async execute(input: AgentRuntimeInput): Promise<AgentRuntimeOutput> {
@@ -132,7 +145,12 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       }
 
       const env = this.buildEnv(input);
-      const stdout = await this.spawn(args, input.workingDirectory, env);
+      const stdout = await this.spawn(
+        args,
+        input.workingDirectory,
+        env,
+        this.runTimeoutMs(input)
+      );
       return this.parseOutput(stdout);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -209,7 +227,9 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       ...agentToolsPath(input.harnessRoot, input.additionalEnv?.PATH),
       // Let background Bash tasks run for the full process budget instead of
       // the CLI's built-in 600s ceiling before print mode terminates them.
-      CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(this.bgWaitCeilingMs),
+      CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(
+        this.bgWaitCeilingMs ?? this.runTimeoutMs(input)
+      ),
       HARNESS_MAX_TURNS: String(input.maxTurns),
       HARNESS_ROOT: input.harnessRoot ?? "",
       // Timestamp used by turn-limit-warning hook to count only turns from
@@ -218,7 +238,12 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     };
   }
 
-  private spawn(args: string[], cwd: string, additionalEnv?: Record<string, string>): Promise<string> {
+  private spawn(
+    args: string[],
+    cwd: string,
+    additionalEnv: Record<string, string> | undefined,
+    timeoutMs: number
+  ): Promise<string> {
     // Log the command being run (redact prompt content for brevity)
     const logArgs = args.map((a, i) =>
       args[i - 1] === "-p" && a.length > 100 ? `"${a.substring(0, 100)}..."` : a
@@ -259,8 +284,8 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       // Timeout
       const timer = setTimeout(() => {
         proc.kill();
-        settle(reject, new Error(`claude process timed out after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
+        settle(reject, new Error(`claude process timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
       proc.on("close", (code) => {
         clearTimeout(timer);
