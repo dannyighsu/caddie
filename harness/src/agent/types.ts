@@ -8,6 +8,7 @@
  */
 
 import type { TriggerContext } from "../trigger/types.js";
+import type { RuntimeConfig } from "../runtime/types.js";
 
 /**
  * Trust tier for an agent run. The permission policy (harness/permissions.json)
@@ -19,6 +20,29 @@ import type { TriggerContext } from "../trigger/types.js";
  * sender's identity — never from message content.
  */
 export type TrustTier = "team" | "guest";
+
+/**
+ * What a run may *touch*, as opposed to who is asking for it. The second
+ * permission axis, orthogonal to TrustTier: the policy grid is
+ * tier -> grant -> key, and the effective permission is the intersection.
+ *
+ * - `user` — run the application, edit code, push a branch, open a PR. No
+ *   infrastructure writes. The default for every run.
+ * - `admin` — infrastructure work: OpenTofu, cloud configuration, credentials.
+ *
+ * Deliberately not folded into TrustTier. Trust answers "who is asking", and is
+ * resolved at the channel auth gate from the sender's identity; a grant answers
+ * "what may this run reach", and is declared by the job or profile being run.
+ * Overloading one enum would make a run admin-privileged merely because the
+ * sender happened to be a team member.
+ *
+ * Resolved by `resolveGrant()`, which clamps anything but `team` trust down to
+ * `user`, so a guest-trust run can never carry an admin grant.
+ */
+export type Grant = "admin" | "user";
+
+/** The grant a run gets when neither its profile nor the agent names one. */
+export const DEFAULT_GRANT: Grant = "user";
 
 /**
  * The origin identity of a run. Trust and "who" travel together as one object
@@ -51,6 +75,18 @@ export interface AgentConfig {
   /** Config files to read and inject as context variables. Maps var name to workspace-relative path. */
   configFiles?: Record<string, string>;
   /**
+   * Which agent runtime (harness) to execute on. Omit for the launcher's
+   * default runtime. A profile can override it — that is how "compliant mode"
+   * selects a runtime whose model provider is cleared for the data the run will
+   * see, rather than the process-wide default.
+   */
+  runtime?: RuntimeConfig;
+  /**
+   * What runs of this agent may touch, when the profile doesn't say. Omit for
+   * DEFAULT_GRANT (`user`).
+   */
+  grant?: Grant;
+  /**
    * Named run variants of this same agent. A profile keeps the agent's identity
    * and persona and varies only what it can reach and how long it may run.
    *
@@ -81,6 +117,19 @@ export interface AgentProfile {
   enableChrome?: boolean;
   /** Profile-specific config files, merged over the agent's. */
   configFiles?: Record<string, string>;
+  /**
+   * Replaces the agent's runtime for runs on this profile. The reason profiles
+   * exist for this at all: a compliant run needs a different harness and model
+   * endpoint from an ordinary one, and that is a property of the run, not of the
+   * install.
+   */
+  runtime?: RuntimeConfig;
+  /**
+   * Replaces the agent's grant — what runs on this profile may touch. An
+   * `admin` grant here only takes effect on a `team`-trust run; see
+   * `resolveGrant()`.
+   */
+  grant?: Grant;
 }
 
 /**

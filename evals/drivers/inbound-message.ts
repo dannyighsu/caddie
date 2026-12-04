@@ -158,6 +158,7 @@ export const inboundMessage: Driver = {
       const launcher = createLauncher(
         createRuntime({ options: { model: opts.model, effort: opts.effort } }),
         {
+          runtimeFor: createRuntime,
           agentDir: sandbox.agentDir,
           capabilitiesDir: sandbox.capabilitiesDir,
           workspace: sandbox.workspace,

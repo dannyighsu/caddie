@@ -35,8 +35,11 @@ export type {
   AgentInput,
   AgentResult,
   TrustTier,
+  Grant,
   RunIdentity,
 } from "./agent/types.js";
+export { DEFAULT_GRANT } from "./agent/types.js";
+export type { RuntimeFactory } from "./runtime/types.js";
 export {
   createLauncher,
   resolveProfileCapabilities,
@@ -57,6 +60,7 @@ export {
   loadPermissions,
   isAllowed,
   filterCapabilitiesByPolicy,
+  resolveGrant,
   BASE_TOOLS_KEY,
   type PermissionPolicy,
   type CapabilityFilterResult,

@@ -13,13 +13,14 @@
 import { readFile, mkdir, symlink, lstat, readdir, copyFile, unlink, rm, readlink } from "fs/promises";
 import { resolve, dirname } from "path";
 import { parseEnv } from "util";
-import type { AgentRuntime } from "../runtime/types.js";
+import type { AgentRuntime, RuntimeFactory } from "../runtime/types.js";
 import { workspaceDir } from "../workspace.js";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
 import {
   loadPermissions,
   isAllowed,
   filterCapabilitiesByPolicy,
+  resolveGrant,
   BASE_TOOLS_KEY,
 } from "../policy/permissions.js";
 import { runResolvers } from "../resolver/runner.js";
@@ -64,6 +65,17 @@ export interface LauncherConfig {
    * capabilities that need them sit the run out.
    */
   capabilityVars?: () => Promise<Record<string, string>>;
+  /**
+   * Builds a runtime for a run whose profile — or the agent itself — names one
+   * (`AgentProfile.runtime` / `AgentConfig.runtime`). Pass `createRuntime`.
+   *
+   * Without it, every run uses the default runtime passed to `createLauncher`.
+   * With it, only runs that actually name a runtime get a different one, so the
+   * common path is unchanged. This is the seam "compliant mode" uses: a profile
+   * selects a harness whose model provider is cleared for the data the run will
+   * see, instead of the whole process being pinned to one runtime at boot.
+   */
+  runtimeFor?: RuntimeFactory;
 }
 
 async function loadAgentConfig(agentDir: string): Promise<AgentConfig> {
@@ -323,7 +335,7 @@ async function ensureSkillsSrcLink(
 /**
  * Create an agent launcher bound to specific directories and a runtime.
  */
-export function createLauncher(runtime: AgentRuntime, config: LauncherConfig) {
+export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherConfig) {
   const {
     agentDir,
     capabilitiesDir,
@@ -332,6 +344,7 @@ export function createLauncher(runtime: AgentRuntime, config: LauncherConfig) {
     coreSkillsDir = resolve(agentDir, "..", "skills", "core"),
     team = () => [],
     capabilityVars = async () => ({}),
+    runtimeFor,
   } = config;
 
   /**
@@ -359,7 +372,29 @@ export function createLauncher(runtime: AgentRuntime, config: LauncherConfig) {
       maxTurns: profile?.maxTurns ?? baseAgent.maxTurns,
       enableChrome: profile?.enableChrome ?? baseAgent.enableChrome,
       configFiles: { ...baseAgent.configFiles, ...profile?.configFiles },
+      runtime: profile?.runtime ?? baseAgent.runtime,
+      grant: profile?.grant ?? baseAgent.grant,
     };
+
+    // The runtime for this run: the one the profile (or agent) names, if the
+    // caller supplied a factory to build it; otherwise the launcher's default.
+    let runtime = defaultRuntime;
+    if (agent.runtime) {
+      if (runtimeFor) {
+        runtime = runtimeFor(agent.runtime);
+        console.log(
+          `[Launcher] Profile "${input.profile ?? "(base)"}" runtime: ${runtime.name}`
+        );
+      } else {
+        // Loud, not silent: a profile that asked for a compliant harness and
+        // quietly got the default one is the failure mode worth shouting about.
+        console.warn(
+          `[Launcher] Profile "${input.profile ?? "(base)"}" names runtime ` +
+            `"${agent.runtime.type}" but no runtimeFor factory was supplied — ` +
+            `running on the default runtime "${defaultRuntime.name}" instead.`
+        );
+      }
+    }
 
     // 2. Ensure the working directory exists
     const workingDirectory = workspace;
@@ -540,23 +575,30 @@ export function createLauncher(runtime: AgentRuntime, config: LauncherConfig) {
       }
     }
 
-    // 6. Apply the permission policy (harness/permissions.json) for this run's
-    // trust tier — default-deny. Filter the agent's declared capabilities to the
-    // granted ones, and decide whether built-in Claude Code tools are allowed.
+    // 6. Apply the permission policy (harness/permissions.json) on both axes —
+    // the run's trust tier (who is asking) and its grant (what it may touch) —
+    // default-deny. Filter the agent's declared capabilities to the granted
+    // ones, and decide whether built-in agent tools are allowed.
     const trustTier = input.identity.trustTier;
+    const grant = resolveGrant(agent.grant, trustTier);
+    if (agent.grant && grant !== agent.grant) {
+      console.log(
+        `[Launcher] Grant "${agent.grant}" clamped to "${grant}" — trust tier is "${trustTier}"`
+      );
+    }
     const permissions = await loadPermissions(harnessRoot);
     const trustFiltered = agent.capabilities.length > 0
-      ? filterCapabilitiesByPolicy(agent.capabilities, permissions, trustTier)
+      ? filterCapabilitiesByPolicy(agent.capabilities, permissions, trustTier, grant)
       : { kept: [], dropped: [] };
-    const baseToolsAllowed = isAllowed(permissions, trustTier, BASE_TOOLS_KEY);
+    const baseToolsAllowed = isAllowed(permissions, trustTier, grant, BASE_TOOLS_KEY);
 
     if (trustFiltered.dropped.length > 0) {
       console.log(
-        `[Launcher] Trust tier "${trustTier}" dropped capabilities: ${trustFiltered.dropped.join(", ")}`
+        `[Launcher] Tier "${trustTier}" / grant "${grant}" dropped capabilities: ${trustFiltered.dropped.join(", ")}`
       );
     }
     if (!baseToolsAllowed) {
-      console.log(`[Launcher] Trust tier "${trustTier}" — built-in tools disabled`);
+      console.log(`[Launcher] Tier "${trustTier}" / grant "${grant}" — built-in tools disabled`);
     }
 
     const resolved = trustFiltered.kept.length > 0

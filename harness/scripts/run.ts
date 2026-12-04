@@ -45,6 +45,8 @@ async function main() {
 
   const runtime = createRuntime();
   const launcher = createLauncher(runtime, {
+    // A profile may name its own runtime (compliant mode); build it per run.
+    runtimeFor: createRuntime,
     agentDir: resolve(harnessRoot, "agent"),
     capabilitiesDir: resolve(harnessRoot, "capabilities"),
     resolversDir: resolve(harnessRoot, "resolvers"),

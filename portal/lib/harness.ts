@@ -93,6 +93,8 @@ function getRawLauncher() {
     process.env.HARNESS_ROOT = harnessRoot;
 
     launcherInstance = createLauncher(runtime, {
+      // A profile may name its own runtime (compliant mode); build it per run.
+      runtimeFor: createRuntime,
       agentDir,
       capabilitiesDir: resolve(harnessRoot, "capabilities"),
       resolversDir,
