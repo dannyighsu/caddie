@@ -22,13 +22,22 @@ pnpm install
 make agent-tools                # poppler + a Python venv with pypdf, so the agent can read PDFs
 ```
 
-**The `claude` CLI** is the runtime: every agent run is a `claude -p`
-subprocess. Install it and sign in once, interactively — a person has to do
-this, since it opens a browser:
+**The `claude` CLI** is the default runtime: unless a profile names another
+one, every agent run is a `claude -p` subprocess. Install it and sign in once,
+interactively — a person has to do this, since it opens a browser:
 
 ```bash
 curl -fsSL https://claude.ai/install.sh | bash
 claude        # then /login; the account you sign in with is billed for every run
+```
+
+**The `opencode` CLI** is needed only if a profile names the `opencode`
+runtime — compliant mode, where the model has to be served by a provider
+cleared for student data. No sign-in; it reaches the provider with the Bedrock
+keys in the harness's environment. See [RUNTIMES.md](./RUNTIMES.md).
+
+```bash
+curl -fsSL https://opencode.ai/install | bash
 ```
 
 **Bun** is optional. Only the `notion` and `web-search` capabilities need it

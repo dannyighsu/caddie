@@ -332,7 +332,7 @@ starts, rather than giving the agent a tool.
 
 **Harness** is a pure TypeScript library. Two main functions:
 
-- `createRuntime()` -- instantiates an `AgentRuntime`
+- `createRuntime()` -- instantiates an `AgentRuntime`: `claude-code` by default, or `opencode` for a run that has to execute on a provider cleared for student data. See [docs/RUNTIMES.md](docs/RUNTIMES.md).
 - `createLauncher(runtime, config)` -- returns `{ launch }` bound to agent and capability directories
 
 The **portal** imports the harness as a workspace dependency. The control API (`/api/control`) is the command surface for running the agent, sending notifications, and managing schedules. See [docs/BACKEND.md](docs/BACKEND.md) for the API server's client classes and endpoint groups.
@@ -341,7 +341,7 @@ The **portal** imports the harness as a workspace dependency. The control API (`
 
 1. The control API receives a request (action + optional profile)
 2. Launcher loads `agent.json`, applies profile overrides, symlinks skills/hooks, runs resolvers, interpolates the persona and system prompt, resolves capabilities
-3. Runtime spawns `claude` CLI with the prompt + MCP configs
+3. Runtime spawns its CLI with the prompt + MCP configs — `claude` by default, or `opencode` where the run's profile names it
 4. Result (text + session ID + usage) is returned and persisted
 
 Session IDs enable multi-turn conversations. On resumption, resolvers and the system prompt are skipped (the runtime has prior context).

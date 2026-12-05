@@ -3,6 +3,28 @@
   "profiles": {
     "extended": {
       "maxTurns": 300
+    },
+    "compliant": {
+      "removeCapabilities": ["notion", "google-gmail", "email", "browser", "linear", "artifacts"],
+      "enableChrome": false,
+      "runtime": {
+        "type": "opencode",
+        "options": {
+          "model": "amazon-bedrock/us.anthropic.claude-sonnet-5-5",
+          "smallModel": "amazon-bedrock/us.zai.glm-5.3",
+          "enabledProviders": ["amazon-bedrock"],
+          "provider": {
+            "amazon-bedrock": {
+              "options": { "region": "us-east-1" },
+              "whitelist": [
+                "us.anthropic.claude-sonnet-5-5",
+                "us.anthropic.claude-haiku-5-5",
+                "us.zai.glm-5.3"
+              ]
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -75,9 +75,16 @@ two places:
    Denied capabilities are never mounted. So what a run actually gets =
    *agent's capabilities ∩ policy grants for the tier ∩ policy grants for the
    grant*.
-2. **Built-in tools** — if `base-tools` is not granted, the runtime launches with
-   `--tools ""`, which disables **all** built-in tools. MCP tools are unaffected
-   (they're governed by #1).
+2. **Built-in tools** — if `base-tools` is not granted, the run gets **no**
+   built-in tools. MCP tools are unaffected (they're governed by #1).
+
+**How those two are enforced is the runtime's job, and the mechanisms differ.**
+Claude Code takes `--tools ""` and `--disallowedTools`, which remove the tools
+from the run. opencode has neither, and builds a default-deny `permissions`
+ruleset instead; its tool names differ too, and a denied tool it can't express
+refuses the run rather than running without the denial. See
+[RUNTIMES.md](./RUNTIMES.md#the-opencode-runtime). A new runtime owes this
+policy its own enforcement — the policy is not self-executing.
 
 The policy is the single source of truth: capability JSONs no longer carry a
 `trust` field.
@@ -151,7 +158,10 @@ the grid total and should stay identical to it).
 The agent's process doesn't inherit the portal's environment wholesale. The
 runtime passes an allowlist (`AGENT_ENV_NAMES` in
 `harness/src/runtime/claude-code.ts`): OS basics, proxies, `PORTAL_URL`,
-`GOG_ACCOUNT`, and `ANTHROPIC_*` and `CLAUDE_*`. The Postgres and Redis URLs,
+`GOG_ACCOUNT`, and `ANTHROPIC_*` and `CLAUDE_*`. A compliant run gets the same
+list minus those last two prefixes, plus the Bedrock credentials mapped onto
+`AWS_*` (`opencodeBaseEnv` in `harness/src/runtime/opencode.ts`; see
+[RUNTIMES.md](./RUNTIMES.md#credentials)). The Postgres and Redis URLs,
 bot tokens and API keys stay with the portal, so a team run with Bash can't
 reach the database. That matters most for the team roster: being on it is what
 grants the team tier, and it lives in Postgres. Capability servers get their
@@ -171,4 +181,5 @@ there, not in the allowlist, when the agent's own commands need it.
 ## Related
 
 - [BACKEND.md](./BACKEND.md) — the API server's client classes and endpoint groups
+- [RUNTIMES.md](./RUNTIMES.md) — the two runtimes, and how each enforces this policy
 - `harness/src/policy/permissions.ts` — the loader + default-deny logic
