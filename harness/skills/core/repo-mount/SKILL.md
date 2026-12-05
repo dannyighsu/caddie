@@ -100,27 +100,42 @@ python3 "$HARNESS_ROOT/scripts/mount-repo.py" "$HARNESS_ROOT"
 Never work in the local checkout itself: that tree is the *live install*, on
 whatever branch and uncommitted state it happens to be in.
 
-**Never change what governs you.** These files decide what you are allowed to
-do, and most of them are read live rather than compiled — `permissions.json`,
-`SYSTEM.md`, `PERSONA.md`, `agent.json` and `config/` are re-read on every run,
-skills take effect on the next one, and `.claude/settings.json` and `scripts/`
-take effect on the very next tool call, inside the run that changed them. So a
-change here is not a proposal for a human to review later; it is already in
-force.
+**Never change the live install.** The files that govern you — the trust-tier
+policy, your capability grants, your own instructions, the hooks — are read
+live rather than compiled: `permissions.json`, `SYSTEM.md`, `PERSONA.md`,
+`agent.json` and `config/` are re-read on every run, skills take effect on the
+next one, and `.claude/settings.json` and `scripts/` take effect on the very
+next tool call, inside the run that changed them. Editing one of those in the
+checkout you are running from is not a proposal anybody reviews; it is already
+in force, and an agent that grants itself a capability that way has granted it.
 
-| Do not touch | Why |
+**In a mount they are fair game, because a mount is not in force.** A mount is
+a clone whose only route back is a pull request you cannot merge, so a diff to
+one of these files is exactly what it looks like: a proposal a person approves
+or doesn't. So propose the change in the PR rather than describing it in prose
+for someone to type in by hand.
+
+Two things to get right when a PR touches one of them:
+
+| File | Say this in the PR body |
 |---|---|
-| `harness/permissions.json` | the trust-tier policy — what each tier may do |
-| `harness/agent/agent.json` | which capabilities you are granted |
-| `harness/agent/SYSTEM.md`, `harness/agent/PERSONA.md` | your own instructions |
-| `harness/.claude/settings.json`, `harness/scripts/` | the hooks that enforce all of the above |
+| `harness/permissions.json` | which tier gains or loses what |
+| `harness/agent/agent.json` | what the capability set becomes — and whether the change is a *new* profile (inert until someone selects it) or a widening of one that already runs |
+| `harness/agent/SYSTEM.md`, `harness/agent/PERSONA.md` | the behaviour before and after, not just the wording |
+| `harness/.claude/settings.json`, `harness/scripts/` | which enforcement path changes, and what stops being enforced |
 
-If a fix genuinely seems to need one of these, **stop and say so** — in your
-reply, or in the issue you file. Proposing it to a person is the whole job; making the
-change yourself is not.
+- **Flag it, don't bury it.** Put the governing-file change in its own section
+  of the PR body, under its own heading, and in the reply that reports the PR.
+  A reviewer skimming a 600-line diff should not have to find it.
+- **Say plainly when the change widens what your own runs may do.** You are the
+  beneficiary, so the reviewer should hear it from you rather than work it out.
+- **Ask first when you can see what's wrong but not what the policy should be.**
+  Which capabilities a profile keeps, which tier may do what — those are the
+  team's calls. A question with your best guess attached beats a PR that
+  decides it for them.
 
-Everything else — `portal/`, `harness/src/`, docs, tests — is fair game.
-Changes to compiled TypeScript (`harness/src/`, `portal/`) need a rebuild and
+Everything else — `portal/`, `harness/src/`, docs, tests — needs none of that
+care. Changes to compiled TypeScript (`harness/src/`, `portal/`) need a rebuild and
 a restart before they take effect, so they cannot break the running install
 mid-PR.
 

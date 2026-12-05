@@ -51,8 +51,10 @@ one is worse than none. **Ask for clarification before opening a PR** when:
 - the request has more than one plausible reading, and they'd produce
   materially different prompt text;
 - you can see *what* is wrong but not what the right behaviour should be;
-- the fix seems to need one of the files `repo-mount` tells you never to change
-  (`permissions.json`, `agent.json`, the hooks). Say so and propose it — that
-  proposal *is* the job.
+- the fix touches one of the governing files (`permissions.json`, `agent.json`,
+  `SYSTEM.md`, the hooks) and you can see what's wrong but not what the policy
+  should be. The diff itself may go in the PR — see "Never change the live
+  install" in `repo-mount` — but which capabilities a profile keeps, or what a
+  tier may do, is the team's call, so ask before deciding it for them.
 
 One question with your best guess attached beats a PR nobody asked for.
