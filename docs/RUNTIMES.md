@@ -121,38 +121,38 @@ curl -fsSL https://opencode.ai/install | bash
 No sign-in: the providers are reached with the keys above, not with an opencode
 account.
 
-## Adding a profile that uses it
+## The `compliant` profile
 
-A profile bundles the runtime, the model endpoint and the capability set. It
-goes in `harness/agent/agent.json`, which is per install:
+`harness/agent/agent.json` carries one, and it is what a compliant run selects.
+A profile bundles the three things the allowance rests on — the runtime, the
+model endpoint and the capability set:
 
 ```jsonc
 {
-  "profiles": {
-    "compliant": {
-      // Decide each capability on its own merits rather than inheriting the
-      // base set: a cleared model with mail and Notion mounted is still
-      // non-compliant egress.
-      "removeCapabilities": ["notion", "google-gmail", "email", "browser", "linear", "artifacts"],
-      "enableChrome": false,
-      "runtime": {
-        "type": "opencode",
-        "options": {
-          "model": "amazon-bedrock/us.anthropic.claude-sonnet-5-5",
-          // Titles and summaries go to this one, so the allowance covers it too.
-          "smallModel": "amazon-bedrock/us.zai.glm-5.3",
-          "enabledProviders": ["amazon-bedrock"],
-          "provider": {
-            "amazon-bedrock": {
-              "options": { "region": "us-east-1" },
-              // `us.` inference profiles only — never `global.`, and no Fable
-              // model, which Bedrock would have to retain inputs for.
-              "whitelist": [
-                "us.anthropic.claude-sonnet-5-5",
-                "us.anthropic.claude-haiku-5-5",
-                "us.zai.glm-5.3"
-              ]
-            }
+  "compliant": {
+    // Each capability decided on its own merits rather than inherited: a
+    // cleared model with mail and Notion mounted is still non-compliant
+    // egress. What survives is egress, google-calendar, email-team, reply,
+    // introspect, local-rag, purge.
+    "removeCapabilities": ["notion", "google-gmail", "email", "browser", "linear", "artifacts"],
+    "enableChrome": false,
+    "runtime": {
+      "type": "opencode",
+      "options": {
+        "model": "amazon-bedrock/us.anthropic.claude-sonnet-5-5",
+        // Titles and summaries go to this one, so the allowance covers it too.
+        "smallModel": "amazon-bedrock/us.zai.glm-5.3",
+        "enabledProviders": ["amazon-bedrock"],
+        "provider": {
+          "amazon-bedrock": {
+            "options": { "region": "us-east-1" },
+            // `us.` inference profiles only — never `global.`, and no Fable
+            // model, which Bedrock would have to retain inputs for.
+            "whitelist": [
+              "us.anthropic.claude-sonnet-5-5",
+              "us.anthropic.claude-haiku-5-5",
+              "us.zai.glm-5.3"
+            ]
           }
         }
       }
@@ -162,7 +162,18 @@ goes in `harness/agent/agent.json`, which is per install:
 ```
 
 `reply` is the capability to keep whatever else goes: an inbound run without it
-executes and then says nothing.
+executes and then says nothing. `browser` has to be off — the runtime has no
+analogue of `--chrome` and refuses a run that asks for it.
+
+The capability set is a judgement call, not a derivation, and the ones left in
+are worth re-reading before the first real run: `egress` can post to Slack,
+`google-calendar` reads the calendar, `email-team` sends mail. Each is a path
+out of the run, so each belongs in the set only if a compliant run genuinely
+needs it. Narrow it by adding to `removeCapabilities`.
+
+`agent.json` is per install, so an install that has no Bedrock keys and no
+`opencode` binary still parses this fine — the profile fails only when a run
+selects it.
 
 ## Related
 
