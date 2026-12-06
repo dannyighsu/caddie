@@ -1,0 +1,28 @@
+# Deploy with: pnpm dlx wrangler deploy  (from containers/worker)
+#
+# The image must live in Cloudflare's own managed registry — a Docker Hub or
+# ECR reference is rejected — so `image` points at the build context and
+# wrangler pushes it. amd64 only.
+name = "caddie-runner"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "CADDIE_RUNNER"
+class_name = "CaddieRunner"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CaddieRunner"]
+
+[[containers]]
+class_name = "CaddieRunner"
+image = "../Dockerfile"
+image_build_context = "../.."
+# 4 vCPU / 12 GiB / 20 GB disk is the largest documented default instance.
+instance_type = "standard-4"
+max_instances = 5
+
+# EXECUTOR_TOKEN is the container's bearer token. Set it as a secret, never here:
+#   pnpm dlx wrangler secret put EXECUTOR_TOKEN
+# It must match the orchestrator's EXECUTOR_TOKEN.

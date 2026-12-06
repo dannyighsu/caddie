@@ -50,6 +50,14 @@ export interface Conversation {
   id: string;
   profile: string | null;
   session_id: string | null;
+  /**
+   * The executor class this conversation's runs are placed on ("persistent" |
+   * "ephemeral"), recorded on the first run. Later turns are pinned to it: the
+   * session transcript `--resume` needs lives wherever the first turn ran, so a
+   * profile that changes executor must not strand a live conversation. Null for
+   * conversations that predate the split.
+   */
+  executor: string | null;
   title: string | null;
   external_id: string | null;
   messages: Message[];
@@ -139,6 +147,15 @@ DO $$ BEGIN
     WHERE table_name = 'conversations' AND column_name = 'seen_channel_ids'
   ) THEN
     ALTER TABLE conversations ADD COLUMN seen_channel_ids TEXT[] NOT NULL DEFAULT '{}';
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'conversations' AND column_name = 'executor'
+  ) THEN
+    ALTER TABLE conversations ADD COLUMN executor TEXT;
   END IF;
 END $$;
 
@@ -487,6 +504,23 @@ export async function appendAssistantReply(
   return conversation.id;
 }
 
+/**
+ * Pin a conversation to the executor its first run was placed on. Called with
+ * the executor the run actually used, so the pin records fact rather than
+ * intent.
+ */
+export async function updateConversationExecutor(
+  conversationId: string,
+  executor: string
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE conversations SET executor = $1, updated_at = now()
+     WHERE id = $2 AND executor IS NULL`,
+    [executor, conversationId]
+  );
+}
+
 export async function updateSessionId(
   conversationId: string,
   sessionId: string
@@ -593,6 +627,7 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
     id: row.id as string,
     profile: (row.profile as string | null) ?? null,
     session_id: row.session_id as string | null,
+    executor: (row.executor as string | null) ?? null,
     title: row.title as string | null,
     external_id: (row.external_id as string | null) ?? null,
     messages: (typeof row.messages === "string"

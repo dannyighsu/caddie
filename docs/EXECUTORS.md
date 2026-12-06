@@ -111,33 +111,70 @@ Three independent axes, deliberately not folded together:
 A compliant run and a cloud run are different questions: one is about where the
 tokens go, the other about where the process runs.
 
-## What an ephemeral executor still needs before it exists
+## Secrets
 
-No ephemeral executor is implemented. The placement contract landed first so
-the guard rail exists before anything can be placed wrongly. Still open, and
-each one a decision rather than a detail:
+The orchestrator holds the install's secrets. A cloud run still needs *some* —
+a model key, a git token — so there is a mechanism rather than an exception:
 
-- **A container image.** There is no Dockerfile in this repo. It needs node 22
-  + pnpm, the `claude` (and/or `opencode`) CLI, git + `gh`, poppler/pypdf
-  (installed by `make agent-tools` via Homebrew today), and headless chromium.
-- **A runner entrypoint.** `harness/src/agent/launcher.ts` does real local
-  filesystem work — symlinks skills into the workspace, copies seed config,
-  writes MCP config to tmp, injects `HARNESS_ROOT`/`CADDIE_WORKSPACE`. The
-  clean split is to run the launcher *inside* the container behind a thin
-  runner, with `portal/lib/harness.ts` becoming a dispatcher rather than
-  calling `createLauncher` in-process.
-- **Run lanes.** `acquireActiveRun` in `portal/lib/scheduler.ts` allows one
-  in-flight run per profile — correct for a shared workspace, wrong for
-  parallel stateless runs. Key it per workspace lane and let the stateless lane
-  opt out.
-- **Resume and introspection.** `claude --resume <sessionId>` and the
-  `introspect` capability both read `~/.claude/projects` on host disk. Sticky
-  executor per conversation plus transcript export back to the orchestrator,
-  decided by design rather than patched later.
-- **Secrets.** Which, if any, of the install's secrets may reach a cloud
-  container. "The orchestrator holds the secrets" is the current answer, and a
-  cloud coding run still needs model and git credentials.
+- **`harness/secrets.json`** names which values may leave the machine, and why.
+  Names only, never values. Default-deny: anything unlisted is host-only.
+- **`provisionRunEnv()`** (`harness/src/executor/secrets.ts`) builds a run's
+  environment from it. A `persistent` run gets the install's secrets as before;
+  an `ephemeral` run gets the policy's intersection plus per-run values the
+  dispatcher mints (a short-lived scoped git token), and the dispatcher logs
+  exactly what it withheld.
+- **Placement enforces it.** A capability's `${VAR}` references are read from
+  its own declaration, so one that needs a host-only value is refused on
+  `ephemeral` — Notion, Google, Linear and the artifacts token are all blocked
+  by that derivation rather than by a hand-maintained list, and a capability
+  that gains a credential is covered the day it gains it.
+- **The runner materializes it** inside the container as the agent's `.env`
+  plus `process.env`, so the launcher injects it and lists the names (never the
+  values) in the run context exactly as it does locally.
+
+Porting another secret to cloud runs is one line in the policy file with a
+stated reason. That is the deliberate act; what was out of scope was porting
+them all.
+
+## Getting results home
+
+A cloud run's result and its transcript come back in the dispatcher's own poll
+response (`GET /run/{runId}`), and the transcript is written into the
+orchestrator's `~/.claude/projects`. That is what keeps `introspect`, the
+portal's transcript view and the next turn of the conversation working for a run
+that executed elsewhere. Conversations are **sticky**: `conversations.executor`
+records where the first run was placed and later turns are pinned to it.
+
+## Resume
+
+`claude --resume <sessionId>` reads a JSONL file under
+`~/.claude/projects/<slugged-cwd>/`. Inside the 30-minute inactivity window the
+same container instance answers and the file is simply there. After a sleep the
+disk is gone, so the transcript travels: exported at the end of each run,
+carried home, and written back (with each entry's `cwd` rewritten to the target
+workspace) before the next run resumes. The same Claude conversation continues;
+what does not survive is a frozen process, which is why a coding run pushes WIP
+to its branch. Container snapshots are deliberately not load-bearing.
+
+## Lanes
+
+`acquireActiveRun` serializes runs per profile because persistent runs share one
+workspace. An ephemeral run has its own container and its own throwaway
+workspace, so it takes a lane of its own and runs in parallel
+(`runLockKey` in `portal/lib/scheduler.ts`).
+
+## What an ephemeral executor still needs
+
+The mechanism is implemented — image, runner, dispatcher, secret provisioning,
+transcript transfer, lanes (`containers/`, `harness/src/executor/`). What is
+still open:
+
 - **An eval through the remote path**, in `evals/` and `harness-test.yml`, or
   the seam rots.
 - **`docs/SETUP.md` is macOS/Homebrew-only throughout**, which is fine for the
-  orchestrator and wrong for a Linux container image.
+  orchestrator; the container image carries its own Debian equivalents.
+- **Egress from a cloud run.** The control API is loopback/tailnet-only, so
+  `reply` and friends declare `control-api` and are refused on `ephemeral`. A
+  cloud run is a scheduled or triggered one today, not an inbound one.
+- **Nothing has run on Cloudflare yet.** The worker and image are unexercised
+  against a real deploy.

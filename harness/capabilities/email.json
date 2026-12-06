@@ -1,8 +1,13 @@
 {
   "name": "email",
   "description": "Send ad-hoc outbound email as the team, via the Caddie control API (records the thread so replies come back with context).",
+  "requirements": [
+    "control-api"
+  ],
   "server": {
     "command": "node",
-    "args": ["${HARNESS_ROOT}/tools/email-mcp.mjs"]
+    "args": [
+      "${HARNESS_ROOT}/tools/email-mcp.mjs"
+    ]
   }
 }

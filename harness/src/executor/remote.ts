@@ -1,0 +1,228 @@
+/**
+ * Remote Dispatcher
+ *
+ * The orchestrator's client for an ephemeral executor. Builds the run's
+ * environment from the export policy, carries the session transcript out and
+ * back, posts the run, polls until it finishes, and returns an `AgentResult`
+ * indistinguishable from a local one.
+ *
+ * Three things it does that are easy to miss, and are the point:
+ *
+ * 1. **It provisions rather than inherits.** A local run inherits the machine's
+ *    environment; this one is handed exactly what `harness/secrets.json`
+ *    permits, and logs what it withheld. See ./secrets.ts.
+ * 2. **It brings the conversation with it.** `input.sessionId` means the agent
+ *    expects to continue a conversation whose transcript is on this disk and
+ *    not in the container. It travels in the request. See ./transcript.ts.
+ * 3. **It brings the results home.** The finished run's transcript is written
+ *    back into the orchestrator's `~/.claude/projects`, which is what makes a
+ *    cloud run visible to `introspect`, to the portal's transcript view, and to
+ *    the next turn of the same conversation.
+ *
+ * A run that never gets off the ground (endpoint down, auth rejected, poll
+ * timeout) comes back as a failed `AgentResult` with the reason, never as a
+ * thrown error: a cloud outage should fail one run the way any other run fails,
+ * not take down the caller.
+ */
+
+import type { AgentInput, AgentResult } from "../agent/types.js";
+import type { RunDispatcher } from "./dispatch.js";
+import {
+  serializeInput,
+  type RunAccepted,
+  type RunRequest,
+  type RunStatus,
+} from "./protocol.js";
+import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
+import { exportSession, restoreSession } from "./transcript.js";
+
+/** How often to ask whether the run has finished. */
+const DEFAULT_POLL_INTERVAL_MS = 5_000;
+/**
+ * How long to keep asking. Comfortably past the runtime's own 30-minute
+ * ceiling: the container kills the run at its deadline and reports it, and this
+ * should only ever fire when the executor itself has stopped answering.
+ */
+const DEFAULT_RUN_CEILING_MS = 40 * 60 * 1000;
+
+export interface RemoteDispatcherConfig {
+  /** Base URL of the executor service, e.g. `https://caddie-runner.example.workers.dev`. */
+  endpoint: string;
+  /** Bearer token the service requires. */
+  token: string;
+  /** The install's secrets, as the policy's input. */
+  secrets: () => Promise<Record<string, string>>;
+  /** Which of them may travel (`harness/secrets.json`). */
+  policy: SecretPolicy;
+  /**
+   * Per-run values minted by the caller rather than read from the install — a
+   * short-lived scoped git token, for instance. Called once per run.
+   */
+  perRunEnv?: (input: AgentInput) => Promise<Record<string, string>>;
+  /** The orchestrator's workspace, where transcripts are read and written. */
+  workspace: string;
+  /** Home directory holding `.claude/projects`. Defaults to the real one. */
+  home?: string;
+  pollIntervalMs?: number;
+  runCeilingMs?: number;
+  /** Injectable for tests. Defaults to global `fetch`. */
+  fetchImpl?: typeof fetch;
+  /** Injectable for tests. Defaults to a real sleep. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispatcher {
+  const {
+    endpoint,
+    token,
+    secrets,
+    policy,
+    perRunEnv,
+    workspace,
+    home,
+    pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    runCeilingMs = DEFAULT_RUN_CEILING_MS,
+    fetchImpl = fetch,
+    sleep = realSleep,
+  } = config;
+
+  const base = endpoint.replace(/\/+$/, "");
+
+  function failed(input: AgentInput, error: string): AgentResult {
+    console.error(`[RemoteExecutor] ${error}`);
+    return {
+      success: false,
+      output: null,
+      rawText: "",
+      sessionId: input.sessionId ?? "",
+      error,
+      executor: "ephemeral",
+    };
+  }
+
+  async function call(path: string, init?: RequestInit): Promise<Response> {
+    return fetchImpl(`${base}${path}`, {
+      ...init,
+      headers: {
+        ...init?.headers,
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+    });
+  }
+
+  async function launch(input: AgentInput): Promise<AgentResult> {
+    const { env, withheld } = provisionRunEnv({
+      executor: "ephemeral",
+      secrets: await secrets(),
+      policy,
+      perRun: perRunEnv ? await perRunEnv(input) : {},
+    });
+    if (withheld.length > 0) {
+      // Not a warning: this is the policy working. It's logged because "the
+      // cloud run didn't have X" needs an answer that isn't guesswork.
+      console.log(
+        `[RemoteExecutor] Host-only, not sent to the container: ${withheld.join(", ")}`
+      );
+    }
+
+    const request: RunRequest = {
+      input: serializeInput(input),
+      env,
+      ...(input.sessionId
+        ? {
+            transcript:
+              (await exportSession(input.sessionId, { workspace, home })) ?? undefined,
+          }
+        : {}),
+    };
+    if (input.sessionId && !request.transcript) {
+      // Worth saying out loud: the run will start a new session instead of
+      // continuing the old one, and the agent will have no memory of the turn
+      // the person is replying to.
+      console.warn(
+        `[RemoteExecutor] No local transcript for session ${input.sessionId} — ` +
+          `the container has nothing to resume from.`
+      );
+    }
+
+    let runId: string;
+    try {
+      const res = await call("/run", { method: "POST", body: JSON.stringify(request) });
+      if (!res.ok) {
+        return failed(
+          input,
+          `Executor refused the run: ${res.status} ${await res.text().catch(() => "")}`.trim()
+        );
+      }
+      ({ runId } = (await res.json()) as RunAccepted);
+      if (!runId) return failed(input, "Executor accepted the run without a run id.");
+    } catch (err) {
+      return failed(
+        input,
+        `Couldn't reach the ephemeral executor at ${base}: ${
+          err instanceof Error ? err.message : err
+        }`
+      );
+    }
+
+    console.log(`[RemoteExecutor] Run ${runId} started on the ephemeral executor`);
+    const deadline = Date.now() + runCeilingMs;
+    while (Date.now() < deadline) {
+      await sleep(pollIntervalMs);
+      let status: RunStatus;
+      try {
+        const res = await call(`/run/${runId}`);
+        if (res.status === 404) {
+          return failed(input, `Executor lost run ${runId} (404). It may have been evicted.`);
+        }
+        if (!res.ok) {
+          // A transient 5xx mid-run shouldn't end a half-hour of work; keep
+          // polling until the ceiling.
+          console.warn(`[RemoteExecutor] Poll for ${runId} returned ${res.status}`);
+          continue;
+        }
+        status = (await res.json()) as RunStatus;
+      } catch (err) {
+        console.warn(
+          `[RemoteExecutor] Poll for ${runId} failed: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+        continue;
+      }
+
+      if (status.status !== "done") continue;
+
+      if (status.transcript) {
+        // Bring the conversation home: this is what `introspect`, the portal's
+        // transcript view and the next turn's `--resume` all read.
+        try {
+          const path = await restoreSession(status.transcript, { workspace, home });
+          console.log(`[RemoteExecutor] Transcript for run ${runId} saved to ${path}`);
+        } catch (err) {
+          console.warn(
+            `[RemoteExecutor] Couldn't save the transcript for run ${runId}: ${
+              err instanceof Error ? err.message : err
+            }`
+          );
+        }
+      }
+
+      if (!status.result) {
+        return failed(input, `Executor finished run ${runId} without a result.`);
+      }
+      return { ...status.result, executor: "ephemeral" };
+    }
+
+    return failed(
+      input,
+      `Run ${runId} did not finish within ${Math.round(runCeilingMs / 60000)} minutes ` +
+        `of polling the ephemeral executor.`
+    );
+  }
+
+  return { launch };
+}
