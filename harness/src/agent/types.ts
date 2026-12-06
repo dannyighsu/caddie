@@ -155,6 +155,25 @@ export interface AgentProfile {
    */
   grant?: Grant;
   /**
+   * Replaces the *whole* system prompt with this file, resolved against the
+   * agent directory (e.g. `"CODING.md"`). Omit — the normal case — and the run
+   * gets `PERSONA.md` + `SYSTEM.md`, the install's own agent.
+   *
+   * This exists for runs that are not the install's agent at all. A cloud
+   * coding run is a sub-agent: it works in a container on a repo, and being
+   * told it is someone's executive assistant, with a team directory and
+   * standing instructions about email, is both wasted context and wrong
+   * instructions. Trimming its capabilities doesn't fix that; replacing what it
+   * is told it *is* does.
+   *
+   * Setting it also suppresses the persona-shaped parts of the run context —
+   * shared preferences, the team directory, per-member standing instructions —
+   * because a run that isn't the agent has no business holding the agent's
+   * private roster, and nothing to do with instructions addressed to it.
+   * Mechanism stays: run paths, trust tier, job files, secret names.
+   */
+  systemPrompt?: string;
+  /**
    * Replaces the agent's executor class. A profile asking for `ephemeral` is
    * asserting that every capability it keeps can run on a fresh container; the
    * launcher checks that against what those capabilities declare and refuses

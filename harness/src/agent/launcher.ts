@@ -11,7 +11,7 @@
  */
 
 import { readFile, mkdir, symlink, lstat, readdir, copyFile, unlink, rm, readlink } from "fs/promises";
-import { resolve, dirname } from "path";
+import { resolve, dirname, basename } from "path";
 import type {
   AgentRuntime,
   AgentRuntimeSession,
@@ -104,8 +104,29 @@ export const SYSTEM_FILE = "SYSTEM.md";
  */
 async function loadSystemPrompt(
   agentDir: string,
-  context: Record<string, string>
+  context: Record<string, string>,
+  overrideFile?: string
 ): Promise<string> {
+  const interpolate = (text: string) =>
+    text.replace(TEMPLATE_VAR_PATTERN, (match, key) => context[key] ?? match);
+
+  // A profile may replace the whole prompt — see `AgentProfile.systemPrompt`.
+  // The name is sanitized to a plain file in the agent directory: a profile is
+  // config, and config should not be able to read an arbitrary path. A missing
+  // file fails the run for the same reason a missing persona does — launching
+  // an agent with no instructions is worse than not launching it.
+  if (overrideFile) {
+    const safe = basename(overrideFile);
+    try {
+      return interpolate((await readFile(resolve(agentDir, safe), "utf-8")).trim());
+    } catch {
+      throw new Error(
+        `Profile system prompt "${safe}" not found in ${agentDir}. ` +
+          `A profile's systemPrompt names a file in the agent directory.`
+      );
+    }
+  }
+
   let persona: string;
   try {
     persona = await readFile(resolve(agentDir, PERSONA_FILE), "utf-8");
@@ -115,9 +136,7 @@ async function loadSystemPrompt(
     );
   }
   const system = await readFile(resolve(agentDir, SYSTEM_FILE), "utf-8");
-  return `${persona.trim()}\n\n${system.trim()}`.replace(TEMPLATE_VAR_PATTERN, (match, key) => {
-    return context[key] ?? match;
-  });
+  return interpolate(`${persona.trim()}\n\n${system.trim()}`);
 }
 
 /**
@@ -471,6 +490,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       configFiles: { ...baseAgent.configFiles, ...profile?.configFiles },
       runtime: profile?.runtime ?? baseAgent.runtime,
       grant: profile?.grant ?? baseAgent.grant,
+      systemPrompt: profile?.systemPrompt,
       executor: profile?.executor ?? baseAgent.executor ?? DEFAULT_EXECUTOR,
     };
 
@@ -571,7 +591,11 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // values) so it stays a stable prefix for prompt caching — dynamic values
     // go in the run-context block below instead.
     const promptContext = { ...resolverContext, ...(input.context ?? {}) };
-    const systemPrompt = await loadSystemPrompt(agentDir, promptContext);
+    const systemPrompt = await loadSystemPrompt(agentDir, promptContext, agent.systemPrompt);
+    // Whether this run *is* the install's agent. A profile that replaced the
+    // system prompt is a sub-agent, and the persona-shaped context below is
+    // not addressed to it (see `AgentProfile.systemPrompt`).
+    const isPersonaRun = !agent.systemPrompt;
 
     // 4c. Build run context preamble — placed AFTER the static system prompt and just
     // before the user message, so the volatile per-run values (identity, time,
@@ -594,13 +618,16 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     contextLines.push(`Run record path: ${runDir}/run-record-${ts}.jsonl`);
     contextLines.push(`Artifacts directory: ${runDir}/artifacts/`);
 
-    // Universal config: preferences
-    try {
-      const preferencesPath = resolve(workingDirectory, "config", "preferences.md");
-      const preferences = (await readFile(preferencesPath, "utf-8")).trim();
-      if (preferences) contextLines.push(`User preferences:\n${preferences}`);
-    } catch {
-      // preferences.md doesn't exist yet
+    // Universal config: preferences. Part of the agent's own standing context,
+    // so a sub-agent run (one that replaced the system prompt) doesn't get it.
+    if (isPersonaRun) {
+      try {
+        const preferencesPath = resolve(workingDirectory, "config", "preferences.md");
+        const preferences = (await readFile(preferencesPath, "utf-8")).trim();
+        if (preferences) contextLines.push(`User preferences:\n${preferences}`);
+      } catch {
+        // preferences.md doesn't exist yet
+      }
     }
 
     // Per-job files, keyed by stateKey (the job's purpose) and sanitized so the
@@ -638,7 +665,9 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // from the same roster that drives inbound sender identity, so the addresses
     // the agent invites match the ones the auth gate trusts. Injected ONLY for
     // team-tier runs — a guest run must never receive these private addresses.
-    if (input.identity.trustTier === "team") {
+    // Also persona-shaped: a run that isn't the agent has no business holding
+    // the agent's private roster or instructions addressed to the agent.
+    if (input.identity.trustTier === "team" && isPersonaRun) {
       const directory = roster
         .filter((m) => m.emails.length > 0)
         .map(({ name, emails }) => {

@@ -54,6 +54,39 @@ describe("shipped agent.json: profiles placed on ephemeral", () => {
     }
   });
 
+  it("every file an ephemeral profile names actually exists", async () => {
+    // A typo here is a run that dies at launch — a missing system prompt
+    // throws, and a named skill that isn't there is silently absent instead.
+    const agent = await shippedAgent();
+    for (const [name, profile] of Object.entries(agent.profiles ?? {})) {
+      if (profile.executor !== "ephemeral") continue;
+      if (profile.systemPrompt) {
+        await expect(
+          readFile(resolve(AGENT_DIR, profile.systemPrompt), "utf-8"),
+          `profile "${name}": systemPrompt ${profile.systemPrompt} is missing`
+        ).resolves.toBeTruthy();
+      }
+      for (const skill of profile.skills ?? []) {
+        await expect(
+          readFile(resolve(HARNESS_ROOT, "skills", "core", skill, "SKILL.md"), "utf-8"),
+          `profile "${name}": skill "${skill}" has no SKILL.md`
+        ).resolves.toBeTruthy();
+      }
+    }
+  });
+
+  it("the coding profile is a sub-agent, not the install's agent", async () => {
+    // The point of the profile: a container run is told it is a coding agent,
+    // not someone's assistant. Without this it inherits PERSONA + SYSTEM.
+    const agent = await shippedAgent();
+    const coding = agent.profiles?.coding;
+    expect(coding, "no `coding` profile in agent.json").toBeDefined();
+    expect(coding?.executor).toBe("ephemeral");
+    expect(coding?.systemPrompt).toBeTruthy();
+    expect(coding?.grant ?? "user").toBe("user");
+    expect(coding?.skills).toContain("cloud-coding-session");
+  });
+
   it("the cloud profile exists and keeps nothing that needs the control API", async () => {
     // It is the smoke-test profile for the ephemeral lane (containers/README.md).
     // Dropping `reply` is not an oversight: a cloud run's result comes home

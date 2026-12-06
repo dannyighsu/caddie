@@ -42,7 +42,13 @@ It's the agent's data, not app code. Don't reintroduce repo-relative workspace
 paths.
 
 Its system prompt is `harness/agent/PERSONA.md` followed by
-`harness/agent/SYSTEM.md`. `SYSTEM.md` is committed and shared by every
+`harness/agent/SYSTEM.md` — unless a profile sets `systemPrompt`, which replaces
+both with one file in the agent directory and withholds the persona-shaped run
+context (shared preferences, team directory, per-member standing instructions).
+That exists for runs that are **not** the install's agent: a cloud coding run is
+a sub-agent working on a repo in a container, and telling it that it is
+someone's assistant is both wasted context and the wrong instructions. The
+shipped case is the `coding` profile with `harness/agent/CODING.md`. `SYSTEM.md` is committed and shared by every
 install, so it names no person, place or household; who the agent is and whom
 it serves goes in `PERSONA.md`, which is untracked. The same split holds for
 skills: `harness/skills/core/` is shared and names nobody, and the agent's own

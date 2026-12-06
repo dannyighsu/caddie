@@ -1,0 +1,90 @@
+---
+name: cloud-coding-session
+description: Set up and resume work on a repository inside an ephemeral container — clone it at the workspace root, create or recover the task branch, push before every turn ends, and recover after the container has slept. Use at the start of every turn of a cloud coding session, and before reporting a turn finished.
+---
+
+## Cloud coding session
+
+The container you are in keeps your conversation but not your disk. This skill
+is the two procedures that follow from that: **start a turn by establishing
+ground truth**, and **end a turn by making the work survive**.
+
+Run the start procedure at the beginning of *every* turn, including the first.
+It is three commands and it is the only way to tell "my files are here" from "I
+remember my files being here".
+
+## Start of turn
+
+```bash
+cd "$CADDIE_WORKSPACE"
+ls -A                     # empty? the container slept, or this is turn one
+git -C . status 2>/dev/null || true
+```
+
+**If the workspace has the repo**, you are on the same instance as last turn.
+Confirm where you actually are before trusting anything you remember:
+
+```bash
+git status --short --branch
+git log --oneline -3
+```
+
+**If the workspace is empty**, clone the repo *at the workspace root* — not into
+a subdirectory. Claude Code discovers `CLAUDE.md` / `AGENTS.md` from the working
+directory, so a repo one level down means the project's own conventions never
+load:
+
+```bash
+cd "$CADDIE_WORKSPACE"
+gh repo clone <owner>/<repo> .          # the dot matters
+git checkout <task-branch> 2>/dev/null || git checkout -b <task-branch>
+```
+
+Then install what the repo needs (`pnpm install`, `npm ci`, `uv sync` — whatever
+it uses) before you start reading code, since you'll want the tests.
+
+**If you recovered from a sleep, say so in your reply** — one line at the top:
+the container restarted, you re-cloned, and what state the branch is in. Don't
+bury it, and don't pretend continuity you don't have.
+
+## Branch naming
+
+One branch per session, named for the task, created once and reused for every
+turn: `<something-short-and-kebab>`. Put it in your first reply so the person —
+and your later self, after a sleep — can find it.
+
+## End of turn
+
+**Before you write your final message**, make the work survive:
+
+```bash
+git add -A
+git commit -m "<what changed>"   # WIP is fine; existing beats tidy
+git push -u origin <task-branch>
+```
+
+Then report: the branch, what you changed, what you ran, what's left.
+
+A turn that ends without a push has thrown its work away, and the next turn will
+not know. If there is genuinely nothing to commit, say that rather than
+skipping the check.
+
+## Opening the pull request
+
+When the work is ready for review:
+
+```bash
+gh pr create --title "<title>" --body "<what, why, how you verified it>"
+```
+
+Say how you verified it — the commands you ran and their result — or say
+plainly that you couldn't. Never merge it; review is the point. Never
+force-push, never rewrite pushed history, never push to the default branch.
+
+## What this container cannot do
+
+- No mail, no calendar, no channel posts, no `reply` tool. Your final message is
+  the reply.
+- Headless chromium only — no logged-in browser sessions.
+- A command refused by policy is a thing to report, not to route around: say
+  which command and what you were doing.
