@@ -182,6 +182,133 @@ describe("createLauncher", () => {
     expect(call.prompt).toContain("Today is {{date}}.");
   });
 
+  describe("a profile may replace the system prompt", () => {
+    /** agent.json with one profile, plus the files a run reads. */
+    function mockAgent(profile: Record<string, unknown>, files: Record<string, string> = {}) {
+      mockFs.readFile.mockImplementation(async (path: any) => {
+        const p = String(path);
+        if (p.endsWith("agent.json")) {
+          return JSON.stringify({ capabilities: [], profiles: { sub: profile } });
+        }
+        for (const [name, body] of Object.entries(files)) {
+          if (p.endsWith(name)) return body;
+        }
+        if (/PERSONA\.md$/.test(p)) return "You are the assistant to a household.";
+        if (/SYSTEM\.md$/.test(p)) return "How the assistant works: reply, email, calendar.";
+        throw new Error(`Unmocked readFile: ${p}`);
+      });
+    }
+
+    it("uses the named file instead of PERSONA + SYSTEM", async () => {
+      mockAgent({ systemPrompt: "CODING.md" }, { "CODING.md": "You are a coding agent." });
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+      await launcher.launch({ identity: ID, profile: "sub", prompt: "fix the bug" });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).toContain("You are a coding agent.");
+      expect(prompt).not.toContain("assistant to a household");
+      expect(prompt).not.toContain("reply, email, calendar");
+    });
+
+    it("still interpolates template variables", async () => {
+      mockAgent({ systemPrompt: "CODING.md" }, { "CODING.md": "Repo: {{repo}}." });
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+      await launcher.launch({
+        identity: ID,
+        profile: "sub",
+        prompt: "go",
+        context: { repo: "MatildaAI/matilda" },
+      });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).toContain("Repo: MatildaAI/matilda.");
+    });
+
+    it("withholds the persona-shaped run context from a sub-agent", async () => {
+      // A run that isn't the agent has no business holding the agent's roster
+      // or instructions addressed to the agent.
+      mockAgent({ systemPrompt: "CODING.md" }, { "CODING.md": "You are a coding agent." });
+      mockFs.readdir.mockResolvedValue([] as any);
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+        team: () => [{ name: "Someone", emails: ["someone@example.com"] }],
+      });
+
+      await launcher.launch({ identity: ID, profile: "sub", prompt: "fix the bug" });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).not.toContain("Team directory");
+      expect(prompt).not.toContain("someone@example.com");
+      // Mechanism still travels: the run has to know where it is and who asked.
+      expect(prompt).toContain("Trust tier: team");
+      expect(prompt).toContain("Run record path:");
+    });
+
+    it("keeps the team directory for a run that is the agent", async () => {
+      // The same launcher, same identity, no systemPrompt — the control case,
+      // so the test above can't pass for the wrong reason.
+      mockAgent({ grant: "user" });
+      mockFs.readdir.mockResolvedValue([] as any);
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+        team: () => [{ name: "Someone", emails: ["someone@example.com"] }],
+      });
+
+      await launcher.launch({ identity: ID, profile: "sub", prompt: "hello" });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).toContain("Team directory");
+      expect(prompt).toContain("someone@example.com");
+    });
+
+    it("fails the run when the named file is missing", async () => {
+      // Same strictness as a missing PERSONA: launching an agent with no
+      // instructions is worse than not launching it.
+      mockAgent({ systemPrompt: "MISSING.md" });
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+      // Throws rather than returning a failed result, exactly as a missing
+      // PERSONA.md does — the run never reaches the runtime either way.
+      await expect(
+        launcher.launch({ identity: ID, profile: "sub", prompt: "go" })
+      ).rejects.toThrow("MISSING.md");
+      expect(runtime.execute).not.toHaveBeenCalled();
+    });
+
+    it("cannot read outside the agent directory", async () => {
+      // A profile is config; config does not get to name an arbitrary path.
+      const reads: string[] = [];
+      mockFs.readFile.mockImplementation(async (path: any) => {
+        const p = String(path);
+        reads.push(p);
+        if (p.endsWith("agent.json")) {
+          return JSON.stringify({
+            capabilities: [],
+            profiles: { sub: { systemPrompt: "../../etc/passwd" } },
+          });
+        }
+        if (p.endsWith("passwd")) return "root:x:0:0";
+        throw new Error(`Unmocked readFile: ${p}`);
+      });
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+      await launcher.launch({ identity: ID, profile: "sub", prompt: "go" });
+
+      expect(reads.some((p) => p === "/agent/passwd")).toBe(true);
+      expect(reads.some((p) => p.includes("etc/passwd"))).toBe(false);
+    });
+  });
+
   it("combines persona and prompt with separator", async () => {
     const runtime = mockRuntime();
     const launcher = createLauncher(runtime, {

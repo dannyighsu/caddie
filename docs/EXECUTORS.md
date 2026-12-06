@@ -232,6 +232,25 @@ Every request for one run must carry the same lane. A poll on the wrong lane
 reaches an instance that never had the run and reads as "the container slept
 mid-run".
 
+## The coding sub-agent
+
+The `coding` profile is what an ephemeral run normally is: `executor:
+"ephemeral"`, every capability that needs the orchestrator removed,
+`web-search` plus built-in tools, the `user` grant, and — the part that makes it
+a different *agent* rather than a trimmed one — `systemPrompt: "CODING.md"`.
+
+A profile's `systemPrompt` replaces `PERSONA.md` + `SYSTEM.md` with one file,
+and suppresses the persona-shaped run context (shared preferences, the team
+directory, per-member standing instructions). A container run working on a
+repository is a sub-agent: it has no mail, no calendar and no roster, so being
+told it is an executive assistant costs context and misdirects it. Mechanism
+still travels — trust tier, run paths, job files, secret names.
+
+The one skill it mounts, `cloud-coding-session`, is the procedure that makes the
+session survive the disk: establish ground truth at the start of a turn, clone
+at the workspace root (so the repo's own `CLAUDE.md` loads), push the branch
+before the turn ends, and say so when a sleep forced a re-clone.
+
 ## Relay: how a cloud run answers a person
 
 A cloud run cannot call `reply()` — the egress capabilities declare

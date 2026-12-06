@@ -12,6 +12,15 @@
       "grant": "user",
       "executor": "ephemeral"
     },
+    "coding": {
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "addCapabilities": ["web-search"],
+      "skills": ["cloud-coding-session"],
+      "systemPrompt": "CODING.md",
+      "enableChrome": false,
+      "grant": "user",
+      "executor": "ephemeral"
+    },
     "compliant": {
       "removeCapabilities": ["notion", "google-gmail", "email", "browser", "linear", "artifacts"],
       "enableChrome": false,
