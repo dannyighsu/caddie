@@ -42,9 +42,13 @@ def is_tool_result(entry):
     return False
 
 
-turns = 0
+# One model response is written as several entries, one per content block
+# (thinking, text, each tool call), all sharing the response's `message.id`.
+# `--max-turns` counts responses, so count distinct ids; counting entries
+# warns about a third of the budget early. An entry with no id counts alone.
+responses = set()
 with open(sys.argv[1]) as handle:
-    for line in handle:
+    for number, line in enumerate(handle):
         try:
             entry = json.loads(line)
         except Exception:
@@ -54,11 +58,14 @@ with open(sys.argv[1]) as handle:
         # Older transcripts key the speaker as `role`; current ones use `type`.
         kind = entry.get("type") or entry.get("role")
         if kind == "user":
+            # A new turn starts here and the budget resets with it. A message
+            # steered into a turn in flight resets it too: simpler than telling
+            # the two apart, and the CLI's own --max-turns still bounds the turn.
             if not is_tool_result(entry) and not entry.get("isMeta"):
-                turns = 0  # a new turn starts here; the budget resets with it
+                responses = set()
         elif kind == "assistant":
-            turns += 1
-print(turns)
+            responses.add((entry.get("message") or {}).get("id") or ("line", number))
+print(len(responses))
 PY
 )
 

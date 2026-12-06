@@ -180,6 +180,36 @@ describe("turn-limit-warning.sh", () => {
       expect(contextOf(runHook(withoutResults, 150))).toContain("5 turns left");
     });
 
+    it("counts a response written as several content blocks once", () => {
+      // The CLI writes thinking, text and each tool call as separate entries
+      // sharing one message.id; --max-turns counts the response, not the blocks.
+      const dir = join(tmpdir(), `turn-limit-blocks-${Date.now()}`);
+      mkdirSync(dir, { recursive: true });
+      tmpPaths.push(dir);
+      const lines = [JSON.stringify({ type: "user", message: { role: "user", content: "go" } })];
+      for (let i = 0; i < 100; i++) {
+        for (const block of ["thinking", "text", "tool_use"]) {
+          lines.push(
+            JSON.stringify({
+              type: "assistant",
+              message: { id: `msg_${i}`, role: "assistant", content: [{ type: block }] },
+            })
+          );
+        }
+        lines.push(
+          JSON.stringify({
+            type: "user",
+            message: { role: "user", content: [{ type: "tool_result", content: "ok" }] },
+          })
+        );
+      }
+      const path = join(dir, "transcript.jsonl");
+      writeFileSync(path, lines.join("\n"));
+      // 300 entries, but 100 responses: well inside a 150 budget.
+      expect(runHook(path, 150)).toBe("");
+      expect(contextOf(runHook(path, 105))).toContain("5 turns left");
+    });
+
     it("does not charge a subagent's turns to the parent", () => {
       const tp = tracked(makeTranscript({ assistantTurns: 100, sidechainTurns: 60 }));
       expect(runHook(tp, 150)).toBe("");
