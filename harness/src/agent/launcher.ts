@@ -410,8 +410,28 @@ export interface LaunchedSession {
    * the message rather than folded into the run context, which is rendered once
    * and belongs to the session as a whole.
    */
-  send(prompt: string, opts?: { currentTime?: string; turnContext?: string }): Promise<AgentResult>;
+  send(prompt: string, opts?: SendOpts): Promise<SessionTurn>;
   close(): Promise<void>;
+}
+
+export interface SendOpts {
+  currentTime?: string;
+  turnContext?: string;
+}
+
+/** The outcome of a `send()`: the turn's result, and whether it was a steer. */
+export interface SessionTurn {
+  result: AgentResult;
+  /**
+   * True when this message joined a turn that was already running rather than
+   * starting one of its own.
+   *
+   * The caller needs this. Both the message that started the turn and the one
+   * that steered it settle on the same result, so whoever treats a result as
+   * "my run finished" must know which of them owns it — otherwise one turn's
+   * reply is delivered twice and billed twice.
+   */
+  steered: boolean;
 }
 
 export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherConfig) {
@@ -959,15 +979,21 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
           turnContext: sendOpts.turnContext,
         });
         continuing = true;
+        // Read before the send, not after: once the message is in, the session
+        // is busy either way and the distinction is gone.
+        const steered = session.busy;
         try {
           const result = await session.send(fullPrompt);
           return {
-            success: !result.error,
-            output: result.output,
-            rawText: result.rawText,
-            sessionId: result.sessionId,
-            error: result.error,
-            usage: result.usage,
+            steered,
+            result: {
+              success: !result.error,
+              output: result.output,
+              rawText: result.rawText,
+              sessionId: result.sessionId,
+              error: result.error,
+              usage: result.usage,
+            },
           };
         } finally {
           if (session.closed) await finish();

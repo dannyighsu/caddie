@@ -40,9 +40,26 @@ export interface InboundPromptInput {
   /** Set when the thread was created by one of the agent's own tasks. */
   threadContext?: ThreadContext | null;
   attachments?: Attachment[];
+  /**
+   * True when this message is another turn of a *live* agent session (see
+   * lib/live-sessions.ts) rather than the first prompt of a fresh run.
+   *
+   * A continuing turn drops what the session already has: the conversation
+   * history (the engine holds the real thing, not a 20-turn render of it), the
+   * source-task facts, and the delivery contract. It keeps what changes per
+   * message — the channel envelope, who sent this one, and its attachments.
+   */
+  continuing?: boolean;
 }
 
 export function assembleInboundPrompt(input: InboundPromptInput): string {
+  if (input.continuing) {
+    const channelPreamble = input.promptContext ? input.promptContext + "\n\n---\n\n" : "";
+    return (
+      channelPreamble +
+      buildPromptWithHistory([], input.text, input.identity, input.attachments)
+    );
+  }
   // If this thread was created by one of the agent's own tasks (e.g. a
   // recurring reminder), prepend the source-task facts so the agent can trace
   // the reply back to the task and act on it (e.g. stop the reminder).
