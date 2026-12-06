@@ -1,0 +1,170 @@
+/**
+ * Runner
+ *
+ * The other side of the wire: what executes a run *inside* an ephemeral
+ * container.
+ *
+ * It is deliberately thin. The launcher is the harness's one implementation of
+ * "run the agent", and it runs here unchanged — the same skills mount, the same
+ * placement check, the same run-context assembly, the same permission policy.
+ * The runner's whole job is to make the container look like the machine the
+ * launcher expects before calling it:
+ *
+ *   1. Materialize the provisioned environment — as the agent's `.env`, which
+ *      is where the launcher reads secrets from and how their names (never
+ *      their values) reach the run context, and in `process.env`, which is
+ *      where capability `${VAR}` references resolve from.
+ *   2. Restore the session transcript, so `claude --resume <sessionId>` finds
+ *      the conversation the orchestrator is continuing.
+ *   3. Launch.
+ *   4. Export the transcript so the result can carry it home.
+ *
+ * Runs are tracked in memory by `runId` because the container is the thing that
+ * holds them: it stays awake between turns (its inactivity timeout), and if it
+ * sleeps, its runs are gone — which is exactly what the dispatcher's 404 branch
+ * means. Nothing here persists; persistence is the orchestrator's job.
+ */
+
+import { mkdir, writeFile } from "fs/promises";
+import { resolve } from "path";
+import { randomUUID } from "crypto";
+import type { AgentResult } from "../agent/types.js";
+import type { RunDispatcher } from "./dispatch.js";
+import { reviveInput, type RunRequest, type RunStatus } from "./protocol.js";
+import { SECRETS_FILE } from "./secrets.js";
+import { exportSession, restoreSession } from "./transcript.js";
+
+export interface RunnerConfig {
+  /** The launcher, built for this container's agent dir and workspace. */
+  launcher: RunDispatcher;
+  /** The agent definition directory inside the container. */
+  agentDir: string;
+  /** The workspace the run executes in (`/workspace` in the image). */
+  workspace: string;
+  /** Home directory holding `.claude/projects`. Defaults to the real one. */
+  home?: string;
+  /**
+   * How long a finished run's result is kept for collection. The dispatcher
+   * polls every few seconds, so this only has to outlive a brief network
+   * problem — not the conversation, which lives on the orchestrator.
+   */
+  resultTtlMs?: number;
+}
+
+const DEFAULT_RESULT_TTL_MS = 10 * 60 * 1000;
+
+/** Quote a value for an `.env` line. */
+function envLine(name: string, value: string): string {
+  return `${name}="${value.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/**
+ * Write the provisioned environment into the container.
+ *
+ * Both halves matter. The file is what the launcher reads (and what makes the
+ * run context list the secret names the way a local run does); `process.env` is
+ * what the MCP resolver interpolates `${VAR}` from when it builds capability
+ * servers. Writing only one of the two produces a run that believes it has a
+ * credential it can't use, or can use one it was never told about.
+ */
+export async function materializeEnv(
+  env: Record<string, string>,
+  agentDir: string
+): Promise<void> {
+  await mkdir(agentDir, { recursive: true });
+  const lines = Object.entries(env).map(([name, value]) => envLine(name, value));
+  await writeFile(resolve(agentDir, SECRETS_FILE), `${lines.join("\n")}\n`, {
+    encoding: "utf-8",
+    mode: 0o600,
+  });
+  for (const [name, value] of Object.entries(env)) process.env[name] = value;
+}
+
+interface TrackedRun {
+  status: RunStatus;
+  finishedAt?: number;
+}
+
+export function createRunner(config: RunnerConfig) {
+  const {
+    launcher,
+    agentDir,
+    workspace,
+    home,
+    resultTtlMs = DEFAULT_RESULT_TTL_MS,
+  } = config;
+
+  const runs = new Map<string, TrackedRun>();
+
+  function sweep(): void {
+    const cutoff = Date.now() - resultTtlMs;
+    for (const [id, run] of runs) {
+      if (run.finishedAt !== undefined && run.finishedAt < cutoff) runs.delete(id);
+    }
+  }
+
+  /** Execute one run to completion. Never throws: a crash is a failed result. */
+  async function execute(runId: string, request: RunRequest): Promise<void> {
+    const input = reviveInput(request.input);
+    let result: AgentResult;
+    try {
+      await materializeEnv(request.env, agentDir);
+      if (request.transcript) {
+        const path = await restoreSession(request.transcript, { workspace, home });
+        console.log(`[Runner] Restored session ${request.transcript.sessionId} to ${path}`);
+      }
+      result = await launcher.launch(input);
+    } catch (err) {
+      const message = err instanceof Error ? err.stack || err.message : String(err);
+      console.error(`[Runner] Run ${runId} threw: ${message}`);
+      result = {
+        success: false,
+        output: null,
+        rawText: "",
+        sessionId: input.sessionId ?? "",
+        error: `The ephemeral runner failed before the agent returned: ${message}`,
+      };
+    }
+
+    // Export even on failure. A run that errored mid-conversation is one the
+    // person may still reply to, and it's the one whose transcript a human most
+    // wants to read.
+    const transcript = result.sessionId
+      ? await exportSession(result.sessionId, { workspace, home }).catch(() => null)
+      : null;
+
+    runs.set(runId, {
+      status: { status: "done", result, ...(transcript ? { transcript } : {}) },
+      finishedAt: Date.now(),
+    });
+    sweep();
+  }
+
+  return {
+    /** Accept a run and start it. Returns the id to poll. */
+    start(request: RunRequest): string {
+      const runId = randomUUID();
+      runs.set(runId, { status: { status: "running" } });
+      // Deliberately not awaited: `POST /run` answers immediately and the
+      // dispatcher polls. `execute` never rejects, so there is nothing to
+      // unhandle.
+      void execute(runId, request);
+      return runId;
+    },
+
+    /** The run's status, or null if this container never had it (or forgot it). */
+    status(runId: string): RunStatus | null {
+      return runs.get(runId)?.status ?? null;
+    },
+
+    /** Whether any run is still in flight — the container's "don't sleep" signal. */
+    busy(): boolean {
+      for (const run of runs.values()) {
+        if (run.status.status === "running") return true;
+      }
+      return false;
+    },
+  };
+}
+
+export type Runner = ReturnType<typeof createRunner>;

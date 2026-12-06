@@ -170,6 +170,16 @@ export interface AgentInput {
   /** Which named profile to run as. Omit for the agent's base configuration. */
   profile?: string;
   /**
+   * Pins this run to an executor class, overriding the profile and the agent.
+   *
+   * For stickiness, not for choosing: a conversation's later turns have to run
+   * where its first one did, because `--resume` needs that session's transcript
+   * and the ledger entry needs to end up in one place. The portal sets this
+   * from the executor the conversation was opened on. Omit for a fresh run and
+   * the profile decides. See docs/EXECUTORS.md.
+   */
+  executor?: ExecutorClass;
+  /**
    * Origin identity for this run — trust tier, sender, and origin channel,
    * bundled so they always travel together. Required: every entry point must
    * state who is driving the run and at what trust.
@@ -215,4 +225,10 @@ export interface AgentResult {
   error?: string;
   /** Token usage and cost metadata, if available. */
   usage?: Record<string, unknown>;
+  /**
+   * Which executor class actually ran it. Set by the dispatcher, so the caller
+   * can record where a conversation lives (stickiness) and a reader of the run
+   * ledger can tell a cloud run from a local one.
+   */
+  executor?: ExecutorClass;
 }

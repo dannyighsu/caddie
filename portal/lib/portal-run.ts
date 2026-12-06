@@ -8,11 +8,13 @@
  */
 
 import { getLauncher } from "./harness";
+import type { ExecutorClass } from "@caddie/harness";
 import {
   createConversation,
   getConversation,
   appendMessages,
   updateSessionId,
+  updateConversationExecutor,
   type Message,
 } from "./db";
 import { currentTimePST } from "./helpers";
@@ -91,6 +93,10 @@ export async function runPortalAgent(
   try {
     const launcher = getLauncher();
     const result = await launcher.launch({
+      // Pinned to wherever this conversation's first run was placed: the
+      // session transcript `--resume` needs is on that machine, and a profile
+      // whose executor changed must not strand a live conversation.
+      executor: (conversation.executor as ExecutorClass | null) ?? undefined,
       profile: input.profile,
       identity: toRunIdentity(portalIdentity(input.portalOwner)),
       prompt: input.prompt,
@@ -118,6 +124,11 @@ export async function runPortalAgent(
 
     if (result.sessionId) {
       await updateSessionId(conversation.id, result.sessionId);
+    }
+    // Record where it actually ran, not where it was meant to: a no-op after
+    // the first run, and the thing later turns are pinned to.
+    if (result.executor) {
+      await updateConversationExecutor(conversation.id, result.executor);
     }
 
     await finishFromResult(runId, result);

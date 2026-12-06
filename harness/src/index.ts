@@ -6,6 +6,8 @@
  *   createRuntime()  — create an agent runtime from config
  *   workspaceDir() — the agent's working directory ($WORKSPACE_DIR or ~/.caddie)
  *   checkPlacement() — may a run execute on this executor class?
+ *   createDispatcher() — place a run on its executor and run it there
+ *   createRunner()   — execute a dispatched run inside an ephemeral container
  *
  * Types:
  *   AgentConfig, AgentInput, AgentResult
@@ -81,6 +83,51 @@ export {
   type PlacementQuery,
   type UnmetRequirement,
 } from "./executor/placement.js";
+export {
+  loadSecretPolicy,
+  loadAgentSecrets,
+  provisionRunEnv,
+  secretScope,
+  hostOnlyRefs,
+  declaredEnvRefs,
+  DENY_ALL_POLICY,
+  SECRET_POLICY_FILE,
+  SECRETS_FILE,
+  type SecretPolicy,
+  type SecretScope,
+  type ProvisionedEnv,
+} from "./executor/secrets.js";
+export {
+  createDispatcher,
+  effectiveExecutor,
+  type RunDispatcher,
+  type DispatchConfig,
+} from "./executor/dispatch.js";
+export {
+  createRemoteDispatcher,
+  type RemoteDispatcherConfig,
+} from "./executor/remote.js";
+export {
+  createRunner,
+  materializeEnv,
+  type Runner,
+  type RunnerConfig,
+} from "./executor/runner.js";
+export {
+  exportSession,
+  restoreSession,
+  transcriptPath,
+  projectDirFor,
+  type SessionTranscript,
+} from "./executor/transcript.js";
+export {
+  serializeInput,
+  reviveInput,
+  type RunRequest,
+  type RunAccepted,
+  type RunStatus,
+  type SerializedAgentInput,
+} from "./executor/protocol.js";
 
 // Permission policy (single source of truth: harness/permissions.json)
 export {

@@ -12,7 +12,6 @@
 
 import { readFile, mkdir, symlink, lstat, readdir, copyFile, unlink, rm, readlink } from "fs/promises";
 import { resolve, dirname } from "path";
-import { parseEnv } from "util";
 import type { AgentRuntime, RuntimeFactory } from "../runtime/types.js";
 import { workspaceDir } from "../workspace.js";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
@@ -26,6 +25,7 @@ import {
 import { runResolvers } from "../resolver/runner.js";
 import { checkPlacement, describePlacementRefusal } from "../executor/placement.js";
 import { DEFAULT_EXECUTOR } from "../executor/types.js";
+import { loadAgentSecrets, loadSecretPolicy } from "../executor/secrets.js";
 import type { TeamMember } from "../team/roster.js";
 import {
   journalConfig,
@@ -83,23 +83,6 @@ export interface LauncherConfig {
 async function loadAgentConfig(agentDir: string): Promise<AgentConfig> {
   const content = await readFile(resolve(agentDir, "agent.json"), "utf-8");
   return JSON.parse(content) as AgentConfig;
-}
-
-/**
- * The agent's own secrets: API tokens its jobs use, as `NAME=value` lines.
- * Not tracked (gitignored by `.env*`), and kept apart from the portal's
- * `.env.local` so the agent's environment holds only what's put here on
- * purpose. Read on every run, so a new token needs no restart.
- */
-export const SECRETS_FILE = ".env";
-
-async function loadAgentSecrets(agentDir: string): Promise<Record<string, string>> {
-  try {
-    const content = await readFile(resolve(agentDir, SECRETS_FILE), "utf-8");
-    return parseEnv(content) as Record<string, string>;
-  } catch {
-    return {}; // No secrets file
-  }
 }
 
 /** Who this install's agent is. Not tracked: each install writes its own. */
@@ -392,11 +375,17 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // an egress IP that changes every run. That looks like working tools and
     // fails as a confusing mid-turn error, or worse, as an account lockout. A
     // run refused at placement names the capability and what it needed.
+    //
+    // The secret policy is part of the question: a capability whose `${VAR}`
+    // the install keeps on the orchestrator is as unplaceable on a container as
+    // one that needs the browser profile, and for the same reason — it would
+    // mount with a blank credential. See ../executor/secrets.ts.
     const placement = await checkPlacement({
       capabilities: agent.capabilities,
       enableChrome: agent.enableChrome,
       executor: agent.executor,
       capabilitiesDir,
+      secretPolicy: await loadSecretPolicy(resolve(agentDir, "..")),
     });
     if (!placement.placeable) {
       const reason = describePlacementRefusal(placement);
