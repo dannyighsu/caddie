@@ -15,6 +15,7 @@ const mockReadFile = vi.mocked(fs.readFile);
 
 const policy: SecretPolicy = {
   exportable: { ANTHROPIC_API_KEY: "model credentials", GH_TOKEN: "git access" },
+  conflicts: {},
   harnessProvided: ["HARNESS_ROOT", "CADDIE_WORKSPACE"],
 };
 
@@ -37,6 +38,7 @@ describe("loadSecretPolicy", () => {
     );
     await expect(loadSecretPolicy("/harness")).resolves.toEqual({
       exportable: {},
+      conflicts: {},
       harnessProvided: [],
     });
   });
@@ -115,6 +117,56 @@ describe("provisionRunEnv", () => {
       perRun: { GH_TOKEN: "ghs-short-lived" },
     });
     expect(env.GH_TOKEN).toBe("ghs-short-lived");
+  });
+
+  describe("conflicts", () => {
+    // The real case: Claude Code uses ANTHROPIC_API_KEY whenever it is set, so
+    // a run handed both credentials bills the API while the install believes
+    // its subscription is paying.
+    const modelCreds: SecretPolicy = {
+      exportable: {
+        ANTHROPIC_API_KEY: "api billing",
+        CLAUDE_CODE_OAUTH_TOKEN: "the subscription",
+      },
+      conflicts: { ANTHROPIC_API_KEY: "CLAUDE_CODE_OAUTH_TOKEN" },
+      harnessProvided: [],
+    };
+
+    it("withholds the loser when both are present, and says so", () => {
+      const { env, withheld } = provisionRunEnv({
+        executor: "ephemeral",
+        secrets: { ANTHROPIC_API_KEY: "sk-ant-x", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat-x" },
+        policy: modelCreds,
+      });
+      expect(env).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat-x" });
+      expect(withheld).toEqual(["ANTHROPIC_API_KEY"]);
+    });
+
+    it("leaves the loser alone when the winner isn't there", () => {
+      const { env, withheld } = provisionRunEnv({
+        executor: "ephemeral",
+        secrets: { ANTHROPIC_API_KEY: "sk-ant-x" },
+        policy: modelCreds,
+      });
+      expect(env).toEqual({ ANTHROPIC_API_KEY: "sk-ant-x" });
+      expect(withheld).toEqual([]);
+    });
+
+    it("resolves against per-run values too", () => {
+      const { env } = provisionRunEnv({
+        executor: "ephemeral",
+        secrets: { ANTHROPIC_API_KEY: "sk-ant-x" },
+        policy: modelCreds,
+        perRun: { CLAUDE_CODE_OAUTH_TOKEN: "brokered" },
+      });
+      expect(env).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: "brokered" });
+    });
+
+    it("does not apply to a persistent run — nothing is being shipped", () => {
+      const secrets = { ANTHROPIC_API_KEY: "sk-ant-x", CLAUDE_CODE_OAUTH_TOKEN: "oat" };
+      const { env } = provisionRunEnv({ executor: "persistent", secrets, policy: modelCreds });
+      expect(env).toEqual(secrets);
+    });
   });
 });
 

@@ -41,6 +41,17 @@ export interface SecretPolicy {
   /** Name -> why it may leave the machine. Everything else is host-only. */
   exportable: Record<string, string>;
   /**
+   * Loser -> winner. Two exportable names that must not travel together,
+   * because the tool that reads them has its own precedence and would pick the
+   * one the install didn't mean. The only case today is model credentials:
+   * Claude Code ranks `ANTHROPIC_API_KEY` above `CLAUDE_CODE_OAUTH_TOKEN` and
+   * in `-p` mode uses the key whenever it is set, so an install that lends its
+   * subscription to cloud runs and *also* happens to hold an API key would
+   * bill the API and never be told. The loser is withheld, with the reason
+   * logged.
+   */
+  conflicts: Record<string, string>;
+  /**
    * Names that are not secrets: paths and endpoints the harness computes per
    * run and supplies on whichever machine the run lands on. Listed so a
    * capability referencing one isn't mistaken for one that needs a credential.
@@ -58,7 +69,11 @@ export interface SecretPolicy {
 export type SecretScope = "exportable" | "harness" | "host";
 
 /** Nothing leaves. What an unreadable or absent policy file means. */
-export const DENY_ALL_POLICY: SecretPolicy = { exportable: {}, harnessProvided: [] };
+export const DENY_ALL_POLICY: SecretPolicy = {
+  exportable: {},
+  conflicts: {},
+  harnessProvided: [],
+};
 
 /**
  * Read `harness/secrets.json`.
@@ -84,8 +99,13 @@ export async function loadSecretPolicy(harnessRoot: string): Promise<SecretPolic
   for (const [name, reason] of Object.entries(obj.exportable ?? {})) {
     if (typeof reason === "string") exportable[name] = reason;
   }
+  const conflicts: Record<string, string> = {};
+  for (const [loser, winner] of Object.entries(obj.conflicts ?? {})) {
+    if (typeof winner === "string") conflicts[loser] = winner;
+  }
   return {
     exportable,
+    conflicts,
     harnessProvided: (obj.harnessProvided ?? []).filter((n) => typeof n === "string"),
   };
 }
@@ -155,7 +175,21 @@ export function provisionRunEnv(query: ProvisionQuery): ProvisionedEnv {
     if (secretScope(name, policy) === "host") withheld.push(name);
     else env[name] = value;
   }
-  return { env: { ...env, ...perRun }, withheld: withheld.sort() };
+
+  // Resolve the policy's conflicts last, over the merged environment: a
+  // per-run value can be the winner too (a brokered model credential, say).
+  const merged = { ...env, ...perRun };
+  for (const [loser, winner] of Object.entries(policy.conflicts)) {
+    if (merged[loser] === undefined || merged[winner] === undefined) continue;
+    delete merged[loser];
+    withheld.push(loser);
+    console.warn(
+      `[Secrets] Withholding ${loser} from this run: ${winner} is also set, ` +
+        `and ${loser} would take precedence over it. See harness/secrets.json.`
+    );
+  }
+
+  return { env: merged, withheld: withheld.sort() };
 }
 
 /**

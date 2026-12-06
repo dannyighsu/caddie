@@ -136,6 +136,38 @@ Porting another secret to cloud runs is one line in the policy file with a
 stated reason. That is the deliberate act; what was out of scope was porting
 them all.
 
+### Model credentials
+
+The one credential every cloud run needs, and the one a container cannot
+inherit. A run on the orchestrator authenticates as the machine's own Claude
+login — the keychain on macOS, `~/.claude/.credentials.json` on Linux. A
+container has neither, and nothing in the image carries them.
+
+So the subscription travels as a token instead: `claude setup-token` mints a
+one-year, subscription-scoped OAuth token, the install puts it in
+`portal/.env.local` as `CLAUDE_CODE_OAUTH_TOKEN`, and the remote dispatcher
+provisions it per run. Cloud runs bill the subscription, not the API.
+
+Three properties of that worth knowing, because each one has a sharp edge:
+
+- **It outranks the stored login.** Claude Code's precedence puts the env var
+  above keychain credentials, so a local run that inherited it would silently
+  stop using the machine's own session. The runtime's env allowlist therefore
+  refuses this name from the host environment
+  (`harness/src/runtime/claude-code.ts` § `AGENT_ENV_DENY`); an install that
+  genuinely has no interactive login puts the token in the agent's `.env`,
+  which reaches a run as `additionalEnv` and is not filtered.
+- **An API key outranks *it*.** `ANTHROPIC_API_KEY` wins over the subscription
+  token, and in `-p` mode is used whenever present — a cloud run handed both
+  bills the API and reports nothing unusual. `harness/secrets.json` declares
+  that as a conflict and withholds the key, with the reason logged.
+- **It expires and does not refresh.** One year, no rotation, and no CLI to
+  revoke it; revocation is a manual step in the Claude.ai settings. It is a
+  credential for the whole account held by a container that runs repository
+  code, which is the strongest argument for the brokered control channel
+  (MAT-161) eventually handing out a short-lived credential per run instead of
+  a long-lived one in the container's environment.
+
 ## Getting results home
 
 A cloud run's result and its transcript come back in the dispatcher's own poll

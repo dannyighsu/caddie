@@ -46,11 +46,33 @@ const AGENT_ENV_NAMES = new Set([
 ]);
 const AGENT_ENV_PREFIXES = ["LC_", "XDG_", "ANTHROPIC_", "CLAUDE_"];
 
+/**
+ * Names never inherited from the host, even though a prefix above matches them.
+ *
+ * These are the install's *subscription* credential, minted with
+ * `claude setup-token` so that a cloud run can bill the subscription rather
+ * than the API (`harness/secrets.json`). The portal holds it for the ephemeral
+ * lane; a run on the orchestrator authenticates with the machine's own login
+ * instead. Two reasons it must not leak into a local run's environment:
+ *
+ * - It *outranks* the stored login, so inheriting it would quietly move every
+ *   local run onto a token that expires in a year and refreshes itself never.
+ * - It is a long-lived credential for the whole Claude account, and a local run
+ *   has Bash.
+ *
+ * An install with no interactive login (a headless orchestrator) puts it in the
+ * agent's own `.env`, which reaches the run as `additionalEnv` and is not
+ * filtered here. That is the deliberate route; this only stops the accidental
+ * one.
+ */
+const AGENT_ENV_DENY = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"]);
+
 /** The subset of `env` a run inherits. Exported for tests. */
 export function agentBaseEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
+    if (AGENT_ENV_DENY.has(key)) continue;
     if (AGENT_ENV_NAMES.has(key) || AGENT_ENV_PREFIXES.some((p) => key.startsWith(p))) {
       out[key] = value;
     }

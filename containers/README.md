@@ -25,26 +25,83 @@ differs.
 
 ## Build and deploy
 
+Build and deploy from the **live checkout**, not from a fresh clone: the image
+carries the install's own agent definition (`harness/agent/PERSONA.md`,
+`agent.json`, the agent's skills), and those are untracked. A clone has none of
+them, and CI cannot build this image for the same reason.
+
 ```bash
-docker build --platform linux/amd64 -f containers/Dockerfile -t caddie-runner .
+openssl rand -base64 32                         # the token; keep it, you need it twice
 cd containers/worker && pnpm install
 pnpm dlx wrangler secret put EXECUTOR_TOKEN     # must match the orchestrator's
-pnpm dlx wrangler deploy
+pnpm dlx wrangler deploy                        # wrangler builds the image itself
 ```
+
+`wrangler deploy` builds and pushes the image, so the Docker daemon has to be
+reachable by the user running it (`docker info` must work, not just
+`docker --version`). A plain `docker build --platform linux/amd64 -f
+containers/Dockerfile .` is a useful smoke test of the image alone.
 
 Then on the orchestrator, in `portal/.env.local`:
 
 ```
-EXECUTOR_ENDPOINT=https://caddie-runner.<account>.workers.dev
+EXECUTOR_ENDPOINT=https://caddie-runner.<workers-subdomain>.workers.dev
 EXECUTOR_TOKEN=<the same token>
+CLAUDE_CODE_OAUTH_TOKEN=<from `claude setup-token`>
 ```
 
-Both are required. With either missing, a run that asks for `ephemeral` fails
-with that reason — it never silently runs here instead.
+`EXECUTOR_ENDPOINT` and `EXECUTOR_TOKEN` are required, and have to be in the
+**portal's** environment: placing a run and posting it is the portal's work,
+done before any agent process exists. `harness/agent/.env` is read per run and
+injected into the run's subprocess — the thing being dispatched — so a token
+there never reaches the dispatcher. With either missing, a run that asks for
+`ephemeral` fails with that reason; it never silently runs here instead.
+
+`CLAUDE_CODE_OAUTH_TOKEN` is how a cloud run authenticates to the model on the
+install's subscription rather than on API billing. It can live in either file;
+the difference is whether *local* runs use it too. See docs/EXECUTORS.md §
+Model credentials and docs/SETUP.md § 11.
+
+## Smoke test
+
+The `cloud` profile in `harness/agent/agent.json` exists for this: `executor:
+"ephemeral"`, no skills, and every capability that needs the orchestrator
+removed — so it is placeable on a container, which
+`harness/src/executor/cloud-profile.shipped.test.ts` asserts against the real
+agent definition. It keeps `web-search` and the built-in tools, which is enough
+to prove a container runs the agent.
+
+```bash
+curl -s -X POST localhost:3000/api/control \
+  -H 'content-type: application/json' \
+  -d '{"action":"run","profile":"cloud","prompt":"Print node --version, the OS release and the current working directory, then stop."}'
+```
+
+The dispatcher posts the run, polls it, brings the result and the transcript
+home, and the response carries the run's output. A cloud run on this profile
+cannot `reply` or send mail — those capabilities need the control API, which is
+MAT-161 — so the control-API response and the portal's trace view are how you
+read it.
+
+Worth checking on the first run:
+
+- The portal log names the executor (`[Dispatch] Profile "cloud" -> ephemeral
+  executor`) and lists what the secret policy withheld.
+- The transcript appears under the orchestrator's `~/.claude/projects`, which is
+  what makes a cloud run visible to `introspect` and to the portal.
+- Cold start, wall time and cost for one run. Memory and disk bill on
+  *provisioned* size while an instance is awake, and an agent run is long and
+  mostly idle waiting on the model, so this is the number that decides whether
+  the lane is worth having.
 
 ## Constraints that shaped this
 
 - **amd64 only**, and the image must live in Cloudflare's managed registry.
+- **The scheduling policy is immutable.** `[[containers]]` defaults to the
+  deprecated `default` policy; moving to `durable_object` later means a
+  replacement application on a new Durable Object namespace, carrying over
+  neither instances nor DO storage. Nothing here persists in either, so the
+  move costs a redeploy today and more than that once something does.
 - **Disk is ephemeral.** A sleeping instance loses its disk; the next start is a
   fresh one from the image. The conversation therefore travels as a transcript
   (`harness/src/executor/transcript.ts`), and a coding run's real state belongs
