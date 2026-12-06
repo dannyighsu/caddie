@@ -67,10 +67,13 @@ it would both waste the cache prefix and re-assert a context that has moved on.
 
 ## Who may use an existing session
 
-Three things must match, as `SessionKey`: **trust tier**, **profile**, and
-**delivery mode**. All three were baked into the process when it was spawned —
-capabilities, secrets, the team directory and the delivery contract are all
-chosen from them and cannot be changed afterwards.
+Four things must match, as `SessionKey`: **trust tier**, **profile**,
+**delivery mode** and **executor**. All four were baked into the process when it
+was spawned — capabilities, secrets, the team directory, the delivery contract
+and the machine it runs on are all chosen from them and cannot be changed
+afterwards. (Only `persistent` runs have a live session to reuse at all; the
+executor is in the key so a conversation's pin can never be quietly crossed.
+See [EXECUTORS.md](EXECUTORS.md).)
 
 The trust tier is the one that matters. A guest's message injected into a team
 member's live session would execute with the team's capabilities, secrets and

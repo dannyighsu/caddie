@@ -97,6 +97,10 @@ export async function runPortalAgent(
       // session transcript `--resume` needs is on that machine, and a profile
       // whose executor changed must not strand a live conversation.
       executor: (conversation.executor as ExecutorClass | null) ?? undefined,
+      // One container lane per conversation: its turns land on the same
+      // instance, with the clone and the branch they left there. Ignored on
+      // the persistent executor.
+      lane: conversation.id,
       profile: input.profile,
       identity: toRunIdentity(portalIdentity(input.portalOwner)),
       prompt: input.prompt,

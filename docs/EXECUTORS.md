@@ -208,6 +208,71 @@ workspace. An ephemeral run has its own container and its own throwaway
 workspace, so it takes a lane of its own and runs in parallel
 (`runLockKey` in `portal/lib/scheduler.ts`).
 
+A **lane is one container instance**, and therefore one filesystem. The Worker
+routes on the `X-Caddie-Lane` header (`containers/worker/src/index.ts`), the
+dispatcher sets it from `AgentInput.lane`, and the portal sets *that* from the
+conversation id. So:
+
+- **Two turns of one conversation reach the same instance.** Inside the
+  30-minute window its clone, its branch and its `node_modules` are still
+  there — that is what makes a conversational coding session feel like one.
+- **Two conversations never share a workspace.** Different lanes, different
+  containers.
+- **A run with no conversation** — scheduled, triggered, one-off — goes to the
+  shared `default` lane, which is right for work that brings its own state and
+  leaves none behind.
+- **A lane runs one run at a time.** The runner refuses a second concurrent run
+  with `409` (`start()` returns null), and the dispatcher turns that into "your
+  earlier turn is still running" rather than an error. This is not a limitation
+  to lift: two runs in one clone corrupt each other, and parallelism belongs to
+  the lane, not to the container. The Worker can't enforce it — it routes, and
+  cannot see what an instance is doing — so the runner has to.
+
+Every request for one run must carry the same lane. A poll on the wrong lane
+reaches an instance that never had the run and reads as "the container slept
+mid-run".
+
+## Relay: how a cloud run answers a person
+
+A cloud run cannot call `reply()` — the egress capabilities declare
+`control-api` and placement refuses them (above). That does **not** mean an
+inbound conversation can't be placed on `ephemeral`; it means the *orchestrator*
+delivers the answer:
+
+| | persistent | ephemeral |
+|---|---|---|
+| Delivery mode | `tool` — the agent calls `reply()` mid-run | `auto` — the run's final text *is* the reply |
+| Who posts to the channel | the control API, during the run | the portal, when the run returns |
+| Mid-turn steering | yes, live session | no; each message is its own run, resumed by session id |
+
+`portal/lib/messaging.ts` forces `auto` for a conversation pinned to
+`ephemeral`. That also makes the prompt correct, because `assembleInboundPrompt`
+tells the agent which of the two regimes it is in — so a cloud run is told its
+final text is the response rather than being handed a `reply` tool it hasn't
+got.
+
+What the relay doesn't give you is an *unprompted* interim message from a cloud
+run ("still going, found something odd"); that needs the brokered control
+channel (MAT-161). Everything else about the back-and-forth works without it.
+
+## Stickiness
+
+`conversations.executor` records the executor a conversation's first run
+actually landed on, and every later turn is pinned to it — written from the
+run's result, so it is fact rather than intent and a run refused placement never
+pins anything. Both entry points honour it: `portal/lib/portal-run.ts` (the
+console) and `portal/lib/messaging.ts` (every inbound channel).
+
+Pinning rather than re-deciding is deliberate. The transcript `--resume` needs
+is on one machine, the lane's filesystem state is on one instance, and a thread
+that changed executor mid-conversation would change its capability set under the
+person using it. A profile whose `executor` changes therefore does not move live
+conversations; it affects the next new one.
+
+The live-session reuse key (`portal/lib/live-sessions.ts`) includes the executor
+for the same reason it includes the trust tier: it decides what a run can reach,
+so a session opened on one is not a session another message may continue.
+
 ## What an ephemeral executor still needs
 
 The mechanism is implemented — image, runner, dispatcher, secret provisioning,
@@ -218,8 +283,13 @@ still open:
   the seam rots.
 - **`docs/SETUP.md` is macOS/Homebrew-only throughout**, which is fine for the
   orchestrator; the container image carries its own Debian equivalents.
-- **Egress from a cloud run.** The control API is loopback/tailnet-only, so
-  `reply` and friends declare `control-api` and are refused on `ephemeral`. A
-  cloud run is a scheduled or triggered one today, not an inbound one.
+- **Unprompted egress from a cloud run.** The control API is loopback/tailnet-
+  only, so `reply` and friends declare `control-api` and are refused on
+  `ephemeral`. An inbound conversation can still run there — the orchestrator
+  relays (above) — but a cloud run cannot speak except by finishing.
+- **Starting a cloud conversation from a channel.** Inbound threads are created
+  on the default profile by design ("profiles are an explicit choice, never
+  inferred from message text"), so today only the portal console can open a
+  conversation that pins to `ephemeral`.
 - **Nothing has run on Cloudflare yet.** The worker and image are unexercised
   against a real deploy.

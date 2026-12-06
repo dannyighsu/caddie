@@ -6,6 +6,7 @@ import { createRemoteDispatcher } from "./remote.js";
 import { createRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
 import { projectDirFor, transcriptPath } from "./transcript.js";
+import { serializeInput } from "./protocol.js";
 import type { RunRequest, RunStatus } from "./protocol.js";
 import type { AgentInput, AgentResult } from "../agent/types.js";
 
@@ -161,6 +162,40 @@ describe("createRemoteDispatcher", () => {
     expect(polls).toBe(3);
   });
 
+  it("routes every request for a run to the conversation's lane", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    await dispatcher(svc.fetchImpl).launch({ ...input, lane: "conv-42" });
+
+    // The POST and every poll: a poll on the wrong lane reaches an instance
+    // that never had the run, which reads as "the container slept mid-run".
+    expect(svc.headers.length).toBeGreaterThan(1);
+    for (const h of svc.headers) expect(h["x-caddie-lane"]).toBe("conv-42");
+  });
+
+  it("shares the default lane when the run has no conversation", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    await dispatcher(svc.fetchImpl).launch(input);
+    expect(svc.headers[0]["x-caddie-lane"]).toBe("default");
+  });
+
+  it("sanitizes a lane that wouldn't survive an HTTP header", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    await dispatcher(svc.fetchImpl).launch({ ...input, lane: "slack/C123 \nts=9.9" });
+    expect(svc.headers[0]["x-caddie-lane"]).toBe("slack-C123--ts-9.9");
+  });
+
+  it("reports a busy lane as a waiting turn, not as a crash", async () => {
+    // One container per lane, one workspace per container: the runner refuses a
+    // second concurrent run rather than corrupting the first one's clone.
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ error: "busy" }), { status: 409 })) as unknown as typeof fetch;
+    const result = await dispatcher(fetchImpl).launch({ ...input, lane: "conv-42" });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("conv-42");
+    expect(result.error).toContain("still running an earlier turn");
+  });
+
   it("returns a failed result when the executor is unreachable", async () => {
     const fetchImpl = (async () => {
       throw new Error("ECONNREFUSED");
@@ -225,6 +260,40 @@ describe("createRemoteDispatcher", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("did not finish");
+  });
+});
+
+describe("createRunner concurrency", () => {
+  it("refuses a second run while one is in flight", async () => {
+    // A container has one workspace and one Claude config dir. Parallelism is
+    // the lane's job — two conversations are two containers — so the correct
+    // answer here is "no", not "both at once in one clone".
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const runner = createRunner({
+      agentDir: resolve(home, "agent"),
+      workspace: CONTAINER,
+      home,
+      launcher: {
+        async launch(): Promise<AgentResult> {
+          await gate;
+          return okResult;
+        },
+      },
+    });
+
+    const request = { input: serializeInput(input), env: {} } as RunRequest;
+    const first = runner.start(request);
+    expect(first).toBeTruthy();
+    expect(runner.busy()).toBe(true);
+    expect(runner.start(request)).toBeNull();
+
+    release();
+    // Let the finished run settle, then the lane is free again.
+    await vi.waitFor(() => expect(runner.busy()).toBe(false));
+    expect(runner.start(request)).toBeTruthy();
   });
 });
 

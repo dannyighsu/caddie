@@ -103,6 +103,14 @@ export function createRunner(config: RunnerConfig) {
     }
   }
 
+  /** Whether a run is in flight. The "don't sleep" signal, and the gate on `start`. */
+  function busyNow(): boolean {
+    for (const run of runs.values()) {
+      if (run.status.status === "running") return true;
+    }
+    return false;
+  }
+
   /** Execute one run to completion. Never throws: a crash is a failed result. */
   async function execute(runId: string, request: RunRequest): Promise<void> {
     const input = reviveInput(request.input);
@@ -141,8 +149,21 @@ export function createRunner(config: RunnerConfig) {
   }
 
   return {
-    /** Accept a run and start it. Returns the id to poll. */
-    start(request: RunRequest): string {
+    /**
+     * Accept a run and start it. Returns the id to poll, or `null` when a run
+     * is already in flight here.
+     *
+     * One run at a time, deliberately. This process has one workspace and one
+     * Claude config directory, so a second concurrent run would clone into the
+     * same tree, resume into the same transcript store, and corrupt the first.
+     * The lane, not the runner, is what provides parallelism: two conversations
+     * are two lanes are two containers. Refusing is therefore the correct
+     * answer rather than a limitation — and it has to be the runner's answer,
+     * because the Worker that routes by lane cannot see what a container is
+     * doing.
+     */
+    start(request: RunRequest): string | null {
+      if (busyNow()) return null;
       const runId = randomUUID();
       runs.set(runId, { status: { status: "running" } });
       // Deliberately not awaited: `POST /run` answers immediately and the
@@ -158,12 +179,7 @@ export function createRunner(config: RunnerConfig) {
     },
 
     /** Whether any run is still in flight — the container's "don't sleep" signal. */
-    busy(): boolean {
-      for (const run of runs.values()) {
-        if (run.status.status === "running") return true;
-      }
-      return false;
-    },
+    busy: busyNow,
   };
 }
 

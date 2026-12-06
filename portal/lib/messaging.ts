@@ -10,11 +10,12 @@
  */
 
 import { getLauncher } from "./harness";
-import type { AgentResult } from "@caddie/harness";
+import type { AgentResult, ExecutorClass } from "@caddie/harness";
 import {
   createConversation,
   getConversationByExternalId,
   appendMessages,
+  updateConversationExecutor,
   type Message,
 } from "./db";
 import { currentTimePST } from "./helpers";
@@ -156,7 +157,7 @@ export async function handleInboundMessage(
     identity,
     replyTarget,
   } = params;
-  const deliveryMode = params.deliveryMode ?? "auto";
+  const requestedDeliveryMode = params.deliveryMode ?? "auto";
 
   const trustTier = toTrustTier(identity);
 
@@ -198,6 +199,28 @@ export async function handleInboundMessage(
       const title = text.length > 80 ? text.substring(0, 80) + "..." : text;
       conversation = await createConversation(title, externalId);
       console.log(`[Messaging] New thread (${traceName})`);
+    }
+
+    // Where this conversation's runs go. The pin records the executor its
+    // first run actually landed on, and later turns follow it: the transcript
+    // `--resume` needs is on that machine, and a container lane's filesystem
+    // state is on that instance. A profile whose executor changed must not
+    // strand a live conversation.
+    const pinnedExecutor = (conversation.executor as ExecutorClass | null) ?? undefined;
+
+    // How the answer reaches the person. A cloud run cannot call `reply()` —
+    // the egress capabilities need the control API and placement refuses them
+    // on `ephemeral` — so for a conversation that runs there, the orchestrator
+    // relays: the run's final text *is* the reply, which is exactly what "auto"
+    // delivery already does. Forcing it here (rather than asking each channel
+    // to know) also makes the prompt correct, since `assembleInboundPrompt`
+    // tells the agent which of the two it is.
+    const deliveryMode = pinnedExecutor === "ephemeral" ? "auto" : requestedDeliveryMode;
+    if (deliveryMode !== requestedDeliveryMode) {
+      console.log(
+        `[Messaging] ${traceName}: conversation is pinned to the ephemeral ` +
+          `executor — relaying the run's final text instead of waiting for reply()`
+      );
     }
 
     // Build prompt with conversation history for continuity. Each run is a
@@ -255,6 +278,11 @@ export async function handleInboundMessage(
     const launcher = getLauncher();
     const launchInput = {
       profile,
+      executor: pinnedExecutor,
+      // One lane is one container instance, so the conversation is the unit:
+      // its turns reach the same workspace, and two conversations never share
+      // one. Ignored on the persistent executor.
+      lane: conversation.id,
       identity: toRunIdentity(identity),
       prompt: fullPrompt,
       context: {
@@ -280,7 +308,12 @@ export async function handleInboundMessage(
     // to be let into an existing session is the trust tier, the profile and the
     // delivery mode — see SessionKey, which explains why injecting across a
     // trust boundary is not an option.
-    const sessionKey: SessionKey = { trustTier, profile, deliveryMode };
+    const sessionKey: SessionKey = {
+      trustTier,
+      profile,
+      deliveryMode,
+      executor: pinnedExecutor,
+    };
     const { prompt: _p, ...sessionLaunchInput } = launchInput;
     const { session, opened, resumed } = await getOrOpenSession({
       externalId,
@@ -333,6 +366,14 @@ export async function handleInboundMessage(
       // refusal, or an engine that wouldn't start. The message still gets
       // handled, just without steering.
       result = await launcher.launch(launchInput);
+    }
+
+    // Record where it actually ran, not where it was meant to: a no-op after
+    // the first run, and the thing every later turn of this thread is pinned
+    // to. Written from the result so the pin is fact rather than intent — a
+    // run that was refused placement and failed never pins the conversation.
+    if (result.executor) {
+      await updateConversationExecutor(conversation.id, result.executor);
     }
 
     // In "tool" mode a run that delivered no reply leaves the sender with

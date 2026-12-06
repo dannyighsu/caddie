@@ -36,6 +36,13 @@ import {
 import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 
+/**
+ * The lane a run with no conversation goes to. Shared on purpose: scheduled and
+ * one-off runs bring their own state and leave none behind, so they have no
+ * reason to each hold an instance.
+ */
+export const DEFAULT_LANE = "default";
+
 /** How often to ask whether the run has finished. */
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 /**
@@ -102,15 +109,35 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     };
   }
 
-  async function call(path: string, init?: RequestInit): Promise<Response> {
+  /**
+   * One request to the executor.
+   *
+   * `lane` picks the container instance. The Worker routes on it, so every
+   * request for one run — the POST and all its polls — has to carry the same
+   * value, or a poll lands on an instance that never had the run and reads as
+   * "the container slept mid-run".
+   */
+  async function call(path: string, lane: string, init?: RequestInit): Promise<Response> {
     return fetchImpl(`${base}${path}`, {
       ...init,
       headers: {
         ...init?.headers,
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
+        "x-caddie-lane": lane,
       },
     });
+  }
+
+  /**
+   * The container lane for a run. The conversation's lane when it has one,
+   * else the shared default — see `AgentInput.lane`. Sanitized because it
+   * travels as an HTTP header and names a Durable Object.
+   */
+  function laneOf(input: AgentInput): string {
+    const raw = input.lane?.trim();
+    if (!raw) return DEFAULT_LANE;
+    return raw.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 128) || DEFAULT_LANE;
   }
 
   async function launch(input: AgentInput): Promise<AgentResult> {
@@ -148,9 +175,22 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       );
     }
 
+    const lane = laneOf(input);
     let runId: string;
     try {
-      const res = await call("/run", { method: "POST", body: JSON.stringify(request) });
+      const res = await call("/run", lane, { method: "POST", body: JSON.stringify(request) });
+      if (res.status === 409) {
+        // The lane is one container with one workspace, and it is already
+        // running something. Refusing is the whole point: two coding runs in
+        // one clone corrupt each other, and "your previous turn is still
+        // working" is an answer a person can act on.
+        return failed(
+          input,
+          `The "${lane}" lane is still running an earlier turn. A lane runs one ` +
+            `run at a time — its container has one workspace — so this message ` +
+            `has to wait for that turn to finish.`
+        );
+      }
       if (!res.ok) {
         return failed(
           input,
@@ -168,13 +208,15 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       );
     }
 
-    console.log(`[RemoteExecutor] Run ${runId} started on the ephemeral executor`);
+    console.log(
+      `[RemoteExecutor] Run ${runId} started on the ephemeral executor (lane "${lane}")`
+    );
     const deadline = Date.now() + runCeilingMs;
     while (Date.now() < deadline) {
       await sleep(pollIntervalMs);
       let status: RunStatus;
       try {
-        const res = await call(`/run/${runId}`);
+        const res = await call(`/run/${runId}`, lane);
         if (res.status === 404) {
           return failed(input, `Executor lost run ${runId} (404). It may have been evicted.`);
         }
