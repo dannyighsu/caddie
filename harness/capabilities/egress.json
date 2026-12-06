@@ -1,8 +1,13 @@
 {
   "name": "egress",
   "description": "Outbound messaging (Slack, email, etc.) via the Caddie control API",
+  "requirements": [
+    "control-api"
+  ],
   "server": {
     "command": "node",
-    "args": ["${HARNESS_ROOT}/tools/egress-mcp.mjs"]
+    "args": [
+      "${HARNESS_ROOT}/tools/egress-mcp.mjs"
+    ]
   }
 }

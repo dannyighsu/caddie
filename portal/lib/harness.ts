@@ -6,12 +6,21 @@
  */
 
 import { resolve } from "path";
-import { createRuntime, createLauncher, workspaceDir } from "@caddie/harness";
+import {
+  createRuntime,
+  createLauncher,
+  createDispatcher,
+  createRemoteDispatcher,
+  loadAgentSecrets,
+  loadSecretPolicy,
+  workspaceDir,
+} from "@caddie/harness";
 import type {
   AgentConfig,
   AgentInput,
   AgentResult,
   LaunchedSession,
+  RunDispatcher,
   SessionExitReason,
 } from "@caddie/harness";
 import { mkdir, readFile } from "fs/promises";
@@ -85,9 +94,46 @@ export async function capabilityVars(): Promise<Record<string, string>> {
   };
 }
 
-let launcherInstance: ReturnType<typeof createLauncher> | null = null;
+let launcherInstance: RunDispatcher | null = null;
 
-function getRawLauncher() {
+/**
+ * The ephemeral executor, or null on an install that has none configured.
+ *
+ * Both values are required: an endpoint without a token would mean posting the
+ * install's runs at an unauthenticated service. A run that asks for `ephemeral`
+ * on an install without one fails with that reason rather than quietly
+ * executing on this machine — see the dispatcher.
+ */
+function ephemeralExecutor(): RunDispatcher | null {
+  const endpoint = process.env.EXECUTOR_ENDPOINT;
+  const token = process.env.EXECUTOR_TOKEN;
+  if (!endpoint || !token) return null;
+  return createRemoteDispatcher({
+    endpoint,
+    token,
+    workspace,
+    // The install's own secrets, filtered by harness/secrets.json. The portal's
+    // settings-held capability values (artifacts, Linear) are deliberately not
+    // included: they are host-only, and the capabilities that need them refuse
+    // ephemeral placement anyway.
+    secrets: () => loadAgentSecrets(agentDir),
+    policy: secretPolicy,
+  });
+}
+
+let secretPolicy = { exportable: {}, harnessProvided: [] } as Awaited<
+  ReturnType<typeof loadSecretPolicy>
+>;
+
+/**
+ * Read the export policy once at boot. Deny-all until it loads, which is the
+ * right way round: the window costs a cloud run a clear failure, not a leak.
+ */
+export async function initSecretPolicy(): Promise<void> {
+  secretPolicy = await loadSecretPolicy(harnessRoot);
+}
+
+function getRawLauncher(): RunDispatcher {
   if (!launcherInstance) {
     const runtime = createRuntime({
       options: {
@@ -98,7 +144,7 @@ function getRawLauncher() {
     // Expose harness root for MCP capability env var resolution
     process.env.HARNESS_ROOT = harnessRoot;
 
-    launcherInstance = createLauncher(runtime, {
+    const launcher = createLauncher(runtime, {
       // A profile may name its own runtime (compliant mode); build it per run.
       runtimeFor: createRuntime,
       agentDir,
@@ -107,6 +153,15 @@ function getRawLauncher() {
       workspace,
       team: teamRoster,
       capabilityVars,
+    });
+
+    // One chokepoint for "which machine runs this?", so every entry point gets
+    // the same answer: the launcher for persistent runs, the remote executor
+    // for ephemeral ones. See docs/EXECUTORS.md.
+    launcherInstance = createDispatcher({
+      agentDir,
+      persistent: launcher,
+      ephemeral: ephemeralExecutor() ?? undefined,
     });
   }
   return launcherInstance;
@@ -132,6 +187,12 @@ export function getLauncher() {
       input: Omit<AgentInput, "prompt">,
       opts: { idleTimeoutMs?: number; onExit?: (reason: SessionExitReason) => void } = {}
     ): Promise<LaunchedSession> {
+      // Optional on RunDispatcher: only an executor with a local agent process
+      // can hold a session open. A throw here is handled — lib/live-sessions.ts
+      // falls back to one-shot runs — so say why rather than failing opaquely.
+      if (!launcher.launchSession) {
+        throw new Error("this run's executor cannot hold a session open");
+      }
       const session = await launcher.launchSession(input, opts);
       return {
         get sessionId() {
