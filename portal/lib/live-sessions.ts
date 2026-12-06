@@ -32,8 +32,18 @@
  * socket) rather than a Map.
  */
 
-import { getLauncher } from "./harness";
 import type { LaunchedSession } from "@caddie/harness";
+
+/**
+ * The launcher is reached through a dynamic import rather than a top-level one
+ * so this module stays loadable on its own — the routing rules below are worth
+ * testing without pulling in the whole harness, a database pool and a Next
+ * path alias.
+ */
+type Launcher = Awaited<typeof import("./harness")> extends { getLauncher: () => infer L }
+  ? L
+  : never;
+type LaunchSessionArgs = Parameters<Launcher["launchSession"]>;
 
 /**
  * What must match for a message to be allowed into an existing session.
@@ -114,7 +124,13 @@ export interface OpenSessionParams {
   externalId: string;
   key: SessionKey;
   /** Passed to the launcher; everything a run needs except the prompt. */
-  launchInput: Parameters<ReturnType<typeof getLauncher>["launchSession"]>[0];
+  launchInput: LaunchSessionArgs[0];
+  /**
+   * How to actually start the process. Defaults to the shared launcher; a test
+   * passes its own so the registry's routing can be exercised without spawning
+   * an agent.
+   */
+  open?: (input: LaunchSessionArgs[0], opts: LaunchSessionArgs[1]) => Promise<LaunchedSession>;
 }
 
 /** The live session for a conversation, if there is one and it still matches. */
@@ -179,7 +195,13 @@ export async function getOrOpenSession(
 
   const promise = (async (): Promise<Entry | null> => {
     try {
-      const session = await getLauncher().launchSession(
+      const open =
+        params.open ??
+        (async (input, opts) => {
+          const { getLauncher } = await import("./harness");
+          return getLauncher().launchSession(input, opts);
+        });
+      const session = await open(
         { ...params.launchInput, sessionId: resumeId },
         {
           idleTimeoutMs: SESSION_IDLE_MS,

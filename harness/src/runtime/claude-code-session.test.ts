@@ -31,12 +31,13 @@ async function openFake(
 }
 
 describe("ClaudeCodeRuntime.openSession", () => {
-  it("reports the engine's session id once the session is ready", async () => {
+  it("reports the engine's session id once the first turn has run", async () => {
     const { session, cleanup } = await openFake({ FAKE_SESSION_ID: "sid-42" });
     try {
-      expect(session.sessionId).toBe("sid-42");
       expect(session.closed).toBe(false);
       expect(session.busy).toBe(false);
+      await session.send("hello");
+      expect(session.sessionId).toBe("sid-42");
     } finally {
       await session.close();
       cleanup();
@@ -168,18 +169,36 @@ describe("ClaudeCodeRuntime.openSession", () => {
     }
   });
 
-  it("rejects rather than returning a dead session when the engine never initializes", async () => {
+  it("rejects when the binary can't be started at all", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "caddie-session-"));
-    const runtime = new ClaudeCodeRuntime({ claudeBinary: FAKE });
+    const runtime = new ClaudeCodeRuntime({ claudeBinary: join(cwd, "does-not-exist") });
     try {
       await expect(
-        runtime.openSession({
-          maxTurns: 10,
-          workingDirectory: cwd,
-          additionalEnv: { FAKE_NO_INIT: "1", FAKE_DIE_AFTER_MS: "100" },
-        })
-      ).rejects.toThrow(/exited with code 1/);
+        runtime.openSession({ maxTurns: 10, workingDirectory: cwd })
+      ).rejects.toThrow(/Failed to spawn claude/);
     } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("opens before the engine has reported a session id, and fills it in later", async () => {
+    // The real CLI emits nothing until its first message arrives, so a session
+    // that waited for an id here would deadlock: the id needs a send, and the
+    // send needs the session.
+    const cwd = mkdtempSync(join(tmpdir(), "caddie-session-"));
+    const runtime = new ClaudeCodeRuntime({ claudeBinary: FAKE });
+    const session = await runtime.openSession({
+      maxTurns: 10,
+      workingDirectory: cwd,
+      additionalEnv: { FAKE_NO_INIT: "1", FAKE_SESSION_ID: "late-sid" },
+    });
+    try {
+      expect(session.sessionId).toBe("");
+      const out = await session.send("hello");
+      expect(out.sessionId).toBe("late-sid");
+      expect(session.sessionId).toBe("late-sid");
+    } finally {
+      await session.close();
       rmSync(cwd, { recursive: true, force: true });
     }
   });

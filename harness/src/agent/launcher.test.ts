@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { createLauncher, resolveProfileCapabilities } from "./launcher.js";
+import { createLauncher, resolveProfileCapabilities, DEFAULT_MAX_TURNS } from "./launcher.js";
 import type { AgentRuntime, AgentRuntimeOutput } from "../runtime/types.js";
 import * as fs from "fs/promises";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
@@ -53,6 +53,49 @@ function mockRuntime(output?: Partial<AgentRuntimeOutput>): AgentRuntime {
       rawText: "done",
       ...output,
     }),
+  };
+}
+
+/**
+ * A runtime that can hold a session open. `gate` controls when the turn in
+ * flight completes, so a test can send a second message while the first is
+ * still running — which is the whole behaviour under test.
+ */
+function mockSessionRuntime() {
+  const sent: string[] = [];
+  let busy = false;
+  let waiting: Array<() => void> = [];
+  const session = {
+    sessionId: "sess-1",
+    get busy() {
+      return busy;
+    },
+    closed: false,
+    send: vi.fn(async (prompt: string) => {
+      sent.push(prompt);
+      busy = true;
+      await new Promise<void>((r) => waiting.push(r));
+      return { output: null, sessionId: "sess-1", rawText: "done" };
+    }),
+    close: vi.fn(async () => {}),
+  };
+  const runtime: AgentRuntime = {
+    name: "mock",
+    execute: vi.fn(),
+    openSession: vi.fn().mockResolvedValue(session),
+  };
+  return {
+    runtime,
+    session,
+    sent,
+    /** Complete the turn in flight, settling everyone waiting on it. */
+    finish() {
+      const waiters = waiting;
+      waiting = [];
+      busy = false;
+      for (const w of waiters) w();
+    },
+    openSessionInput: () => (runtime.openSession as any).mock.calls[0][0],
   };
 }
 
@@ -808,6 +851,145 @@ describe("createLauncher", () => {
 
     const call = (runtime.execute as any).mock.calls[0][0];
     expect(call.harnessRoot).toBe("/");
+  });
+});
+
+describe("launchSession", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("agent.json")) return JSON.stringify(baseAgentConfig);
+      if (p.endsWith("PERSONA.md")) return "You are Bogtrotter.";
+      if (p.endsWith("SYSTEM.md")) return "How you work.";
+      throw new Error(`Unmocked readFile: ${path}`);
+    });
+    mockFs.mkdir.mockResolvedValue(undefined as any);
+    mockFs.lstat.mockRejectedValue(new Error("ENOENT"));
+    mockFs.symlink.mockResolvedValue(undefined);
+    mockFs.readdir.mockResolvedValue([] as any);
+  });
+
+  it("sends the system prompt and run context on the first turn only", async () => {
+    const mock = mockSessionRuntime();
+    const launcher = createLauncher(mock.runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    const session = await launcher.launchSession({ identity: ID });
+
+    const first = session.send("FIRST");
+    mock.finish();
+    await first;
+    const second = session.send("SECOND");
+    mock.finish();
+    await second;
+
+    expect(mock.sent[0]).toContain("You are Bogtrotter.");
+    expect(mock.sent[0]).toContain("Trust tier: team");
+    expect(mock.sent[0]).toContain("FIRST");
+    // The engine still holds all of that; re-sending it would waste the cache
+    // prefix and re-assert a context that may have moved on.
+    expect(mock.sent[1]).not.toContain("You are Bogtrotter.");
+    expect(mock.sent[1]).not.toContain("Trust tier: team");
+    expect(mock.sent[1]).toContain("SECOND");
+  });
+
+  it("treats even the first turn as continuing when resuming a prior session", async () => {
+    const mock = mockSessionRuntime();
+    const launcher = createLauncher(mock.runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    const session = await launcher.launchSession({ identity: ID, sessionId: "old-session" });
+
+    const turn = session.send("CONTINUE");
+    mock.finish();
+    await turn;
+
+    expect(mock.openSessionInput().sessionId).toBe("old-session");
+    expect(mock.sent[0]).not.toContain("You are Bogtrotter.");
+    expect(mock.sent[0]).toContain("CONTINUE");
+  });
+
+  it("prepends per-turn context, for the facts that change between messages", async () => {
+    const mock = mockSessionRuntime();
+    const launcher = createLauncher(mock.runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    const session = await launcher.launchSession({ identity: ID });
+
+    const first = session.send("FIRST");
+    mock.finish();
+    await first;
+    const second = session.send("SECOND", {
+      turnContext: "ENVELOPE: to bogtrotter, cc veronica",
+      currentTime: "2026-12-06 11:00",
+    });
+    mock.finish();
+    await second;
+
+    const turn = mock.sent[1];
+    expect(turn.indexOf("ENVELOPE")).toBeLessThan(turn.indexOf("[Current time:"));
+    expect(turn.indexOf("[Current time: 2026-12-06 11:00]")).toBeLessThan(turn.indexOf("SECOND"));
+  });
+
+  it("reports a message that joined the turn in flight as a steer", async () => {
+    const mock = mockSessionRuntime();
+    const launcher = createLauncher(mock.runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    const session = await launcher.launchSession({ identity: ID });
+
+    const first = session.send("do the long thing");
+    const steer = session.send("actually, stop");
+    mock.finish();
+    const [a, b] = await Promise.all([first, steer]);
+
+    // Both settle on the same turn, and only one of them owns it — otherwise
+    // the caller delivers one answer twice.
+    expect(a.steered).toBe(false);
+    expect(b.steered).toBe(true);
+    expect(mock.sent).toHaveLength(2);
+  });
+
+  it("gives the session the same capability, permission and secret setup as a run", async () => {
+    const mock = mockSessionRuntime();
+    const launcher = createLauncher(mock.runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    await launcher.launchSession({ identity: ID }, { idleTimeoutMs: 1234 });
+
+    const input = mock.openSessionInput();
+    expect(input.commandPolicy).toBeDefined();
+    expect(input.maxTurns).toBe(DEFAULT_MAX_TURNS);
+    expect(input.idleTimeoutMs).toBe(1234);
+    expect(input.workingDirectory).toBeTruthy();
+  });
+
+  it("refuses when the runtime cannot hold a session open", async () => {
+    const runtime = mockRuntime(); // no openSession
+    const launcher = createLauncher(runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    await expect(launcher.launchSession({ identity: ID })).rejects.toThrow(
+      /cannot hold a session open/
+    );
+  });
+
+  it("closes the session when asked", async () => {
+    const mock = mockSessionRuntime();
+    const launcher = createLauncher(mock.runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+    const session = await launcher.launchSession({ identity: ID });
+    await session.close();
+    expect(mock.session.close).toHaveBeenCalled();
   });
 });
 

@@ -77,6 +77,7 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
   private pendingPromise: Promise<AgentRuntimeOutput> | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private exited = false;
+  private spawned = false;
   private exitReason: SessionExitReason = "died";
   private readyPromise: Promise<void>;
   private sid = "";
@@ -94,13 +95,23 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    // Resolved by the `system/init` event, which is also where the session id
-    // comes from. A session whose process dies before init is unusable, so the
-    // same promise is how `openSession` reports that failure to its caller
-    // rather than handing back a dead object.
+    // Ready means "the process is up and will accept a message", which is the
+    // `spawn` event — NOT the engine's `init` event.
+    //
+    // That distinction matters and is easy to get wrong: the CLI emits nothing
+    // at all until it has received its first message on stdin, so the session
+    // id does not exist yet at open time. Waiting for it here deadlocks — the
+    // caller waits for an id that only arrives once the caller sends, and the
+    // caller never sends because it is still waiting. `sessionId` is therefore
+    // empty until the first turn starts, and filled from the first event that
+    // carries one.
     this.readyPromise = new Promise<void>((resolve, reject) => {
       this.onReady = resolve;
       this.onReadyFailed = reject;
+    });
+    this.proc.once("spawn", () => {
+      this.spawned = true;
+      this.onReady();
     });
 
     this.proc.stdout?.on("data", (chunk: Buffer) => this.consume(chunk.toString()));
@@ -125,7 +136,10 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
   private onReady: () => void = () => {};
   private onReadyFailed: (err: Error) => void = () => {};
 
-  /** Resolves once the engine has reported its session id, or rejects if it never does. */
+  /**
+   * Resolves once the subprocess is up and able to take a message; rejects if
+   * it failed to start at all.
+   */
   ready(): Promise<void> {
     return this.readyPromise;
   }
@@ -279,7 +293,9 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
       clearTimeout(turn.timer);
       turn.reject(err ?? new Error("claude session ended before the turn completed"));
     }
-    if (err && !this.sid) this.onReadyFailed(err);
+    // A process that died before it ever spawned is a failure to open, not a
+    // failure of a turn; reject the open so no dead session is handed out.
+    if (err && !this.spawned) this.onReadyFailed(err);
 
     this.opts.onExit?.(this.exitReason);
   }
