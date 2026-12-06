@@ -30,9 +30,6 @@ It's a grid on **two independent axes** — `trust tier → grant → permission
   that isn't listed grants nothing, and `guest` gets only what's explicitly
   granted to it.
 
-`harness/permissions.example.json` is a filled-in template of the two-axis
-shape. It is never read at runtime.
-
 ## Why two axes and not one enum
 
 They answer different questions, and they come from different places. Trust
