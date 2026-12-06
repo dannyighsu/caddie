@@ -25,9 +25,16 @@ A **conversation** has at most one agent process, held open between turns. A
 message arriving while it works steers the turn in flight; a message arriving
 between turns is the next turn of the same Claude conversation. One message no
 longer means one run, and two messages for one conversation never run the agent
-twice at once. What may reuse a session — same trust tier, profile and delivery
-mode — is a security boundary, not an optimization. See
+twice at once. What may reuse a session — same trust tier, profile, delivery
+mode and executor — is a security boundary, not an optimization. See
 [docs/SESSIONS.md](docs/SESSIONS.md).
+
+A conversation is also **pinned** to the executor its first run landed on, and
+to one container lane when that is `ephemeral`: its turns reach the same
+instance, and two conversations never share a workspace. A cloud conversation
+has no held-open process, so each message is its own run resumed by session id,
+and the orchestrator relays the answer rather than the run calling `reply()`.
+Both in [docs/EXECUTORS.md](docs/EXECUTORS.md).
 
 The agent's workspace lives outside the repo at `~/.caddie/` (override with
 `WORKSPACE_DIR`; resolved by `workspaceDir()` in `harness/src/workspace.ts`).

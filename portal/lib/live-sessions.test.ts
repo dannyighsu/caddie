@@ -240,13 +240,20 @@ describe("live sessions", () => {
     forgetSessions("conv-a");
   });
 
-  test("the session key distinguishes tier, profile and delivery mode", () => {
-    assert.equal(sessionKeyOf(TEAM), "team|(base)|tool");
-    assert.equal(sessionKeyOf(GUEST), "guest|(base)|tool");
+  test("the session key distinguishes tier, profile, delivery mode and executor", () => {
+    assert.equal(sessionKeyOf(TEAM), "team|(base)|tool|(unpinned)");
+    assert.equal(sessionKeyOf(GUEST), "guest|(base)|tool|(unpinned)");
     assert.notEqual(
       sessionKeyOf({ ...TEAM, profile: "compliant" }),
       sessionKeyOf(TEAM)
     );
     assert.notEqual(sessionKeyOf({ ...TEAM, deliveryMode: "auto" }), sessionKeyOf(TEAM));
+    // The executor decides what a run can reach, so a session opened on one is
+    // not a session a message placed on the other may continue.
+    assert.notEqual(sessionKeyOf({ ...TEAM, executor: "ephemeral" }), sessionKeyOf(TEAM));
+    assert.notEqual(
+      sessionKeyOf({ ...TEAM, executor: "ephemeral" }),
+      sessionKeyOf({ ...TEAM, executor: "persistent" })
+    );
   });
 });
