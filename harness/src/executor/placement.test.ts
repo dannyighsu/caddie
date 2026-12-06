@@ -19,6 +19,7 @@ function capabilities(defs: Record<string, unknown>) {
 /** Only the model key may travel; HARNESS_ROOT isn't a secret at all. */
 const secretPolicy: SecretPolicy = {
   exportable: { ANTHROPIC_API_KEY: "model credentials" },
+  conflicts: {},
   harnessProvided: ["HARNESS_ROOT", "CADDIE_WORKSPACE"],
 };
 

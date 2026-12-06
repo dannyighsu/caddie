@@ -116,12 +116,25 @@ function ephemeralExecutor(): RunDispatcher | null {
     // settings-held capability values (artifacts, Linear) are deliberately not
     // included: they are host-only, and the capabilities that need them refuse
     // ephemeral placement anyway.
-    secrets: () => loadAgentSecrets(agentDir),
+    //
+    // The one value the portal adds is the model credential. A container has no
+    // Claude login and no keychain, so the subscription travels as the
+    // long-lived OAuth token `claude setup-token` mints. It is read from the
+    // portal's own environment rather than the agent's `.env` on purpose: the
+    // runtime's env allowlist refuses to pass it to a local run (claude-code.ts
+    // § AGENT_ENV_DENY), so lending the subscription to cloud runs does not
+    // also move this machine's runs onto it.
+    secrets: async () => ({
+      ...(await loadAgentSecrets(agentDir)),
+      ...(process.env.CLAUDE_CODE_OAUTH_TOKEN
+        ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }
+        : {}),
+    }),
     policy: secretPolicy,
   });
 }
 
-let secretPolicy = { exportable: {}, harnessProvided: [] } as Awaited<
+let secretPolicy = { exportable: {}, conflicts: {}, harnessProvided: [] } as Awaited<
   ReturnType<typeof loadSecretPolicy>
 >;
 

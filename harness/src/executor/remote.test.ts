@@ -11,6 +11,7 @@ import type { AgentInput, AgentResult } from "../agent/types.js";
 
 const policy: SecretPolicy = {
   exportable: { ANTHROPIC_API_KEY: "model credentials" },
+  conflicts: {},
   harnessProvided: ["HARNESS_ROOT"],
 };
 

@@ -376,6 +376,19 @@ describe("ClaudeCodeRuntime", () => {
       });
       expect(env).toEqual({ PATH: "/usr/bin" });
     });
+
+    it("refuses the cloud lane's subscription token, prefix match or not", () => {
+      // CLAUDE_CODE_OAUTH_TOKEN outranks the machine's own stored login and is
+      // a long-lived credential for the whole account. It exists for ephemeral
+      // runs (harness/secrets.json); a local run uses the machine's login.
+      const env = agentBaseEnv({
+        PATH: "/usr/bin",
+        CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat-x",
+        CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "sk-ant-ort-x",
+        CLAUDE_CONFIG_DIR: "/home/a/.claude",
+      });
+      expect(env).toEqual({ PATH: "/usr/bin", CLAUDE_CONFIG_DIR: "/home/a/.claude" });
+    });
   });
 
   describe("parseOutput", () => {

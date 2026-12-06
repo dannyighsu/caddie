@@ -356,6 +356,48 @@ names it had no value for. The tool logs in and fetches each new link before
 returning it, so a password that disagrees with `PW_SHARED` comes back as an
 error, not a dead link.
 
+## 11. Optional: the ephemeral executor (cloud runs)
+
+Only needed on an install that places runs on the `ephemeral` executor
+(`docs/EXECUTORS.md`). Deploying the runner is
+[containers/README.md](../containers/README.md); two of its values are set
+here, in `portal/.env.local`:
+
+```
+EXECUTOR_ENDPOINT=https://caddie-runner.<workers-subdomain>.workers.dev
+EXECUTOR_TOKEN=<the same token the Worker holds>
+```
+
+### The cloud lane's model credential
+
+A container has no Claude login and no keychain, so a cloud run can't use the
+interactive session this machine signed in with. To keep cloud runs on the
+install's **subscription** rather than API billing, mint a long-lived
+subscription token on this machine and give it to the portal:
+
+```bash
+claude setup-token                   # opens a browser; prints the token once
+```
+
+```
+# portal/.env.local
+CLAUDE_CODE_OAUTH_TOKEN=<the token>
+```
+
+- It is a **one-year** token, subscription-scoped, and it does not refresh
+  itself. Renewing it is a calendar item, not an automatic thing.
+- It lives in `portal/.env.local` on purpose. Runs on this machine keep using
+  the stored login: the runtime's env allowlist refuses to pass this name
+  through to a local run, because the token outranks that login and is a
+  credential for the whole account. An install with *no* interactive login puts
+  it in `harness/agent/.env` instead, which does reach local runs.
+- Don't also set `ANTHROPIC_API_KEY`. Claude Code ranks the key above the
+  subscription token and uses it whenever it is set, so a cloud run would bill
+  the API while the install believed otherwise. `harness/secrets.json` declares
+  that conflict and withholds the key, but the tidier fix is not to hold both.
+- It is listed in `harness/secrets.json`, which is what lets it leave this
+  machine at all. Everything unlisted stays here.
+
 ## The host's own Claude configuration
 
 Agent runs are `claude` processes running as your macOS user, so they read
@@ -364,5 +406,6 @@ interactive session would. The harness keeps out the host's MCP servers
 (`--strict-mcp-config`) and nothing else. On a machine where you also use
 Claude Code yourself, what you configure for yourself applies to the agent too.
 
-To keep the two apart, run the install under a macOS user of its own, or run
-Caddie in a container. The repo does not provide container scaffolding yet.
+To keep the two apart, run the install under a macOS user of its own. The
+`containers/` scaffolding is for the ephemeral executor's runs, not for the
+orchestrator itself.
