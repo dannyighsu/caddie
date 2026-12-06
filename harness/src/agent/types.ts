@@ -180,6 +180,20 @@ export interface AgentInput {
    */
   executor?: ExecutorClass;
   /**
+   * Which container lane an `ephemeral` run executes in. One lane is one
+   * container instance, so a lane is the unit of filesystem continuity: two
+   * turns of the same conversation reach the same instance (its clone, its
+   * branch, its node_modules still there), and two different conversations
+   * can't tread on each other's workspace.
+   *
+   * The portal sets it from the conversation id. Omitted — a scheduled or
+   * one-off run with no conversation — means the shared default lane, which is
+   * correct for work that brings its own state and leaves none behind.
+   *
+   * Ignored on `persistent`, which has exactly one workspace by definition.
+   */
+  lane?: string;
+  /**
    * Origin identity for this run — trust tier, sender, and origin channel,
    * bundled so they always travel together. Required: every entry point must
    * state who is driving the run and at what trust.

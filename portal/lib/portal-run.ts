@@ -77,14 +77,21 @@ export async function runPortalAgent(
     conversation = await createConversation(title, undefined, input.profile);
   }
 
-  const label = `${input.profile ?? "default"} — ${
+  // An existing conversation keeps the profile it was created with, the way an
+  // inbound thread does (./messaging). A later turn that didn't restate the
+  // profile would otherwise launch the base configuration into a conversation
+  // pinned to that profile's executor — and the run would be refused placement,
+  // because the base capability set can't run in a container.
+  const profile = input.conversationId ? conversation.profile ?? undefined : input.profile;
+
+  const label = `${profile ?? "default"} — ${
     input.prompt.length > 60 ? input.prompt.substring(0, 60) + "..." : input.prompt
   }`;
 
   const runId = await beginRun(
     { source: "portal", input },
     {
-      profile: input.profile,
+      profile,
       label,
       replayOf: opts.replayOf,
     }
@@ -97,7 +104,11 @@ export async function runPortalAgent(
       // session transcript `--resume` needs is on that machine, and a profile
       // whose executor changed must not strand a live conversation.
       executor: (conversation.executor as ExecutorClass | null) ?? undefined,
-      profile: input.profile,
+      // One container lane per conversation: its turns land on the same
+      // instance, with the clone and the branch they left there. Ignored on
+      // the persistent executor.
+      lane: conversation.id,
+      profile,
       identity: toRunIdentity(portalIdentity(input.portalOwner)),
       prompt: input.prompt,
       sessionId,

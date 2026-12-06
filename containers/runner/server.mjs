@@ -104,6 +104,12 @@ const server = createServer(async (req, res) => {
       return json(res, 400, { error: "a run needs input.prompt and input.identity" });
     }
     const runId = runner.start(request);
+    if (!runId) {
+      // One run at a time per container: this process has one workspace. The
+      // lane is where parallelism lives — see harness/src/executor/runner.ts.
+      console.log("[Runner] Refused a run: this container is already busy");
+      return json(res, 409, { error: "busy" });
+    }
     console.log(`[Runner] Accepted run ${runId} (profile ${request.input.profile ?? "(base)"})`);
     return json(res, 200, { runId });
   }

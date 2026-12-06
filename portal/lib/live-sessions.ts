@@ -61,10 +61,22 @@ export interface SessionKey {
   trustTier: "team" | "guest";
   profile?: string;
   deliveryMode: "auto" | "tool";
+  /**
+   * Where the conversation's runs are placed. Part of the key because the
+   * executor decides what a run can reach — its credentials, its capabilities,
+   * its filesystem — so a session opened on one is not a session another
+   * message may continue, for the same reason the trust tier isn't.
+   */
+  executor?: "persistent" | "ephemeral";
 }
 
 export function sessionKeyOf(key: SessionKey): string {
-  return `${key.trustTier}|${key.profile ?? "(base)"}|${key.deliveryMode}`;
+  return [
+    key.trustTier,
+    key.profile ?? "(base)",
+    key.deliveryMode,
+    key.executor ?? "(unpinned)",
+  ].join("|");
 }
 
 interface Entry {
