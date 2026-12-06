@@ -142,3 +142,6 @@ evals/.scrub.json
 # Cloudflare Worker local state for artifacts/ (.dev.vars holds real passwords).
 artifacts/.dev.vars
 artifacts/.wrangler/
+
+# Claude Code's worktrees, created inside the repo by its EnterWorktree tool.
+.claude/worktrees/
