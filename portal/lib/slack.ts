@@ -285,7 +285,7 @@ let socketStarted = false;
 let botUserId: string | null = null;
 
 /** The bot's own Slack user id, looked up once. A failed lookup is retried on the next event. */
-async function getBotUserId(): Promise<string> {
+export async function getBotUserId(): Promise<string> {
   if (!botUserId) {
     const { user_id } = await getWebClient().auth.test();
     if (!user_id) throw new Error("Slack auth.test returned no user_id");

@@ -9,7 +9,7 @@
  * and channel-specific metadata.
  */
 
-import { getLauncher } from "./harness";
+import { getLauncher, profileExecutor } from "./harness";
 import type { AgentResult, ExecutorClass } from "@caddie/harness";
 import {
   createConversation,
@@ -73,6 +73,13 @@ export interface ReplyTarget {
 
 export type { Attachment } from "./inbound-prompt";
 
+/**
+ * What a cloud conversation posts before its turn starts. Not recorded as an
+ * assistant turn: it is delivery furniture, and putting it in the history would
+ * feed "On it." back into every later prompt as something the session said.
+ */
+export const CLOUD_TURN_ACK = "On it — working in the container. This can take a few minutes.";
+
 export interface InboundMessageParams {
   /** The message text (already cleaned of mention markup, etc.) */
   text: string;
@@ -114,6 +121,12 @@ export interface InboundMessageParams {
   deliveryMode?: "auto" | "tool";
   /** Where `reply()` delivers; required (and only used) in "tool" mode. */
   replyTarget?: ReplyTarget;
+  /**
+   * Suppress the "working on it" acknowledgement a cloud turn would otherwise
+   * post before launching. Set by the caller that already said so — opening a
+   * session posts a seed message that is itself the acknowledgement (./sessions).
+   */
+  quiet?: boolean;
   /** Optional: file attachments, already downloaded to the workspace */
   attachments?: Attachment[];
 }
@@ -208,6 +221,15 @@ export async function handleInboundMessage(
     // strand a live conversation.
     const pinnedExecutor = (conversation.executor as ExecutorClass | null) ?? undefined;
 
+    // Where this conversation's runs will land when nothing is pinned yet: the
+    // profile's own executor. The pin is fact and always wins — a profile whose
+    // executor changed must not strand a conversation whose transcript and
+    // workspace are somewhere else — but without this, the *first* turn of a
+    // thread opened on a cloud profile would be treated as a persistent run:
+    // delivery would wait for a `reply()` the run cannot make, and the sender
+    // would get silence followed by a nudge.
+    const effectiveExecutor = pinnedExecutor ?? (await profileExecutor(profile));
+
     // How the answer reaches the person. A cloud run cannot call `reply()` —
     // the egress capabilities need the control API and placement refuses them
     // on `ephemeral` — so for a conversation that runs there, the orchestrator
@@ -215,7 +237,7 @@ export async function handleInboundMessage(
     // delivery already does. Forcing it here (rather than asking each channel
     // to know) also makes the prompt correct, since `assembleInboundPrompt`
     // tells the agent which of the two it is.
-    const deliveryMode = pinnedExecutor === "ephemeral" ? "auto" : requestedDeliveryMode;
+    const deliveryMode = effectiveExecutor === "ephemeral" ? "auto" : requestedDeliveryMode;
     if (deliveryMode !== requestedDeliveryMode) {
       console.log(
         `[Messaging] ${traceName}: conversation is pinned to the ephemeral ` +
@@ -274,6 +296,21 @@ export async function handleInboundMessage(
             : { kind: "guest" },
       },
     ]);
+
+    // A cloud turn is slow in a way a person can't see: a cold container has to
+    // start, clone and read before it does anything, and nothing reaches the
+    // thread until the whole turn is done, because the answer *is* the run's
+    // final text. Without this the thread simply goes quiet for minutes. Posted
+    // after the inbound turn is recorded, so the order in history is the order
+    // the person saw. Best effort: a failed acknowledgement must not cost them
+    // the answer.
+    if (effectiveExecutor === "ephemeral" && !params.quiet) {
+      try {
+        await replyFn(CLOUD_TURN_ACK);
+      } catch (err) {
+        console.error(`[Messaging] ${traceName}: could not post the cloud-turn acknowledgement:`, err);
+      }
+    }
 
     const launcher = getLauncher();
     const launchInput = {

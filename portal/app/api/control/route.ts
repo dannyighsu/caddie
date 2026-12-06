@@ -26,6 +26,7 @@
  *   curl -X POST localhost:3000/api/control -d '{"action":"schedule","cron":"0,30 * * * *","description":"Feed scan every 30 min"}'
  *   curl -X POST localhost:3000/api/control -d '{"action":"schedule","cron":"0,5,10,15,20,25 * * * *","type":"command","command":"./poll.sh","onOutput":"run","prompt":"/handle-poll"}'
  *   curl -X POST localhost:3000/api/control -d '{"action":"list_slack_channels","nameFilter":"eng"}'
+ *   curl -X POST localhost:3000/api/control -d '{"action":"open_session","profile":"coding","task":"Fix the flaky poller test in MatildaAI/matilda"}'
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -51,6 +52,7 @@ import { purgeContent } from "@/lib/purge";
 import type { PurgeReason } from "@/lib/db";
 import { rebuildIndex, ragEnabled } from "@/lib/workspace-index";
 import { getTeamRoster } from "@/lib/team";
+import { openSlackSession } from "@/lib/sessions";
 
 interface ControlRequest {
   action:
@@ -62,6 +64,7 @@ interface ControlRequest {
     | "update_schedule"
     | "trigger"
     | "list_slack_channels"
+    | "open_session"
     | "purge"
     | "rag_rebuild";
 
@@ -140,6 +143,16 @@ interface ControlRequest {
    * pin a job to least privilege.
    */
   trustTier?: TrustTier;
+
+  // --- open_session fields ---
+  /**
+   * What the session is for. Becomes the seed post in the new thread and the
+   * first turn's prompt. Uses `profile` (above) for the profile to pin to, and
+   * `slackChannel` (above) for where to open it.
+   */
+  task?: string;
+  /** Conversation title; defaults to a summary of the task. */
+  title?: string;
 
   // --- scheduling ---
   scheduledFor?: string;    // ISO timestamp for one-shot deferred execution
@@ -232,6 +245,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executeTrigger(req);
     case "list_slack_channels":
       return executeListSlackChannels(req);
+    case "open_session":
+      return executeOpenSession(req, portalOwner);
     case "purge":
       return executePurge(req);
     case "rag_rebuild":
@@ -448,6 +463,37 @@ async function executeListSlackChannels(req: ControlRequest): Promise<Record<str
   });
 
   return { success: true, count: channels.length, truncated, channels };
+}
+
+/**
+ * Open a session in its own Slack thread, pinned to a profile from birth.
+ *
+ * This is the channel entry point for a cloud coding session (MAT-163). The
+ * thread is registered as a conversation on the session's profile *before*
+ * anyone replies, so one thread = one conversation = one container lane = one
+ * branch, and no live conversation is ever migrated to another executor
+ * mid-stream.
+ *
+ * Returns as soon as the thread exists; the first turn runs in the background
+ * and relays its result into that thread (see lib/sessions.ts).
+ *
+ * Who may call it is settled by the capability grid rather than a check here:
+ * the agent reaches this through the `egress` capability, which
+ * `harness/permissions.json` grants to `team` and denies to `guest` at every
+ * grant. A guest run has no tool that can call it.
+ */
+async function executeOpenSession(
+  req: ControlRequest,
+  portalOwner: UserId
+): Promise<Record<string, unknown>> {
+  const result = await openSlackSession({
+    task: req.task ?? req.prompt ?? "",
+    profile: req.profile,
+    channel: req.slackChannel,
+    title: req.title,
+    portalOwner,
+  });
+  return result as unknown as Record<string, unknown>;
 }
 
 /**
