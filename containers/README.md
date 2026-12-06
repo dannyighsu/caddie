@@ -77,6 +77,27 @@ curl -s -X POST localhost:3000/api/control \
   -d '{"action":"run","profile":"cloud","prompt":"Print node --version, the OS release and the current working directory, then stop."}'
 ```
 
+That one is a single run on the shared `default` lane with no conversation
+behind it — enough to prove a container runs the agent. For the
+*conversational* path (the pin, the lane, `--resume` across turns), start a
+conversation on the profile instead and keep replying to it:
+
+```bash
+# Turn one. Returns a conversationId; the conversation pins to `ephemeral`.
+curl -s -X POST localhost:3000/api/agent/run \
+  -H 'content-type: application/json' \
+  -d '{"profile":"cloud","prompt":"Make a file /workspace/notes.txt containing the output of `uname -a`, then tell me what you wrote."}'
+
+# Turn two, same lane, same container, same Claude session.
+curl -s -X POST localhost:3000/api/agent/run \
+  -H 'content-type: application/json' \
+  -d '{"conversationId":"<from turn one>","prompt":"Read that file back to me and say whether you are the same instance."}'
+```
+
+Turn two proves the two things that make a cloud conversation work: the file is
+still there (same lane, same instance) and the agent remembers writing it (the
+transcript travelled home and back).
+
 The dispatcher posts the run, polls it, brings the result and the transcript
 home, and the response carries the run's output. A cloud run on this profile
 cannot `reply` or send mail — those capabilities need the control API, which is

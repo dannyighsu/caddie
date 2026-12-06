@@ -4,10 +4,19 @@ import { parsePortalOwner } from "@/lib/identity";
 
 export async function POST(request: NextRequest) {
   const body = await request.json().catch(() => ({}));
-  const { prompt, conversationId, context } = body as {
+  const { prompt, conversationId, context, profile } = body as {
     prompt?: string;
     conversationId?: string;
     context?: Record<string, string>;
+    /**
+     * Which profile a *new* conversation runs — and so, through the profile,
+     * which executor it is pinned to for the rest of its life. Ignored when
+     * continuing an existing conversation, which keeps the profile it was
+     * created with. The console UI doesn't offer a picker yet; this is how an
+     * owner starts a conversation on a non-default profile (e.g. `cloud`,
+     * which places it on the ephemeral executor).
+     */
+    profile?: string;
   };
 
   if (!prompt) {
@@ -24,6 +33,7 @@ export async function POST(request: NextRequest) {
       portalOwner,
       context,
       conversationId,
+      profile,
     });
 
     return NextResponse.json({
