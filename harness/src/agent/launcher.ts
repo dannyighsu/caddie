@@ -13,7 +13,13 @@
 import { readFile, mkdir, symlink, lstat, readdir, copyFile, unlink, rm, readlink } from "fs/promises";
 import { resolve, dirname } from "path";
 import { parseEnv } from "util";
-import type { AgentRuntime, RuntimeFactory } from "../runtime/types.js";
+import type {
+  AgentRuntime,
+  AgentRuntimeSession,
+  MCPServerConfig,
+  RuntimeFactory,
+  SessionExitReason,
+} from "../runtime/types.js";
 import { workspaceDir } from "../workspace.js";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
 import {
@@ -338,6 +344,96 @@ async function ensureSkillsSrcLink(
 /**
  * Create an agent launcher bound to specific directories and a runtime.
  */
+/**
+ * A run that has been set up but not yet executed. `ok: false` is a placement
+ * refusal: the executor the run asked for can't provide what its capabilities
+ * need, and nothing has been spawned.
+ */
+export type PreparedRun = PreparedRunOk | { ok: false; refusal: string };
+
+export interface PreparedRunOk {
+  ok: true;
+  runtime: AgentRuntime;
+  agentDir: string;
+  workingDirectory: string;
+  harnessRoot: string;
+  /** The static system prompt — sent on a first turn only. */
+  systemPrompt: string;
+  /** The run-context block (identity, time, paths, config) — first turn only. */
+  contextPreamble: string;
+  maxTurns: number;
+  timeoutMs?: number;
+  outputSchema?: Record<string, unknown>;
+  mcpServers?: Record<string, MCPServerConfig>;
+  enableChrome: boolean;
+  disableBuiltinTools: boolean;
+  disallowedTools?: string[];
+  commandPolicy: ReturnType<typeof commandPolicyFor>;
+  /** Secrets plus the caller's own additions, for the subprocess environment. */
+  env: Record<string, string>;
+}
+
+/** The runtime-facing half of a prepared run, minus the prompt and session id. */
+function runtimeInputOf(p: PreparedRunOk) {
+  return {
+    outputSchema: p.outputSchema,
+    maxTurns: p.maxTurns,
+    timeoutMs: p.timeoutMs,
+    workingDirectory: p.workingDirectory,
+    mcpServers: p.mcpServers,
+    enableChrome: p.enableChrome,
+    disableBuiltinTools: p.disableBuiltinTools,
+    disallowedTools: p.disallowedTools,
+    commandPolicy: p.commandPolicy,
+    harnessRoot: p.harnessRoot,
+    additionalEnv: p.env,
+  };
+}
+
+/**
+ * A live agent session, as the launcher hands it out: the runtime's session
+ * plus the launcher's own prompt composition, so the caller sends plain
+ * messages and doesn't have to know which turn is the first one.
+ */
+export interface LaunchedSession {
+  /** The engine's session id — the same conversation across every turn. */
+  readonly sessionId: string;
+  /** True while a turn is in flight: a `send()` now steers it. */
+  readonly busy: boolean;
+  readonly closed: boolean;
+  /**
+   * Send a message. Resolves with the result of the turn it lands in — a new
+   * turn when idle, the turn already running when `busy`.
+   *
+   * `turnContext` carries the per-message facts that change within one
+   * conversation (who sent this one, the channel envelope). It is prepended to
+   * the message rather than folded into the run context, which is rendered once
+   * and belongs to the session as a whole.
+   */
+  send(prompt: string, opts?: SendOpts): Promise<SessionTurn>;
+  close(): Promise<void>;
+}
+
+export interface SendOpts {
+  currentTime?: string;
+  turnContext?: string;
+}
+
+/** The outcome of a `send()`: the turn's result, and whether it was a steer. */
+export interface SessionTurn {
+  result: AgentResult;
+  /**
+   * True when this message joined a turn that was already running rather than
+   * starting one of its own.
+   *
+   * The caller needs this. Both the message that started the turn and the one
+   * that steered it settle on the same result, so whoever treats a result as
+   * "my run finished" must know which of them owns it — otherwise one turn's
+   * reply is delivered twice and billed twice.
+   */
+  steered: boolean;
+}
+
 export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherConfig) {
   const {
     agentDir,
@@ -351,9 +447,17 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
   } = config;
 
   /**
-   * Launch an agent execution.
+   * Everything a run needs before anything is executed: profile resolution,
+   * placement, skill mounting, resolvers, the system prompt, the run-context
+   * preamble, the permission policy and the capability servers.
+   *
+   * Shared by `launch` (one prompt, run to completion) and `launchSession` (a
+   * live session, many turns). Keeping it in one place is what guarantees a
+   * steered turn runs under exactly the permissions, capabilities and secrets
+   * the first turn did — the alternative, a second setup path for sessions,
+   * is how a session quietly ends up more privileged than a run.
    */
-  async function launch(input: AgentInput): Promise<AgentResult> {
+  async function prepareRun(input: AgentInput): Promise<PreparedRun> {
     // 1. Load agent config and apply profile overrides
     const baseAgent = await loadAgentConfig(agentDir);
     const roster = team();
@@ -402,13 +506,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     if (!placement.placeable) {
       const reason = describePlacementRefusal(placement);
       console.error(`[Launcher] ${reason}`);
-      return {
-        success: false,
-        output: null,
-        rawText: "",
-        sessionId: input.sessionId ?? "",
-        error: reason,
-      };
+      return { ok: false, refusal: reason };
     }
 
     // The runtime for this run: the one the profile (or agent) names, if the
@@ -702,25 +800,77 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       ? userPrompt
       : `${systemPrompt}\n\n---\n\n${contextPreamble}${userPrompt}`;
 
+    return {
+      ok: true,
+      runtime,
+      agentDir,
+      workingDirectory,
+      harnessRoot,
+      systemPrompt,
+      contextPreamble,
+      maxTurns: agent.maxTurns ?? DEFAULT_MAX_TURNS,
+      timeoutMs: agent.timeoutMs,
+      outputSchema: agent.outputSchema,
+      mcpServers,
+      enableChrome,
+      disableBuiltinTools: !baseToolsAllowed,
+      disallowedTools: resolved?.disallowedTools,
+      commandPolicy,
+      env: { ...secrets, ...input.additionalEnv },
+    };
+  }
+
+  /**
+   * Build the message actually sent to the engine.
+   *
+   * A first turn carries the system prompt and the run-context preamble. Every
+   * later turn — a resume, or another turn of a live session — carries only the
+   * message and a fresh timestamp, because the engine still has the rest.
+   * `turnContext` is for the per-turn facts that *do* change between messages
+   * in one conversation: who sent this one, and the channel envelope.
+   */
+  function composePrompt(
+    prepared: PreparedRunOk,
+    prompt: string,
+    opts: { continuing: boolean; currentTime?: string; turnContext?: string } = { continuing: false }
+  ): string {
+    const timeHeader = opts.currentTime ? `[Current time: ${opts.currentTime}]\n\n` : "";
+    const turnContext = opts.turnContext ? `${opts.turnContext}\n\n---\n\n` : "";
+    const userPrompt = `${turnContext}${timeHeader}${prompt}`;
+    return opts.continuing
+      ? userPrompt
+      : `${prepared.systemPrompt}\n\n---\n\n${prepared.contextPreamble}${userPrompt}`;
+  }
+
+  /**
+   * Launch an agent execution: one prompt, run to completion, process gone.
+   */
+  async function launch(input: AgentInput): Promise<AgentResult> {
+    const prepared = await prepareRun(input);
+    if (!prepared.ok) {
+      return {
+        success: false,
+        output: null,
+        rawText: "",
+        sessionId: input.sessionId ?? "",
+        error: prepared.refusal,
+      };
+    }
+
+    const fullPrompt = composePrompt(prepared, input.prompt, {
+      continuing: Boolean(input.sessionId),
+      currentTime: input.context?.currentTime,
+    });
+
     // 8. Execute via runtime, snapshotting journaled files as they change so a
     // team member's mid-run edit survives the agent overwriting the file.
-    const stopWatching = await watchJournal(agentDir, workingDirectory);
+    const stopWatching = await watchJournal(agentDir, prepared.workingDirectory);
     let result;
     try {
-      result = await runtime.execute({
+      result = await prepared.runtime.execute({
+        ...runtimeInputOf(prepared),
         prompt: fullPrompt,
-        outputSchema: agent.outputSchema,
-        maxTurns: agent.maxTurns ?? DEFAULT_MAX_TURNS,
-        timeoutMs: agent.timeoutMs,
-        workingDirectory,
         sessionId: input.sessionId,
-        mcpServers,
-        enableChrome,
-        disableBuiltinTools: !baseToolsAllowed,
-        disallowedTools: resolved?.disallowedTools,
-        commandPolicy,
-        harnessRoot,
-        additionalEnv: { ...secrets, ...input.additionalEnv },
       });
     } finally {
       await stopWatching();
@@ -730,7 +880,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       // run that crashed still edited files, and a missed snapshot would show
       // up as phantom drift on the next run.
       try {
-        const journaled = await journalConfig(agentDir, workingDirectory);
+        const journaled = await journalConfig(agentDir, prepared.workingDirectory);
         if (journaled?.length) {
           console.log(`[Launcher] Journaled config changes: ${journaled.join(", ")}`);
         }
@@ -749,5 +899,112 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     };
   }
 
-  return { launch };
+  /**
+   * Launch a *live* agent session: the same setup as `launch`, but the engine
+   * process stays up between turns.
+   *
+   * This is what makes steering possible (MAT-155). While a turn is running,
+   * another message for the same conversation is injected into it instead of
+   * starting a second, concurrent agent that can't see the first one's work.
+   * Once the turn ends, the next message is simply the next turn of the same
+   * Claude conversation — no re-sent system prompt, no history replayed as
+   * text.
+   *
+   * The caller owns the session's lifetime and must `close()` it. It also
+   * closes itself after `idleTimeoutMs` with no turn in flight, so a forgotten
+   * session is bounded rather than permanent.
+   *
+   * Throws if the run can't be placed, if the runtime has no streaming support,
+   * or if the engine never starts. A caller that can live without steering
+   * should fall back to `launch` on a throw rather than failing the message.
+   */
+  async function launchSession(
+    input: Omit<AgentInput, "prompt">,
+    opts: { idleTimeoutMs?: number; onExit?: (reason: SessionExitReason) => void } = {}
+  ): Promise<LaunchedSession> {
+    const prepared = await prepareRun({ ...input, prompt: "" });
+    if (!prepared.ok) throw new Error(prepared.refusal);
+    if (!prepared.runtime.openSession) {
+      throw new Error(
+        `runtime "${prepared.runtime.name}" cannot hold a session open ` +
+          `(no streaming input) — use launch() instead`
+      );
+    }
+
+    const session: AgentRuntimeSession = await prepared.runtime.openSession({
+      ...runtimeInputOf(prepared),
+      sessionId: input.sessionId,
+      idleTimeoutMs: opts.idleTimeoutMs,
+      onExit: opts.onExit,
+    });
+
+    // The first turn carries the system prompt and run context; every later one
+    // doesn't. A session opened with --resume is already continuing, so even its
+    // first turn is a continuation.
+    let continuing = Boolean(input.sessionId);
+
+    // Journaling runs for the whole session, not per turn: a team member's
+    // mid-session edit to config/ has to survive the agent overwriting the file
+    // just as it does during a one-shot run.
+    const stopWatching = await watchJournal(agentDir, prepared.workingDirectory);
+    let journaled = false;
+    const finish = async () => {
+      if (journaled) return;
+      journaled = true;
+      await stopWatching();
+      try {
+        const changed = await journalConfig(agentDir, prepared.workingDirectory);
+        if (changed?.length) {
+          console.log(`[Launcher] Journaled config changes: ${changed.join(", ")}`);
+        }
+      } catch (err) {
+        console.warn(`[Launcher] Config journal failed: ${(err as Error).message}`);
+      }
+    };
+
+    return {
+      get sessionId() {
+        return session.sessionId;
+      },
+      get busy() {
+        return session.busy;
+      },
+      get closed() {
+        return session.closed;
+      },
+      async send(prompt, sendOpts = {}) {
+        const fullPrompt = composePrompt(prepared, prompt, {
+          continuing,
+          currentTime: sendOpts.currentTime,
+          turnContext: sendOpts.turnContext,
+        });
+        continuing = true;
+        // Read before the send, not after: once the message is in, the session
+        // is busy either way and the distinction is gone.
+        const steered = session.busy;
+        try {
+          const result = await session.send(fullPrompt);
+          return {
+            steered,
+            result: {
+              success: !result.error,
+              output: result.output,
+              rawText: result.rawText,
+              sessionId: result.sessionId,
+              error: result.error,
+              usage: result.usage,
+            },
+          };
+        } finally {
+          if (session.closed) await finish();
+        }
+      },
+      async close() {
+        await session.close();
+        await finish();
+      },
+    };
+  }
+
+  return { launch, launchSession };
 }

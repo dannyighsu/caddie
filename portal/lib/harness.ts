@@ -7,7 +7,13 @@
 
 import { resolve } from "path";
 import { createRuntime, createLauncher, workspaceDir } from "@caddie/harness";
-import type { AgentConfig, AgentInput, AgentResult } from "@caddie/harness";
+import type {
+  AgentConfig,
+  AgentInput,
+  AgentResult,
+  LaunchedSession,
+  SessionExitReason,
+} from "@caddie/harness";
 import { mkdir, readFile } from "fs/promises";
 import { alertOwnerOnApiFailure } from "./run-alerts";
 import { teamRoster } from "./team";
@@ -116,6 +122,41 @@ function getRawLauncher() {
 export function getLauncher() {
   const launcher = getRawLauncher();
   return {
+    /**
+     * Open a live session (see lib/live-sessions.ts). Each turn goes through
+     * the same owner-alert and workspace-index wrapping a one-shot run gets —
+     * a turn is a run as far as those are concerned, and a session that only
+     * ever fails must still reach the owner.
+     */
+    async launchSession(
+      input: Omit<AgentInput, "prompt">,
+      opts: { idleTimeoutMs?: number; onExit?: (reason: SessionExitReason) => void } = {}
+    ): Promise<LaunchedSession> {
+      const session = await launcher.launchSession(input, opts);
+      return {
+        get sessionId() {
+          return session.sessionId;
+        },
+        get busy() {
+          return session.busy;
+        },
+        get closed() {
+          return session.closed;
+        },
+        async send(prompt, sendOpts) {
+          try {
+            const turn = await session.send(prompt, sendOpts);
+            await alertOwnerOnApiFailure(turn.result);
+            return turn;
+          } finally {
+            import("./workspace-index")
+              .then((m) => m.requestIndexSync())
+              .catch(() => {});
+          }
+        },
+        close: () => session.close(),
+      };
+    },
     async launch(input: AgentInput): Promise<AgentResult> {
       try {
         const result = await launcher.launch(input);

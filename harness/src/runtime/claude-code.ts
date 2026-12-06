@@ -12,11 +12,15 @@ import { delimiter, join } from "path";
 import { tmpdir } from "os";
 import { v4 as uuid } from "uuid";
 import { commandPolicyFor, type CommandPolicy } from "../policy/command-policy.js";
+import { ClaudeCodeStreamSession, resultToOutput } from "./claude-code-session.js";
 import { DEFAULT_GRANT } from "../agent/types.js";
 import type {
   AgentRuntime,
   AgentRuntimeInput,
   AgentRuntimeOutput,
+  AgentRuntimeSession,
+  AgentRuntimeSessionInput,
+  SessionExitReason,
 } from "./types.js";
 
 /**
@@ -72,6 +76,20 @@ const ALWAYS_ALLOWED_TOOLS = [
 ];
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+
+/**
+ * How long a live session may sit idle before it is shut down.
+ *
+ * This is the window in which a follow-up message steers or continues the same
+ * Claude conversation in the same process. Past it the process exits and the
+ * next message re-opens the session with `--resume`, which costs a cold start
+ * and a prompt re-read but loses no history.
+ *
+ * Five minutes covers "the user sends a correction right after their first
+ * message", which is the case MAT-155 is about, without leaving a subprocess
+ * holding the run's whole environment open for the rest of the day.
+ */
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
  * Put the agent's Python venv (`make agent-tools` → harness/.agent-venv) first
@@ -139,7 +157,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   }
 
   /** This run's wall-clock ceiling: the per-run value if given, else the configured default. */
-  private runTimeoutMs(input: AgentRuntimeInput): number {
+  private runTimeoutMs(input: AgentRuntimeInput | AgentRuntimeSessionInput): number {
     return input.timeoutMs ?? this.timeoutMs;
   }
 
@@ -187,10 +205,83 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
   }
 
-  private buildArgs(input: AgentRuntimeInput): string[] {
-    const args: string[] = [
-      "-p", input.prompt,
-      "--output-format", "json",
+  /**
+   * The CLI invocation for a run.
+   *
+   * `mode: "stream"` is the live-session form: the prompt is not an argument
+   * (it arrives on stdin as JSON), output is a newline-delimited event stream
+   * instead of one JSON blob, and `--replay-user-messages` echoes each message
+   * back so the caller can see its injection was accepted. Everything else —
+   * permissions, settings, tools, MCP — is identical, deliberately: a steered
+   * turn must not be able to reach further than a one-shot run.
+   */
+  /**
+   * Open a live session: the same run configuration as `execute`, but with the
+   * process held open so later messages become later turns — or steer the turn
+   * in flight — instead of starting a second agent.
+   *
+   * The MCP config file is kept for the whole session rather than unlinked
+   * after one turn, since the CLI re-reads it when a server restarts; it is
+   * removed when the session exits.
+   */
+  async openSession(input: AgentRuntimeSessionInput): Promise<AgentRuntimeSession> {
+    const args = this.buildArgs(input, "stream");
+    let mcpConfigPath: string | null = null;
+
+    if (input.mcpServers && Object.keys(input.mcpServers).length > 0) {
+      mcpConfigPath = join(tmpdir(), `harness-mcp-${uuid()}.json`);
+      const mcpConfig: Record<string, unknown> = {};
+      for (const [name, config] of Object.entries(input.mcpServers)) {
+        mcpConfig[name] = { command: config.command, args: config.args, env: config.env };
+      }
+      await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcpConfig }));
+      args.push("--mcp-config", mcpConfigPath);
+    }
+
+    const session = new ClaudeCodeStreamSession({
+      binary: this.binary,
+      args,
+      cwd: input.workingDirectory,
+      env: { ...agentBaseEnv(process.env), ...this.buildEnv(input) },
+      turnTimeoutMs: this.runTimeoutMs(input),
+      idleTimeoutMs: input.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+      onExit: (reason) => {
+        if (mcpConfigPath) void unlink(mcpConfigPath).catch(() => {});
+        input.onExit?.(reason);
+      },
+    });
+
+    try {
+      // A session that never reports a session id never started; fail here
+      // rather than handing back an object whose every `send()` will reject.
+      await session.ready();
+    } catch (err) {
+      if (mcpConfigPath) await unlink(mcpConfigPath).catch(() => {});
+      throw err;
+    }
+    return session;
+  }
+
+  private buildArgs(
+    input: AgentRuntimeInput | AgentRuntimeSessionInput,
+    mode: "once" | "stream" = "once"
+  ): string[] {
+    const args: string[] = mode === "stream"
+      ? [
+          "-p",
+          "--input-format", "stream-json",
+          "--output-format", "stream-json",
+          // Required by the CLI for stream-json output in print mode.
+          "--verbose",
+          // Echo injected messages back on stdout, so a steer that was
+          // accepted is observable rather than inferred.
+          "--replay-user-messages",
+        ]
+      : [
+          "-p", (input as AgentRuntimeInput).prompt,
+          "--output-format", "json",
+        ];
+    args.push(
       "--max-turns", String(input.maxTurns),
       // Only the servers the harness mounts via --mcp-config. Without this the
       // CLI also loads the host's own MCP servers — including claude.ai
@@ -202,8 +293,8 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       // back to the agent, which is what makes the escalate/approve/resume loop
       // possible. This replaced --dangerously-skip-permissions (MAT-151) — with
       // that flag the declarative rules below were ignored entirely.
-      "--permission-prompts", "none",
-    ];
+      "--permission-prompts", "none"
+    );
 
     const policy = input.commandPolicy ?? commandPolicyFor(DEFAULT_GRANT);
     args.push("--permission-mode", policy.mode);
@@ -268,7 +359,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
    */
   private settingsFor(
     policy: CommandPolicy,
-    input: AgentRuntimeInput
+    input: AgentRuntimeInput | AgentRuntimeSessionInput
   ): Record<string, unknown> {
     const allow = [...policy.allow];
     if (!input.disableBuiltinTools) allow.push(...ALWAYS_ALLOWED_TOOLS);
@@ -280,7 +371,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     };
   }
 
-  private buildEnv(input: AgentRuntimeInput): Record<string, string> {
+  private buildEnv(input: AgentRuntimeInput | AgentRuntimeSessionInput): Record<string, string> {
     return {
       ...input.additionalEnv,
       ...agentToolsPath(input.harnessRoot, input.additionalEnv?.PATH),
@@ -365,19 +456,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
   private parseOutput(stdout: string): AgentRuntimeOutput {
     try {
-      const parsed = JSON.parse(stdout);
-      return {
-        output: parsed.structured_output ?? null,
-        sessionId: parsed.session_id ?? "",
-        rawText: parsed.result ?? "",
-        error: parsed.is_error ? (parsed.result ?? "Unknown error") : undefined,
-        usage: parsed.usage ? {
-          ...parsed.usage,
-          totalCostUsd: parsed.total_cost_usd,
-          durationMs: parsed.duration_ms,
-          numTurns: parsed.num_turns,
-        } : undefined,
-      };
+      return resultToOutput(JSON.parse(stdout));
     } catch {
       console.warn("[ClaudeCodeRuntime] Failed to parse JSON output, treating as raw text");
       return {
@@ -390,4 +469,4 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   }
 }
 
-export { DEFAULT_TIMEOUT_MS };
+export { DEFAULT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS };

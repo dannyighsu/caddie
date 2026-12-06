@@ -1,0 +1,145 @@
+# Live agent sessions
+
+A conversation has at most one agent process, held open between turns. A message
+that arrives while that process is working **steers the turn in flight**; a
+message that arrives between turns is **the next turn of the same Claude
+conversation**.
+
+This replaces one-run-per-message (MAT-155).
+
+## What was wrong
+
+Every inbound message launched its own `claude -p` synchronously from the
+channel callback. Two mentions in a Slack thread seconds apart ran the agent
+**twice, concurrently**, over the same workspace, each copy unaware of the other.
+Nothing serialized them: the scheduler's active-run lock is keyed by profile and
+only the scheduler takes it. The only dedup was per *message* (Slack message
+claims, Linear `firstDelivery`, the Gmail claim), which stops the same message
+running twice and says nothing about two different ones.
+
+Inbound runs also never passed `--resume`. History reached the agent as rendered
+text, capped at 20 turns and 60k characters — so a follow-up message was answered
+by an agent that had never actually had the earlier conversation.
+
+Neither was fixable by queueing alone. Queueing stops the double run but makes a
+correction wait for the thing it is trying to correct, which is the opposite of
+what "stop, do it this way instead" is for.
+
+## How it works
+
+```
+inbound message
+  → conversation (by external id)
+  → live session for that conversation?            lib/live-sessions.ts
+      live and matching → send into it
+      none              → open one (resuming the conversation's last session)
+      can't open        → one-shot launch, as before
+  → session.send(message)
+      the session was idle → a new turn; this caller owns the result
+      the session was busy → a steer; the turn's own caller owns the result
+```
+
+The engine picks an injected message up **at its next tool boundary**, so a
+mid-turn correction lands promptly but not instantaneously — the same as typing
+into an interactive session. A turn that is mid-`Bash` finishes that command
+first.
+
+### Layers
+
+| Layer | File | What it owns |
+|---|---|---|
+| Protocol | `harness/src/runtime/claude-code-session.ts` | One subprocess, `--input-format stream-json` on stdin, newline-delimited events back. Turn timeout, idle shutdown, settling a turn when the process dies. |
+| Run setup | `harness/src/agent/launcher.ts` | `prepareRun()` — profile, placement, skills, resolvers, permissions, capabilities, secrets — shared by `launch()` and `launchSession()`. Composes each turn's prompt. |
+| Routing | `portal/lib/live-sessions.ts` | One session per conversation, who may use it, resume after shutdown. |
+| Delivery | `portal/lib/messaging.ts` | Which caller records the assistant turn and sends the reply. |
+
+### One prepared run, many turns
+
+`launch()` and `launchSession()` share `prepareRun()` deliberately. A steered
+turn must run under exactly the permissions, capabilities and secrets the first
+turn did; a second setup path for sessions is how a session quietly ends up more
+privileged than a run.
+
+The first turn carries the system prompt and the run-context block. Later turns
+carry only the message, a fresh timestamp, and any per-turn context (the channel
+envelope, who sent this one) — the engine still holds the rest, and re-sending
+it would both waste the cache prefix and re-assert a context that has moved on.
+
+## Who may use an existing session
+
+Three things must match, as `SessionKey`: **trust tier**, **profile**, and
+**delivery mode**. All three were baked into the process when it was spawned —
+capabilities, secrets, the team directory and the delivery contract are all
+chosen from them and cannot be changed afterwards.
+
+The trust tier is the one that matters. A guest's message injected into a team
+member's live session would execute with the team's capabilities, secrets and
+private directory mounted — the whole boundary the channel auth gate exists to
+draw. A mismatched message is therefore **not** injected and does **not**
+displace the session: it runs isolated, in a one-shot process, which is the
+conservative answer when the difference is a trust boundary.
+
+The same rule governs resume: a session a team member started is never resumed
+for a guest.
+
+## Lifetime
+
+- A session shuts itself down after `CADDIE_SESSION_IDLE_MS` (default 5 minutes)
+  with no turn in flight. It holds a subprocess with the run's whole environment
+  in it, so it is bounded rather than permanent.
+- The wall-clock ceiling (`timeoutMs`) is **per turn**, not per session. A turn
+  that exceeds it kills the process, as a one-shot run's does.
+- `--max-turns` is also per turn — verified against the CLI, not assumed — so a
+  long-lived conversation doesn't starve its later turns.
+- After shutdown the conversation's session id is remembered, and the next
+  message resumes it (`claude --resume`), continuing the engine's own transcript
+  rather than a text render of it.
+
+The registry is in-process memory. An install is one `next start` process that
+owns every channel listener and the scheduler, so that is the whole picture
+today. Two consequences:
+
+- **After a portal restart** a conversation opens a fresh session with rendered
+  history — exactly what every message did before any of this existed.
+- **If the portal is ever run as more than one process**, a session is reachable
+  only from the instance that opened it, and this needs a real address (a socket
+  per session, or the CLI's own `messaging_socket_path`) rather than a `Map`.
+
+## Delivery: who owns the result
+
+Both the message that started a turn and every message that steered it settle on
+the **same** result. Exactly one of them may act on it, or one answer is
+delivered twice and billed twice. `send()` reports which: `steered: false` owns
+the turn.
+
+A steered message therefore records no assistant turn and sends no reply. Its
+ledger row is closed as `skipped`, with a note naming the session it joined,
+because no run was launched for it — it is part of another one. The row stays in
+the Runs list, so the message is still visible and replayable.
+
+## Reply handles
+
+`CADDIE_REPLY_TARGET` is injected when a process is spawned, and a process's
+environment can't be changed afterwards. Once one process handles several
+messages, the handle in it goes stale: a run started by one email and then
+steered by a second would reply to the first, setting In-Reply-To to the earlier
+message and deriving its recipients from *that* message's headers — dropping
+anyone added to the thread since.
+
+`portal/lib/reply-targets.ts` records the handle of each inbound message, and
+`reply` uses the freshest one for the conversation. Still harness-chosen, never
+agent-supplied: the conversation and channel come from the injected target, and
+only the within-conversation handle is refreshed. Slack (the handle is the
+thread) and Linear (the conversation *is* the agent session) can't go stale and
+are unaffected.
+
+## Not addressed here
+
+- **An inbound run can still overlap a scheduled run** on the same workspace.
+  The active-run lock is per profile and only the scheduler takes it. Serializing
+  the two would make an inbound message wait behind a cron job, which is a worse
+  trade; it needs its own decision.
+- **Cross-process addressability**, as above.
+- **Ephemeral executors.** A session is a held-open process on the orchestrator.
+  Ephemeral runs are scheduled/triggered coding work and don't take inbound
+  messages yet — see [EXECUTORS.md](EXECUTORS.md).

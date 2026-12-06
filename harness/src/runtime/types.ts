@@ -87,6 +87,63 @@ export interface AgentRuntimeOutput {
 export interface AgentRuntime {
   readonly name: string;
   execute(input: AgentRuntimeInput): Promise<AgentRuntimeOutput>;
+  /**
+   * Open a live, multi-turn session instead of running one prompt to
+   * completion. The process stays up between turns, so a message that arrives
+   * while a turn is in flight *steers that turn* rather than starting a second
+   * run of the agent (MAT-155).
+   *
+   * Optional: a runtime whose engine has no streaming input omits it, and the
+   * caller falls back to `execute`. Check for it before calling — don't assume
+   * every runtime can hold a session open.
+   */
+  openSession?(input: AgentRuntimeSessionInput): Promise<AgentRuntimeSession>;
+}
+
+/** Opening a session takes everything a run takes, minus the first prompt. */
+export type AgentRuntimeSessionInput = Omit<AgentRuntimeInput, "prompt"> & {
+  /**
+   * How long (ms) the process may sit with no turn in flight before it is shut
+   * down. A session is a held-open subprocess with the run's whole environment
+   * in it, so this is the knob that stops one lingering indefinitely. Omit for
+   * the runtime's default.
+   */
+  idleTimeoutMs?: number;
+  /** Called once the process has exited, however it exited. */
+  onExit?: (reason: SessionExitReason) => void;
+};
+
+export type SessionExitReason =
+  /** `close()` was called, or the idle timeout elapsed. */
+  | "closed"
+  /** A turn exceeded the wall-clock ceiling and the process was killed. */
+  | "turn-timeout"
+  /** The process died on its own — crash, OOM, the engine giving up. */
+  | "died";
+
+/**
+ * A live agent session. One subprocess, many turns.
+ *
+ * The contract that makes steering work: `send()` while `busy` is true does
+ * **not** queue a second run. The text is injected into the turn already in
+ * flight, and both callers' promises settle on that turn's result. The engine
+ * picks the message up at its next tool boundary, which is exactly how
+ * interactive steering behaves.
+ */
+export interface AgentRuntimeSession {
+  /** The engine's session id, available once the session has initialized. */
+  readonly sessionId: string;
+  /** True while a turn is in flight. A `send()` now is a steer, not a new turn. */
+  readonly busy: boolean;
+  /** True once the process has exited; every later `send()` rejects. */
+  readonly closed: boolean;
+  /**
+   * Deliver a user message. Resolves with the result of the turn it lands in:
+   * a new turn when idle, the in-flight turn when `busy`.
+   */
+  send(prompt: string): Promise<AgentRuntimeOutput>;
+  /** Shut the session down. Idempotent. */
+  close(): Promise<void>;
 }
 
 /**

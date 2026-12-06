@@ -18,10 +18,15 @@ export type {
   AgentRuntime,
   AgentRuntimeInput,
   AgentRuntimeOutput,
+  AgentRuntimeSession,
+  AgentRuntimeSessionInput,
   MCPServerConfig,
+  SessionExitReason,
 } from "./runtime/types.js";
+export { ClaudeCodeStreamSession } from "./runtime/claude-code-session.js";
 export {
   ClaudeCodeRuntime,
+  DEFAULT_IDLE_TIMEOUT_MS as DEFAULT_SESSION_IDLE_MS,
   // The hard timeout a run is given. Re-exported because callers that *await* a
   // run need a deadline that outlasts it — see portal/lib/gmail/poll-health.ts.
   DEFAULT_TIMEOUT_MS as DEFAULT_AGENT_TIMEOUT_MS,
@@ -53,6 +58,8 @@ export {
   PERSONA_FILE,
   SYSTEM_FILE,
   type LauncherConfig,
+  type LaunchedSession,
+  type PreparedRun,
 } from "./agent/launcher.js";
 
 // Workspace

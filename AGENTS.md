@@ -21,6 +21,14 @@ place a run on an executor that lacks it rather than mounting a capability that
 degrades silently. Headed-browser work stays on `persistent` permanently; that
 is a decision, not a migration waypoint. See [docs/EXECUTORS.md](docs/EXECUTORS.md).
 
+A **conversation** has at most one agent process, held open between turns. A
+message arriving while it works steers the turn in flight; a message arriving
+between turns is the next turn of the same Claude conversation. One message no
+longer means one run, and two messages for one conversation never run the agent
+twice at once. What may reuse a session — same trust tier, profile and delivery
+mode — is a security boundary, not an optimization. See
+[docs/SESSIONS.md](docs/SESSIONS.md).
+
 The agent's workspace lives outside the repo at `~/.caddie/` (override with
 `WORKSPACE_DIR`; resolved by `workspaceDir()` in `harness/src/workspace.ts`).
 It's the agent's data, not app code. Don't reintroduce repo-relative workspace

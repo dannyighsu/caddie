@@ -36,6 +36,7 @@ import { createAgentActivity } from "@/lib/linear";
 import { sendEmail, replyToEmail, recordEmailReply, isEmailConfigured, htmlToText } from "@/lib/email";
 import type { NotificationChannel } from "@/lib/notification-channels";
 import type { ReplyTarget } from "@/lib/messaging";
+import { freshestReplyTarget } from "@/lib/reply-targets";
 import { portalIdentity, toRunIdentity, parsePortalOwner, type TrustTier, type UserId } from "@/lib/identity";
 import type { ThreadContext } from "@/lib/thread-context";
 import { getLauncher } from "@/lib/harness";
@@ -250,11 +251,17 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
  * turn locally so replayed history mirrors the real thread.
  */
 async function executeReply(req: ControlRequest): Promise<Record<string, unknown>> {
-  const target = req.replyTarget;
   const message = req.message;
-  if (!target || !message) {
+  if (!req.replyTarget || !message) {
     return { success: false, error: "reply requires `replyTarget` and `message`" };
   }
+  // Answer the newest message in this conversation, not whichever one the
+  // process happened to be spawned for. A live session handles several
+  // messages, so the handle in its environment goes stale — see
+  // lib/reply-targets.ts. Still harness-chosen, never agent-supplied: the
+  // conversation and channel come from the injected target, and only the
+  // within-conversation handle is refreshed.
+  const target = freshestReplyTarget(req.replyTarget);
 
   // Best-effort local record — a failed record must not fail the delivery.
   const record = async (fn: () => Promise<unknown>): Promise<void> => {

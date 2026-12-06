@@ -10,6 +10,7 @@
  */
 
 import { getLauncher } from "./harness";
+import type { AgentResult } from "@caddie/harness";
 import {
   createConversation,
   getConversationByExternalId,
@@ -34,7 +35,13 @@ import {
   beginRun,
   finishFromResult,
   failOrchestration,
+  finishSkipped,
 } from "./job-ledger";
+import {
+  getOrOpenSession,
+  type SessionKey,
+} from "./live-sessions";
+import { recordReplyTarget } from "./reply-targets";
 import {
   REPLY_NUDGE_PROMPT,
   countAssistantTurns,
@@ -123,7 +130,13 @@ export interface InboundMessageResult {
  *
  * 1. Lookup or create conversation by external ID
  * 2. Create new conversations on the default profile
- * 3. Launch agent with conversation history as context (fresh session each time)
+ * 3. Route the message into the conversation's *live* agent session, opening one
+ *    if there isn't a matching one (see ./live-sessions). Three outcomes:
+ *      - the session is mid-turn: the message steers that turn, and this call
+ *        does not own the result (whoever started the turn delivers it)
+ *      - the session is idle: the message is the next turn of the same Claude
+ *        conversation
+ *      - no session could be opened: fall back to a one-shot run
  * 4. Persist messages
  * 5. Reply via the provided replyFn
  */
@@ -146,6 +159,12 @@ export async function handleInboundMessage(
   const deliveryMode = params.deliveryMode ?? "auto";
 
   const trustTier = toTrustTier(identity);
+
+  // Remember this message's reply handle before anything else. A live session
+  // outlives the message that opened it, so `reply` has to answer the newest
+  // message in the conversation rather than the one whose handle is baked into
+  // the process environment. See ./reply-targets.
+  recordReplyTarget(replyTarget);
 
   const traceId = createTraceId();
   await createTrace(
@@ -257,7 +276,64 @@ export async function handleInboundMessage(
           : {}),
       },
     };
-    let result = await launcher.launch(launchInput);
+    // Route into the conversation's live session. What must match for a message
+    // to be let into an existing session is the trust tier, the profile and the
+    // delivery mode — see SessionKey, which explains why injecting across a
+    // trust boundary is not an option.
+    const sessionKey: SessionKey = { trustTier, profile, deliveryMode };
+    const { prompt: _p, ...sessionLaunchInput } = launchInput;
+    const { session, opened, resumed } = await getOrOpenSession({
+      externalId,
+      key: sessionKey,
+      launchInput: sessionLaunchInput,
+    });
+
+    let result: AgentResult;
+    if (session) {
+      // A session that already holds this conversation — live, or resumed from
+      // the conversation's previous session — gets only the new message and its
+      // envelope; the engine has the real history, not a render of it. A
+      // genuinely new session gets the full inbound prompt, history included.
+      const continuing = !opened || resumed;
+      const turnPrompt = !continuing
+        ? fullPrompt
+        : assembleInboundPrompt({
+            messages: [],
+            text,
+            identity,
+            deliveryMode,
+            promptContext,
+            attachments,
+            continuing: true,
+          });
+
+      const turn = await session.send(turnPrompt, { currentTime: currentTimePST() });
+
+      if (turn.steered) {
+        // This message was injected into a turn that was already running. That
+        // turn's own handler owns the result: it records the assistant turn and
+        // delivers the reply. Doing either here would send one answer twice.
+        //
+        // The ledger row is closed as skipped rather than succeeded, because no
+        // run was launched for this message — it is part of another one. The
+        // row stays in the Runs list so the message is still visible and
+        // replayable.
+        const note =
+          `Steered into the turn already running for this conversation ` +
+          `(session ${session.sessionId}). No separate run was launched.`;
+        console.log(`[Messaging] ${traceName}: ${note}`);
+        await finishSkipped(runId!, false, note);
+        await completeTrace(traceId, { success: true });
+        return { conversationId: conversation.id, profile, runId };
+      }
+
+      result = turn.result;
+    } else {
+      // No live session — a runtime without streaming input, a placement
+      // refusal, or an engine that wouldn't start. The message still gets
+      // handled, just without steering.
+      result = await launcher.launch(launchInput);
+    }
 
     // In "tool" mode a run that delivered no reply leaves the sender with
     // silence (e.g. it ended its turn "waiting" on background work). Resume the
@@ -277,14 +353,19 @@ export async function handleInboundMessage(
       });
       if (nudge) {
         console.log(
-          `[Messaging] No reply delivered (${traceName}) — resuming session ${result.sessionId} once with a reply reminder`
+          `[Messaging] No reply delivered (${traceName}) — nudging session ${result.sessionId} once with a reply reminder`
         );
-        const nudged = await launcher.launch({
-          ...launchInput,
-          prompt: REPLY_NUDGE_PROMPT,
-          sessionId: result.sessionId,
-          context: { ...launchInput.context, currentTime: currentTimePST() },
-        });
+        // Through the live session when there is one: the process is still up,
+        // so the nudge is simply the next turn rather than a cold --resume.
+        const nudged =
+          session && !session.closed
+            ? (await session.send(REPLY_NUDGE_PROMPT, { currentTime: currentTimePST() })).result
+            : await launcher.launch({
+                ...launchInput,
+                prompt: REPLY_NUDGE_PROMPT,
+                sessionId: result.sessionId,
+                context: { ...launchInput.context, currentTime: currentTimePST() },
+              });
         result = {
           ...nudged,
           sessionId: nudged.sessionId || result.sessionId,
