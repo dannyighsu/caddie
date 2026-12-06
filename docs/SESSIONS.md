@@ -93,7 +93,13 @@ for a guest.
 - The wall-clock ceiling (`timeoutMs`) is **per turn**, not per session. A turn
   that exceeds it kills the process, as a one-shot run's does.
 - `--max-turns` is also per turn — verified against the CLI, not assumed — so a
-  long-lived conversation doesn't starve its later turns.
+  long-lived conversation doesn't starve its later turns. The warning hook
+  (`harness/scripts/turn-limit-warning.sh`) matches that by deriving the current
+  turn from the transcript: it counts assistant entries after the last genuine
+  user message. Anything wider — a launch timestamp, the whole transcript —
+  measures the session rather than the turn, and tells the agent to stop work it
+  still has budget for. A session's environment is frozen when the process
+  spawns, so a timestamp *cannot* distinguish this turn from the five before it.
 - After shutdown the conversation's session id is remembered, and the next
   message resumes it (`claude --resume`), continuing the engine's own transcript
   rather than a text render of it.
