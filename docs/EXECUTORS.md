@@ -1,0 +1,143 @@
+# Executors
+
+An **executor** is the machine a run executes on. There are two classes, and
+which one a run may use is decided *before the run starts* from what its
+capabilities declare they need.
+
+| Executor | What it is | What it has | Used by |
+|---|---|---|---|
+| `persistent` (default) | the orchestrator machine | disk that survives between runs, a stable egress IP, the long-lived browser profile, the host's own Chrome, the install's secrets | every run that doesn't say otherwise |
+| `ephemeral` | a fresh cloud container per run | a checkout, a model, headless browser at most; nothing survives the run | a profile that names it |
+
+The executor is chosen **per run**, not per install: `AgentProfile.executor`
+(or `AgentConfig.executor`) names one, and a run that names nothing gets
+`DEFAULT_EXECUTOR` — `persistent`.
+
+This supersedes "an install is one machine running one agent." An install is
+still **one agent**: one `harness/agent/`, one persona, one workspace. What is
+no longer true is one machine. The orchestrator machine owns the workspace and
+is the only executor that exists today; an ephemeral executor runs the same
+agent definition against a copy of nothing.
+
+## Why the split is not a migration
+
+Headed-browser work stays on `persistent` permanently. It is not waiting on a
+container feature.
+
+- **The profile is the capability.** `harness/capabilities/browser.json` runs
+  `playwright-mcp --user-data-dir ${HARNESS_ROOT}/.browser-profile`. The
+  logged-in sessions in that directory are the whole point. Container disk is
+  ephemeral: a fresh disk from the image on every start, so the profile would
+  die every run.
+- **Egress IP is the harder one.** A restored session cookie arriving from a
+  different ASN each run is close to the canonical bot signature. Container
+  platforms give no stable egress IP by default — traffic leaves from shared
+  datacenter space, and which datacenter varies. Dedicated egress IPs are a
+  different product surface.
+- **`chrome` has no container equivalent at all.** It drives the host's real
+  Chrome through the browser extension, with the person's real logins.
+
+Out of scope by decision, not pending: shipping browser profile state to
+containers, and centralized secrets management. The orchestrator machine holds
+the secrets.
+
+## Requirements, and refusing to place a run
+
+A capability declares what it needs from its host in its own declaration file:
+
+```json
+{
+  "name": "browser",
+  "requirements": ["persistent-profile", "stable-egress-ip"],
+  "server": { "...": "..." }
+}
+```
+
+| Requirement | Means |
+|---|---|
+| `persistent-profile` | a browser profile directory that survives between runs |
+| `stable-egress-ip` | the same outbound IP, run after run |
+| `host-browser` | the host machine's own Chrome, with real logins |
+
+Omit the field for a capability that runs anywhere, which is nearly all of
+them. The declarations and the requirement vocabulary are
+`harness/src/executor/types.ts`; `harness/capabilities/*.json` is where
+they're populated.
+
+**The launcher refuses a run it cannot place.** `checkPlacement()`
+(`harness/src/executor/placement.ts`) compares the run's effective capability
+set against what the requested executor provides, and the launcher calls it
+before any filesystem work, any resolver and any subprocess. An unplaceable run
+comes back as a failed `AgentResult` whose `error` names each blocking
+capability and what it needed.
+
+Refusing is the point. The failure this prevents is the quiet one: a browser
+capability mounted on a stateless container hands the agent tools that open a
+browser with no session and a different IP each run. That looks like working
+tools, and fails as a confusing mid-turn error — or as an account lockout.
+Failing at placement, with a reason, is strictly better than degrading at first
+tool use.
+
+Two properties worth keeping:
+
+- **`persistent` satisfies every requirement, including one the table has never
+  heard of.** It is a real machine; a requirement invented later is still
+  something it has. `ephemeral` provides none, so an unrecognized requirement
+  fails closed in the direction that matters — the work stays on the machine
+  that definitely has what it needs.
+- **An unreadable declaration never refuses a run.** A missing or malformed
+  capability file already leaves that capability unmounted with a warning from
+  the resolver, and the run proceeds without it. Placement must not be the
+  thing that kills it.
+
+### How a capability requirement differs from a missing credential
+
+They fail differently on purpose. A capability whose `${VAR}` is unset is
+**skipped** — the run proceeds with one fewer tool, which is the right call for
+optional configuration (see `harness/src/capability/mcp-resolver.ts`). An unmet
+*host* requirement **refuses the whole run**, because the capability would
+mount successfully and then not work.
+
+## Contrast with runtimes and grants
+
+Three independent axes, deliberately not folded together:
+
+| Axis | Answers | Declared by |
+|---|---|---|
+| Runtime (`docs/RUNTIMES.md`) | which agent loop and model provider | profile / agent |
+| Grant (`docs/PERMISSIONS.md`) | what the run may *touch* | profile / job |
+| Executor (this doc) | which *machine* it runs on | profile / agent |
+
+A compliant run and a cloud run are different questions: one is about where the
+tokens go, the other about where the process runs.
+
+## What an ephemeral executor still needs before it exists
+
+No ephemeral executor is implemented. The placement contract landed first so
+the guard rail exists before anything can be placed wrongly. Still open, and
+each one a decision rather than a detail:
+
+- **A container image.** There is no Dockerfile in this repo. It needs node 22
+  + pnpm, the `claude` (and/or `opencode`) CLI, git + `gh`, poppler/pypdf
+  (installed by `make agent-tools` via Homebrew today), and headless chromium.
+- **A runner entrypoint.** `harness/src/agent/launcher.ts` does real local
+  filesystem work — symlinks skills into the workspace, copies seed config,
+  writes MCP config to tmp, injects `HARNESS_ROOT`/`CADDIE_WORKSPACE`. The
+  clean split is to run the launcher *inside* the container behind a thin
+  runner, with `portal/lib/harness.ts` becoming a dispatcher rather than
+  calling `createLauncher` in-process.
+- **Run lanes.** `acquireActiveRun` in `portal/lib/scheduler.ts` allows one
+  in-flight run per profile — correct for a shared workspace, wrong for
+  parallel stateless runs. Key it per workspace lane and let the stateless lane
+  opt out.
+- **Resume and introspection.** `claude --resume <sessionId>` and the
+  `introspect` capability both read `~/.claude/projects` on host disk. Sticky
+  executor per conversation plus transcript export back to the orchestrator,
+  decided by design rather than patched later.
+- **Secrets.** Which, if any, of the install's secrets may reach a cloud
+  container. "The orchestrator holds the secrets" is the current answer, and a
+  cloud coding run still needs model and git credentials.
+- **An eval through the remote path**, in `evals/` and `harness-test.yml`, or
+  the seam rots.
+- **`docs/SETUP.md` is macOS/Homebrew-only throughout**, which is fine for the
+  orchestrator and wrong for a Linux container image.

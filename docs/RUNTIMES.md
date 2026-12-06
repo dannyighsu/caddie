@@ -13,6 +13,10 @@ There are two:
 | `claude-code` (default) | `claude -p` | Anthropic's API | every run that doesn't say otherwise |
 | `opencode` | `opencode run` | a provider cleared for student data | a profile that names it |
 
+A runtime is not an executor: it says which agent loop and model provider a run
+uses, not which machine it runs on. For that, see
+[EXECUTORS.md](EXECUTORS.md).
+
 The runtime is chosen **per run**, not per install: `AgentProfile.runtime` (or
 `AgentConfig.runtime`) names one, and the launcher builds it through the
 `runtimeFor` factory it was given. A run that names nothing gets the process's

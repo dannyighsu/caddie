@@ -5,6 +5,7 @@
  *   createLauncher() — create an agent launcher bound to a runtime and directories
  *   createRuntime()  — create an agent runtime from config
  *   workspaceDir() — the agent's working directory ($WORKSPACE_DIR or ~/.caddie)
+ *   checkPlacement() — may a run execute on this executor class?
  *
  * Types:
  *   AgentConfig, AgentInput, AgentResult
@@ -58,7 +59,28 @@ export {
 export { workspaceDir } from "./workspace.js";
 
 // Capability
-export { resolveCapabilities, type ResolveResult } from "./capability/mcp-resolver.js";
+export {
+  resolveCapabilities,
+  type ResolveResult,
+  type CapabilityDefinition,
+} from "./capability/mcp-resolver.js";
+
+// Executor classes + placement (the persistent/ephemeral split; docs/EXECUTORS.md)
+export {
+  DEFAULT_EXECUTOR,
+  EXECUTOR_CLASSES,
+  REQUIREMENT_DESCRIPTIONS,
+  type ExecutorClass,
+  type CapabilityRequirement,
+} from "./executor/types.js";
+export {
+  checkPlacement,
+  describePlacementRefusal,
+  provides,
+  type PlacementResult,
+  type PlacementQuery,
+  type UnmetRequirement,
+} from "./executor/placement.js";
 
 // Permission policy (single source of truth: harness/permissions.json)
 export {

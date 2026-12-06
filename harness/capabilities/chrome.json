@@ -1,4 +1,5 @@
 {
   "name": "chrome",
-  "description": "Chrome browser automation (enables --chrome flag on Claude Code runtime)"
+  "description": "Chrome browser automation (enables --chrome flag on Claude Code runtime)",
+  "requirements": ["host-browser", "persistent-profile", "stable-egress-ip"]
 }
