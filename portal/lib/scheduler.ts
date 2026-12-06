@@ -21,8 +21,10 @@ import {
   isRunActive,
   type ScheduledJob,
 } from "./redis";
+import { randomUUID } from "crypto";
+import { effectiveExecutor } from "@caddie/harness";
 import { currentTimePST } from "./helpers";
-import { getLauncher } from "./harness";
+import { getLauncher, getAgentConfig } from "./harness";
 import {
   sendNotification,
   DEFAULT_NOTIFICATION_CHANNEL,
@@ -148,8 +150,32 @@ export interface ExecuteJobResult {
 }
 
 /** Active-run lock key: one in-flight agent run per profile. */
-function runLockKey(job: ScheduledJob): string {
-  return job.profile ?? "default";
+/**
+ * The lane a job's run holds while it executes.
+ *
+ * The lock exists because persistent runs share one workspace: two agents
+ * editing the same `config/` and `state/` files at once is the failure it
+ * prevents. An ephemeral run has its own container and its own throwaway
+ * workspace, so that reasoning doesn't apply — it gets a lane of its own and
+ * runs in parallel. Keyed by profile *and* executor so the two never queue
+ * behind each other.
+ */
+async function runLockKey(job: ScheduledJob): Promise<string> {
+  const profile = job.profile ?? "default";
+  try {
+    const executor = effectiveExecutor(await getAgentConfig(), job.profile);
+    if (executor === "ephemeral") return `${profile}:ephemeral:${randomUUID()}`;
+  } catch (err) {
+    // An unreadable agent.json is the launcher's failure to report, not a
+    // reason to skip the lock: fall back to the shared lane, which is the safe
+    // direction (it serializes rather than parallelizes).
+    console.warn(
+      `[Scheduler] Couldn't resolve the executor for lane keying: ${
+        err instanceof Error ? err.message : err
+      }`
+    );
+  }
+  return profile;
 }
 
 /**
@@ -162,7 +188,7 @@ function runLockKey(job: ScheduledJob): string {
  */
 export async function isJobActive(job: ScheduledJob): Promise<boolean> {
   if (job.action === "notify" || job.action === "command") return false;
-  return isRunActive(runLockKey(job));
+  return isRunActive(await runLockKey(job));
 }
 
 /**
@@ -279,7 +305,7 @@ async function runAgentJob(
   traceId: string,
   promptOverride?: string
 ): Promise<ExecuteJobResult> {
-  const lockKey = runLockKey(job);
+  const lockKey = await runLockKey(job);
   const acquired = await acquireActiveRun(lockKey);
   if (!acquired) {
     // A one-shot (no cron) occurrence is lost when skipped, so it's recorded

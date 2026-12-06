@@ -1,0 +1,14 @@
+# Nothing secret goes into the image. The dispatcher provisions a per-run
+# environment instead; see harness/secrets.json and docs/EXECUTORS.md.
+**/.env
+**/.env.*
+harness/credentials/
+harness/.browser-profile/
+harness/.agent-venv/
+**/node_modules/
+**/dist/
+**/.next/
+.git/
+evals/results/
+artifacts/
+mounts/

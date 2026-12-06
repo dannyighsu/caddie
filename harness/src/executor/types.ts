@@ -53,11 +53,31 @@ export type CapabilityRequirement =
    * The host's own Chrome, with the person's real logins, driven through the
    * browser extension. Nothing in a container reproduces it.
    */
-  | "host-browser";
+  | "host-browser"
+  /**
+   * The Caddie control API — the endpoint every egress tool posts to (`reply`,
+   * `email_team`, notifications, `purge_content`, `introspect`). It is
+   * unauthenticated and bound to loopback plus the tailnet, so it is reachable
+   * from the orchestrator and from nowhere else. A capability that needs it
+   * cannot run in a container until the API has per-run authentication and a
+   * public address; until then, declaring it is what keeps a cloud run from
+   * mounting a `reply` tool that posts into the void.
+   */
+  | "control-api"
+  /**
+   * Values the install keeps on the orchestrator — any `${VAR}` a capability
+   * references that `harness/secrets.json` does not mark exportable. Not
+   * declared by hand: placement derives it from the declaration's own `${VAR}`
+   * references, so a capability that gains a credential is covered the day it
+   * gains it. See ./secrets.ts.
+   */
+  | "host-secrets";
 
 /** One-line explanations, used in refusal messages. */
 export const REQUIREMENT_DESCRIPTIONS: Record<CapabilityRequirement, string> = {
   "persistent-profile": "a browser profile directory that survives between runs",
   "stable-egress-ip": "a stable outbound IP address",
   "host-browser": "the host machine's own Chrome",
+  "control-api": "the Caddie control API, which is reachable from the orchestrator only",
+  "host-secrets": "credentials the install keeps on the orchestrator",
 };

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { checkPlacement, describePlacementRefusal, provides } from "./placement.js";
+import type { SecretPolicy } from "./secrets.js";
 import * as fs from "fs/promises";
 
 vi.mock("fs/promises");
@@ -15,9 +16,16 @@ function capabilities(defs: Record<string, unknown>) {
   });
 }
 
+/** Only the model key may travel; HARNESS_ROOT isn't a secret at all. */
+const secretPolicy: SecretPolicy = {
+  exportable: { ANTHROPIC_API_KEY: "model credentials" },
+  harnessProvided: ["HARNESS_ROOT", "CADDIE_WORKSPACE"],
+};
+
 const query = {
   executor: "ephemeral" as const,
   capabilitiesDir: "/caps",
+  secretPolicy,
 };
 
 describe("provides", () => {
@@ -151,6 +159,94 @@ describe("checkPlacement", () => {
     expect(result.unreadable).toEqual(["broken"]);
   });
 
+  it("refuses a capability whose credentials stay on the orchestrator", async () => {
+    // Derived from the declaration's own ${VAR}s, not declared by hand: a
+    // capability that gains a credential is covered the day it gains it.
+    capabilities({
+      notion: {
+        name: "notion",
+        server: {
+          command: "bunx",
+          args: ["@notionhq/notion-mcp-server"],
+          env: { NOTION_TOKEN: "${NOTION_INTERNAL_TOKEN}" },
+        },
+      },
+    });
+
+    const result = await checkPlacement({ ...query, capabilities: ["notion"] });
+    expect(result.placeable).toBe(false);
+    expect(result.blocked).toEqual([
+      {
+        capability: "notion",
+        unmet: ["host-secrets"],
+        hostSecrets: ["NOTION_INTERNAL_TOKEN"],
+      },
+    ]);
+  });
+
+  it("places a capability whose only references are harness-provided paths", async () => {
+    capabilities({
+      reply: {
+        name: "reply",
+        server: { command: "node", args: ["${HARNESS_ROOT}/tools/reply-mcp.mjs"] },
+      },
+    });
+
+    const result = await checkPlacement({ ...query, capabilities: ["reply"] });
+    expect(result.placeable).toBe(true);
+  });
+
+  it("places a capability whose credential the policy marks exportable", async () => {
+    capabilities({
+      model: { name: "model", server: { command: "x", args: [], env: { K: "${ANTHROPIC_API_KEY}" } } },
+    });
+
+    const result = await checkPlacement({ ...query, capabilities: ["model"] });
+    expect(result.placeable).toBe(true);
+  });
+
+  it("treats every credential as host-only when no policy is supplied", async () => {
+    // Fail closed: a caller that forgot to load the policy must not be the
+    // reason a credential reaches a container.
+    capabilities({
+      model: { name: "model", server: { command: "x", args: [], env: { K: "${ANTHROPIC_API_KEY}" } } },
+    });
+
+    const result = await checkPlacement({
+      executor: "ephemeral",
+      capabilitiesDir: "/caps",
+      capabilities: ["model"],
+    });
+    expect(result.placeable).toBe(false);
+  });
+
+  it("keeps the same credentialed capability placeable on the orchestrator", async () => {
+    capabilities({
+      notion: { name: "notion", server: { command: "x", args: [], env: { T: "${NOTION_INTERNAL_TOKEN}" } } },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      executor: "persistent",
+      capabilities: ["notion"],
+    });
+    expect(result.placeable).toBe(true);
+  });
+
+  it("reports a declared requirement and a host-only credential together", async () => {
+    capabilities({
+      artifacts: {
+        name: "artifacts",
+        requirements: ["control-api"],
+        server: { command: "node", args: [], env: { P: "${ARTIFACTS_PASSWORD}" } },
+      },
+    });
+
+    const result = await checkPlacement({ ...query, capabilities: ["artifacts"] });
+    expect(result.blocked[0].unmet).toEqual(["control-api", "host-secrets"]);
+    expect(result.blocked[0].hostSecrets).toEqual(["ARTIFACTS_PASSWORD"]);
+  });
+
   it("reads each capability once when it appears twice", async () => {
     capabilities({ notion: { name: "notion" } });
 
@@ -173,6 +269,23 @@ describe("describePlacementRefusal", () => {
     expect(reason).toContain("browser profile directory that survives between runs");
     expect(reason).toContain("stable outbound IP address");
     expect(reason).toContain('"persistent"');
+  });
+
+  it("names the specific credentials that stayed behind", () => {
+    const reason = describePlacementRefusal({
+      executor: "ephemeral",
+      placeable: false,
+      blocked: [
+        {
+          capability: "notion",
+          unmet: ["host-secrets"],
+          hostSecrets: ["NOTION_INTERNAL_TOKEN"],
+        },
+      ],
+      unreadable: [],
+    });
+    expect(reason).toContain("credentials the install keeps on the orchestrator");
+    expect(reason).toContain("NOTION_INTERNAL_TOKEN");
   });
 
   it("passes an unknown requirement through verbatim rather than dropping it", () => {

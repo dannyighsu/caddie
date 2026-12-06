@@ -24,6 +24,7 @@ import {
   type ExecutorClass,
   REQUIREMENT_DESCRIPTIONS,
 } from "./types.js";
+import { DENY_ALL_POLICY, hostOnlyRefs, type SecretPolicy } from "./secrets.js";
 
 /**
  * What each executor class provides.
@@ -49,6 +50,13 @@ export interface UnmetRequirement {
   capability: string;
   /** The requirements this executor does not provide. */
   unmet: string[];
+  /**
+   * The `${VAR}` names behind a `host-secrets` entry — the specific values the
+   * install keeps on the orchestrator that this capability references. Named in
+   * the refusal because "notion needs credentials the install keeps on the
+   * orchestrator" is only actionable once you know it's `NOTION_INTERNAL_TOKEN`.
+   */
+  hostSecrets?: string[];
 }
 
 export interface PlacementResult {
@@ -81,17 +89,39 @@ export interface PlacementQuery {
   executor: ExecutorClass;
   /** Directory holding `<capability>.json` declarations. */
   capabilitiesDir: string;
+  /**
+   * Which values may leave the machine (`harness/secrets.json`). Omit for
+   * deny-all: a caller that doesn't load the policy gets the fail-closed
+   * answer, which for an ephemeral run means "anything with a credential stays
+   * home".
+   */
+  secretPolicy?: SecretPolicy;
 }
 
-/** Just the requirements of one capability declaration. */
-async function requirementsOf(
+/** What one capability declaration needs from its host. */
+interface DeclaredNeeds {
+  /** The `requirements` the capability declares for itself. */
+  requirements: string[];
+  /**
+   * `${VAR}` references the policy doesn't mark exportable. Derived, not
+   * declared — see secrets.ts.
+   */
+  hostSecrets: string[];
+}
+
+/** The host needs of one capability declaration, or null if it can't be read. */
+async function needsOf(
   capabilitiesDir: string,
-  name: string
-): Promise<string[] | null> {
+  name: string,
+  policy: SecretPolicy
+): Promise<DeclaredNeeds | null> {
   try {
     const content = await readFile(resolve(capabilitiesDir, `${name}.json`), "utf-8");
     const def = JSON.parse(content) as { requirements?: string[] };
-    return def.requirements ?? [];
+    return {
+      requirements: def.requirements ?? [],
+      hostSecrets: hostOnlyRefs(def, policy),
+    };
   } catch {
     return null;
   }
@@ -104,7 +134,13 @@ async function requirementsOf(
  * beyond the declaration reads.
  */
 export async function checkPlacement(query: PlacementQuery): Promise<PlacementResult> {
-  const { capabilities, enableChrome, executor, capabilitiesDir } = query;
+  const {
+    capabilities,
+    enableChrome,
+    executor,
+    capabilitiesDir,
+    secretPolicy = DENY_ALL_POLICY,
+  } = query;
 
   const names = [...new Set(capabilities)];
   if (enableChrome && !names.includes("chrome")) names.push("chrome");
@@ -113,13 +149,25 @@ export async function checkPlacement(query: PlacementQuery): Promise<PlacementRe
   const unreadable: string[] = [];
 
   for (const name of names) {
-    const requirements = await requirementsOf(capabilitiesDir, name);
-    if (requirements === null) {
+    const needs = await needsOf(capabilitiesDir, name, secretPolicy);
+    if (needs === null) {
       unreadable.push(name);
       continue;
     }
-    const unmet = requirements.filter((r) => !provides(executor, r));
-    if (unmet.length > 0) blocked.push({ capability: name, unmet });
+    const unmet = needs.requirements.filter((r) => !provides(executor, r));
+    // A credential that can't leave the machine is the same kind of blocker as
+    // a declared requirement — the capability would mount with an empty value
+    // and fail at first tool use — so it joins the same list rather than
+    // getting its own failure path.
+    const hostSecrets = provides(executor, "host-secrets") ? [] : needs.hostSecrets;
+    if (hostSecrets.length > 0 && !unmet.includes("host-secrets")) unmet.push("host-secrets");
+    if (unmet.length > 0) {
+      blocked.push({
+        capability: name,
+        unmet,
+        ...(hostSecrets.length > 0 ? { hostSecrets } : {}),
+      });
+    }
   }
 
   return { executor, placeable: blocked.length === 0, blocked, unreadable };
@@ -131,9 +179,14 @@ export async function checkPlacement(query: PlacementQuery): Promise<PlacementRe
  * drop or which executor to ask for — not just that placement failed.
  */
 export function describePlacementRefusal(result: PlacementResult): string {
-  const parts = result.blocked.map(({ capability, unmet }) => {
+  const parts = result.blocked.map(({ capability, unmet, hostSecrets }) => {
     const needs = unmet
-      .map((r) => REQUIREMENT_DESCRIPTIONS[r as CapabilityRequirement] ?? r)
+      .map((r) => {
+        const described = REQUIREMENT_DESCRIPTIONS[r as CapabilityRequirement] ?? r;
+        return r === "host-secrets" && hostSecrets?.length
+          ? `${described} (${hostSecrets.join(", ")})`
+          : described;
+      })
       .join(" and ");
     return `"${capability}" needs ${needs}`;
   });
