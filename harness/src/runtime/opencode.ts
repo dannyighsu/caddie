@@ -497,7 +497,6 @@ export class OpenCodeRuntime implements AgentRuntime {
       OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "1",
       HARNESS_MAX_TURNS: String(input.maxTurns),
       HARNESS_ROOT: input.harnessRoot ?? "",
-      HARNESS_RUN_START: new Date().toISOString(),
     };
   }
 
