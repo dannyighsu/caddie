@@ -19,9 +19,13 @@ import type { Attachment } from "./messaging";
 import { isViewableImage, mimeFromFileName, safeAttachmentName } from "./mime";
 import { fileLabel, fileMimeType, type SlackFile } from "./slack-files";
 
-/** Where a Slack thread's inbound files live. */
-function threadScope(channel: string, threadTs: string): string {
-  return `slack-${channel}-${threadTs}`;
+/**
+ * Where a Slack conversation's inbound files live: a thread's, or a whole code
+ * channel's when `threadTs` is undefined, since there the channel is the
+ * conversation.
+ */
+function threadScope(channel: string, threadTs: string | undefined): string {
+  return threadTs ? `slack-${channel}-${threadTs}` : `slack-${channel}`;
 }
 
 /**
@@ -34,7 +38,7 @@ function threadScope(channel: string, threadTs: string): string {
 export async function downloadSlackFiles(
   files: SlackFile[],
   channel: string,
-  threadTs: string,
+  threadTs: string | undefined,
 ): Promise<{ saved: Attachment[]; failed: { file: SlackFile; reason: string }[] }> {
   const saved: Attachment[] = [];
   const failed: { file: SlackFile; reason: string }[] = [];
@@ -122,7 +126,7 @@ async function fetchFileBytes(url: string, token: string, mimeType: string): Pro
  */
 export async function collectThreadSlackFiles(
   channel: string,
-  threadTs: string,
+  threadTs: string | undefined,
 ): Promise<Attachment[]> {
   try {
     const dir = await runArtifactsDir(threadScope(channel, threadTs));

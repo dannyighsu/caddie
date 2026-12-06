@@ -43,8 +43,9 @@ async function startListeners() {
 
   // Start Slack Socket Mode
   const { startSocketMode } = await import("./lib/slack");
-  const { handleSlackMessage, handleSlackInteraction } = await import("./lib/slack-handler");
-  startSocketMode(handleSlackMessage, handleSlackInteraction);
+  const { handleSlackMessage, handleSlackInteraction, handleSlackSessionStopped } =
+    await import("./lib/slack-handler");
+  startSocketMode(handleSlackMessage, handleSlackInteraction, handleSlackSessionStopped);
 
   // Start Gmail inbound poller (replaces the AgentMail webhook)
   const { startGmailPoller } = await import("./lib/gmail/poller");

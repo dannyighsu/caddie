@@ -11,8 +11,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  codeChannelRoute,
   createMessageClaims,
   decideDirectMessage,
+  isCodeChannelInfo,
   type SlackMessageEvent,
 } from "./slack-inbound.ts";
 
@@ -128,4 +130,86 @@ test("claims are bounded, dropping the oldest", () => {
   claim("G1", "3.0");
   assert.equal(claim("G1", "3.0"), false);
   assert.equal(claim("G1", "1.0"), true);
+});
+
+// --- Slack Code channels ---
+// Bodies follow Slack's documented `message.session` payload: an ordinary
+// message with `channel_type` "channel" (public) or "group" (private).
+
+const session = (over: Partial<SlackMessageEvent> = {}): SlackMessageEvent =>
+  im({ channel_type: "channel", channel: "C123ABC456", text: "also add a test for the retry path", ...over });
+
+test("a code channel message is answered without a mention", () => {
+  assert.deepEqual(decideDirectMessage(session(), BOT, { codeChannel: true }), {
+    action: "handle",
+    text: "also add a test for the retry path",
+    files: [],
+  });
+});
+
+test("a private code channel message is answered too", () => {
+  const decision = decideDirectMessage(session({ channel_type: "group" }), BOT, { codeChannel: true });
+  assert.equal(decision.action, "handle");
+});
+
+test("a mention in a code channel comes out of the text", () => {
+  const decision = decideDirectMessage(session({ text: `<@${BOT}> ship it` }), BOT, { codeChannel: true });
+  assert.deepEqual(decision, { action: "handle", text: "ship it", files: [] });
+});
+
+test("a regular channel message is still ignored", () => {
+  assert.equal(decideDirectMessage(session(), BOT).action, "skip");
+  assert.equal(decideDirectMessage(session(), BOT, { codeChannel: false }).action, "skip");
+});
+
+test("the bot's own top-level post in a code channel is not answered", () => {
+  const own = session({ user: BOT, bot_id: "B1" });
+  assert.equal(decideDirectMessage(own, BOT, { codeChannel: true }).action, "skip");
+});
+
+test("housekeeping in a code channel is ignored", () => {
+  const edit = session({ subtype: "message_changed" });
+  assert.equal(decideDirectMessage(edit, BOT, { codeChannel: true }).action, "skip");
+});
+
+test("only record_type agent_channel marks a code channel", () => {
+  assert.equal(
+    isCodeChannelInfo({
+      properties: { record_channel: { record_type: "agent_channel" } },
+    }),
+    true,
+  );
+  // A brand-new code channel's code_channel property is `{}`; it isn't the test.
+  assert.equal(isCodeChannelInfo({ properties: {} }), false);
+  assert.equal(isCodeChannelInfo({}), false);
+  assert.equal(isCodeChannelInfo(undefined), false);
+});
+
+test("in a code channel the channel is the conversation, answered top-level", () => {
+  assert.deepEqual(codeChannelRoute("C1", "111.1", undefined, true), {
+    externalId: "slack:C1",
+    conversationThreadTs: undefined,
+    replyThreadTs: undefined,
+  });
+});
+
+test("a thread reply in a code channel stays in the channel's conversation but is answered in the thread", () => {
+  assert.deepEqual(codeChannelRoute("C1", "222.2", "111.1", true), {
+    externalId: "slack:C1",
+    conversationThreadTs: undefined,
+    replyThreadTs: "111.1",
+  });
+});
+
+test("outside a code channel each thread is its own conversation, as before", () => {
+  assert.deepEqual(codeChannelRoute("C1", "111.1", undefined, false), {
+    externalId: "slack:C1:111.1",
+    conversationThreadTs: "111.1",
+    replyThreadTs: "111.1",
+  });
+  assert.deepEqual(codeChannelRoute("C1", "222.2", "111.1", false), {
+    externalId: "slack:C1:111.1",
+    conversationThreadTs: "111.1",
+    replyThreadTs: "111.1",
+  });
 });

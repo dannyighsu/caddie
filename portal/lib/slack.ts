@@ -32,6 +32,8 @@ import type { SlackFile } from "./slack-files";
 import {
   createMessageClaims,
   decideDirectMessage,
+  isCodeChannelInfo,
+  type ChannelInfo,
   type SlackMessageEvent,
 } from "./slack-inbound";
 import type { SlackInteractionPayload } from "./slack-interactions";
@@ -179,6 +181,79 @@ export function isSlackConfigured(): boolean {
   return !!process.env.SLACK_BOT_TOKEN;
 }
 
+// --- Slack Code channels ---
+//
+// A code channel is a channel Slack creates for one piece of agent work: from
+// its "New code channel" button, a prompt to the agent in a DM, or a workflow.
+// Slack invites the bot and sends an `app_mention`; after that, every message
+// in the channel is for the agent (`message.session`). The `agents.*` methods
+// aren't in the Web API client's typed surface, so they go through `apiCall`.
+// Docs: https://docs.slack.dev/ai/slack-code/
+
+/** Whether a channel is a code channel never changes, so answers are kept. */
+const codeChannelCache = new Map<string, boolean>();
+const CODE_CHANNEL_CACHE_LIMIT = 1000;
+
+/**
+ * Whether `channel` is a Slack Code channel, from `conversations.info`. A DM
+ * never is, and is answered without a lookup. A failed lookup answers false and
+ * isn't cached: the message is then handled as it would have been before code
+ * channels existed, and the next one asks again.
+ */
+export async function isCodeChannel(channel: string): Promise<boolean> {
+  if (channel.startsWith("D")) return false;
+  const known = codeChannelCache.get(channel);
+  if (known !== undefined) return known;
+  try {
+    const info = await getWebClient().conversations.info({ channel });
+    const answer = isCodeChannelInfo(info.channel as ChannelInfo | undefined);
+    codeChannelCache.set(channel, answer);
+    if (codeChannelCache.size > CODE_CHANNEL_CACHE_LIMIT) {
+      const [oldest] = codeChannelCache.keys();
+      codeChannelCache.delete(oldest);
+    }
+    return answer;
+  } catch (err) {
+    console.warn(
+      `[Slack] conversations.info failed for ${channel}; treating it as a regular channel:`,
+      err,
+    );
+    return false;
+  }
+}
+
+/**
+ * What Slack shows for the agent's session in a code channel: `processing` is
+ * its "Working…" state, `active` is ready for the next prompt, `suspended` is
+ * waiting on the person, and `closed` is done (which does not archive).
+ */
+export type CodeChannelStatus = "processing" | "active" | "suspended" | "closed";
+
+/**
+ * Set the session status of a code channel. `thread_ts` is deliberately absent:
+ * in a code channel the session is the channel, and Slack rejects one.
+ *
+ * Best-effort: a status that didn't update is a stale indicator, never a reason
+ * to drop the person's message or the agent's answer, so failures are logged.
+ */
+export async function setCodeChannelStatus(
+  channel: string,
+  status: CodeChannelStatus,
+): Promise<void> {
+  try {
+    const result = await getWebClient().apiCall("agents.sessions.setStatus", {
+      channel_id: channel,
+      status,
+    });
+    const warnings = (result.response_metadata as { warnings?: string[] } | undefined)?.warnings;
+    if (warnings?.length) {
+      console.warn(`[Slack] setStatus ${status} in ${channel}: ${warnings.join(", ")}`);
+    }
+  } catch (err) {
+    console.error(`[Slack] Failed to set code channel ${channel} to ${status}:`, err);
+  }
+}
+
 // --- Channel discovery ---
 
 /** Public channels plus the private ones the bot has been invited to. */
@@ -276,9 +351,14 @@ export type SlackMessageHandler = (event: {
   user: string;
   /** Files uploaded with the message; downloaded by the handler. */
   files?: SlackFile[];
+  /** The message is in a Slack Code channel, where the channel is the conversation. */
+  codeChannel?: boolean;
 }) => Promise<void>;
 
 export type SlackInteractionHandler = (payload: SlackInteractionPayload) => Promise<void>;
+
+/** The person pressed stop on the agent's work in a code channel. */
+export type SlackSessionStoppedHandler = (event: { channel: string; user?: string }) => Promise<void>;
 
 let socketClient: SocketModeClient | null = null;
 let socketStarted = false;
@@ -301,6 +381,7 @@ async function getBotUserId(): Promise<string> {
 export function startSocketMode(
   onMessage: SlackMessageHandler,
   onInteraction: SlackInteractionHandler,
+  onSessionStopped: SlackSessionStoppedHandler,
 ): void {
   if (socketStarted) return;
 
@@ -342,6 +423,7 @@ export function startSocketMode(
     if (!claimMessage(event.channel as string, event.ts as string)) return;
 
     try {
+      const codeChannel = await isCodeChannel(event.channel as string);
       await onMessage({
         text,
         channel: event.channel as string,
@@ -349,19 +431,27 @@ export function startSocketMode(
         threadTs: event.thread_ts as string | undefined,
         user: event.user as string,
         ...(files.length > 0 && { files }),
+        ...(codeChannel && { codeChannel }),
       });
     } catch (err) {
       console.error("[Slack Socket] Mention handler error:", err);
     }
   });
 
-  // 1:1 DMs, and group DMs that mention the bot. See ./slack-inbound.
+  // 1:1 DMs, group DMs that mention the bot, and everything said in a code
+  // channel (`message.session`). See ./slack-inbound.
   socketClient.on("message", async ({ event, ack }) => {
     await ack();
 
     const message = event as SlackMessageEvent;
     try {
-      const decision = decideDirectMessage(message, await getBotUserId());
+      // Only a channel-type message can be in a code channel, so only those
+      // cost a lookup. `message.session` is the one channel-message event the
+      // app subscribes to, but the lookup decides, not that assumption.
+      const inChannel = message.channel_type === "channel" || message.channel_type === "group";
+      const codeChannel =
+        inChannel && !!message.channel && (await isCodeChannel(message.channel));
+      const decision = decideDirectMessage(message, await getBotUserId(), { codeChannel });
       if (decision.action === "skip") {
         console.log(
           `[Slack Socket] Skipping message: ${decision.reason} user=${message.user} channel=${message.channel}`,
@@ -378,9 +468,24 @@ export function startSocketMode(
         threadTs: message.thread_ts,
         user: message.user as string,
         ...(decision.files.length > 0 && { files: decision.files }),
+        ...(codeChannel && { codeChannel }),
       });
     } catch (err) {
       console.error("[Slack Socket] Message handler error:", err);
+    }
+  });
+
+  // The stop button in a code channel. Slack does not move the session off
+  // `processing` itself; the handler has to.
+  socketClient.on("agent_session_stopped", async ({ event, ack }) => {
+    await ack();
+
+    const channel = event.channel as string | undefined;
+    if (!channel) return;
+    try {
+      await onSessionStopped({ channel, user: event.user as string | undefined });
+    } catch (err) {
+      console.error("[Slack Socket] Session-stopped handler error:", err);
     }
   });
 

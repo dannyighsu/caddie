@@ -17,6 +17,10 @@ features:
     messages_tab_read_only_enabled: false
   bot_user:
     display_name: Caddie
+  # Slack Code: lets people open a code channel with the agent in it. See
+  # docs/SLACK-CODE.md.
+  code_channels:
+    enabled: true
 settings:
   socket_mode_enabled: true
   # Block Kit clicks. With Socket Mode on they arrive over the socket, so no
@@ -31,6 +35,10 @@ settings:
       - app_mention
       - message.im
       - message.mpim
+      # Every message in a code channel, mention or not.
+      - message.session
+      # The stop button in a code channel.
+      - agent_session_stopped
 oauth_config:
   scopes:
     bot:
@@ -46,14 +54,18 @@ oauth_config:
       - files:read
       - files:write
       # Listing channels, and joining a public one to share a file there.
+      # Also telling a code channel from a regular one (conversations.info).
       - channels:join
       - channels:read
       - groups:read
+      # Slack Code: managing the code channels the agent works in.
+      - code_channels:manage
+      # Receiving code channel messages (message.session).
+      - channels:history
+      - groups:history
 
       # Recommended, but nothing in this repo uses these yet.
-      - channels:history
       - chat:write.customize
-      - groups:history
       - im:read
       - im:write
       - im:write.topic

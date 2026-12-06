@@ -6,6 +6,12 @@
  * `message` events (`message.im`, `message.mpim`) and the rule is applied here:
  * a 1:1 DM is always for the agent; a group DM only when it mentions the bot.
  *
+ * A Slack Code channel is the third kind. It is a channel that exists for one
+ * piece of agent work, so like a 1:1 DM everything said in it is for the agent,
+ * mention or not. Its messages arrive as `message.session` events, which carry
+ * an ordinary `channel_type` of `channel` or `group` and nothing marking them as
+ * a code channel, so the caller looks the channel up and says so.
+ *
  * `message` is a noisy event. It fires for the bot's own replies, so answering
  * one unfiltered is a loop, and for edits, deletions and other housekeeping,
  * which Slack marks with a `subtype`.
@@ -42,15 +48,21 @@ function mentionPattern(userId: string): RegExp {
  * Decide whether a `message` event is one the agent should answer, and with what
  * text. Only the bot's own mention comes out of the text: anyone else named in
  * the message is part of what was said.
+ *
+ * `codeChannel` is the caller's word that the channel is a Slack Code channel
+ * (see `isCodeChannelInfo`); only then is a `channel` or `group` message answered.
  */
 export function decideDirectMessage(
   event: SlackMessageEvent,
   botUserId: string,
+  opts: { codeChannel?: boolean } = {},
 ): DirectMessageDecision {
   const skip = (reason: string): DirectMessageDecision => ({ action: "skip", reason });
 
   const type = event.channel_type;
-  if (type !== "im" && type !== "mpim") return skip(`channel_type=${type}`);
+  const isDm = type === "im" || type === "mpim";
+  const isCodeChannel = !!opts.codeChannel && (type === "channel" || type === "group");
+  if (!isDm && !isCodeChannel) return skip(`channel_type=${type}`);
   if (event.bot_id || event.user === botUserId) return skip("from a bot");
   if (!event.user) return skip("no sender");
   if (event.subtype && !PERSON_SUBTYPES.has(event.subtype)) {
@@ -66,6 +78,56 @@ export function decideDirectMessage(
   // A file dropped in with no words is a real message, same as in a channel.
   if (!text && files.length === 0) return skip("empty text");
   return { action: "handle", text, files };
+}
+
+/** A code channel's conversation key: the channel, with no thread. */
+export function codeChannelExternalId(channel: string): string {
+  return `slack:${channel}`;
+}
+
+/**
+ * Where a message's conversation lives and how it's answered. A thread outside
+ * a code channel is its own conversation, answered in that thread. Inside one,
+ * the channel is the conversation; the answer goes top-level unless the person
+ * replied in a thread, in which case it goes back to that thread.
+ *
+ * `conversationThreadTs` is undefined for a code channel: attachments are kept
+ * per channel there, like the conversation.
+ */
+export function codeChannelRoute(
+  channel: string,
+  ts: string,
+  threadTs: string | undefined,
+  codeChannel: boolean,
+): { externalId: string; conversationThreadTs: string | undefined; replyThreadTs: string | undefined } {
+  if (codeChannel) {
+    return {
+      externalId: codeChannelExternalId(channel),
+      conversationThreadTs: undefined,
+      replyThreadTs: threadTs,
+    };
+  }
+  const conversationThreadTs = threadTs ?? ts;
+  return {
+    externalId: `slack:${channel}:${conversationThreadTs}`,
+    conversationThreadTs,
+    replyThreadTs: conversationThreadTs,
+  };
+}
+
+/** The part of a `conversations.info` channel this module reads. */
+export interface ChannelInfo {
+  properties?: { record_channel?: { record_type?: string } };
+}
+
+/**
+ * Whether `conversations.info` describes a Slack Code channel. Slack's marker is
+ * `properties.record_channel.record_type === "agent_channel"`, which is set when
+ * the channel is created and appears on no other kind. `properties.code_channel`
+ * is not a test: a new code channel has it as `{}`.
+ */
+export function isCodeChannelInfo(channel: ChannelInfo | undefined): boolean {
+  return channel?.properties?.record_channel?.record_type === "agent_channel";
 }
 
 /**
