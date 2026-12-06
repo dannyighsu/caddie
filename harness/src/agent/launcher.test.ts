@@ -1279,3 +1279,125 @@ describe("grant axis", () => {
     expect(isAllowed).toHaveBeenCalledWith(expect.anything(), "guest", "user", "base-tools");
   });
 });
+
+describe("executor placement", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockFs.mkdir.mockResolvedValue(undefined as any);
+    mockFs.lstat.mockRejectedValue(new Error("ENOENT"));
+    mockFs.symlink.mockResolvedValue(undefined);
+    mockFs.readdir.mockResolvedValue([] as any);
+  });
+
+  /** agent.json plus the capability declarations placement will read. */
+  function mockAgent(
+    config: Record<string, unknown>,
+    caps: Record<string, unknown> = {}
+  ) {
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("agent.json")) return JSON.stringify(config);
+      if (/(PERSONA|SYSTEM)\.md$/.test(p)) return "persona";
+      const name = p.split("/").pop()!.replace(/\.json$/, "");
+      if (name in caps) return JSON.stringify(caps[name]);
+      throw new Error(`Unmocked readFile: ${path}`);
+    });
+  }
+
+  const browserCap = {
+    name: "browser",
+    requirements: ["persistent-profile", "stable-egress-ip"],
+  };
+
+  it("defaults to the persistent executor, where browser work is placeable", async () => {
+    mockAgent({ capabilities: ["browser"] }, { browser: browserCap });
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go" });
+
+    expect(result.success).toBe(true);
+    expect(runtime.execute).toHaveBeenCalled();
+  });
+
+  it("refuses an ephemeral run that needs the browser profile, before the runtime starts", async () => {
+    mockAgent(
+      { capabilities: ["browser"], profiles: { cloud: { executor: "ephemeral" } } },
+      { browser: browserCap }
+    );
+    const runtime = mockRuntime();
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go", profile: "cloud" });
+
+    // The point of the mechanism: no subprocess, and a reason that names the
+    // capability — not a browser that mounts and degrades at first tool use.
+    expect(runtime.execute).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('"browser"');
+    expect(result.error).toContain("ephemeral");
+    err.mockRestore();
+  });
+
+  it("places an ephemeral run whose profile dropped the capability that needed the host", async () => {
+    mockAgent(
+      {
+        capabilities: ["browser", "notion"],
+        profiles: {
+          cloud: { executor: "ephemeral", removeCapabilities: ["browser"] },
+        },
+      },
+      { browser: browserCap, notion: { name: "notion" } }
+    );
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go", profile: "cloud" });
+
+    expect(result.success).toBe(true);
+    expect(runtime.execute).toHaveBeenCalled();
+  });
+
+  it("refuses an ephemeral run that enables chrome without listing the capability", async () => {
+    mockAgent(
+      {
+        capabilities: [],
+        enableChrome: true,
+        profiles: { cloud: { executor: "ephemeral" } },
+      },
+      { chrome: { name: "chrome", requirements: ["host-browser"] } }
+    );
+    const runtime = mockRuntime();
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go", profile: "cloud" });
+
+    expect(runtime.execute).not.toHaveBeenCalled();
+    expect(result.error).toContain('"chrome"');
+    err.mockRestore();
+  });
+
+  it("keeps a resumable session id on a refusal so the caller can still thread the failure", async () => {
+    mockAgent(
+      { capabilities: ["browser"], profiles: { cloud: { executor: "ephemeral" } } },
+      { browser: browserCap }
+    );
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const launcher = createLauncher(mockRuntime(), {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+    });
+
+    const result = await launcher.launch({
+      identity: ID,
+      prompt: "go",
+      profile: "cloud",
+      sessionId: "sess-prior",
+    });
+
+    expect(result.sessionId).toBe("sess-prior");
+    err.mockRestore();
+  });
+});

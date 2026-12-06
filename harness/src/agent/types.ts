@@ -9,6 +9,7 @@
 
 import type { TriggerContext } from "../trigger/types.js";
 import type { RuntimeConfig } from "../runtime/types.js";
+import type { ExecutorClass } from "../executor/types.js";
 
 /**
  * Trust tier for an agent run. The permission policy (harness/permissions.json)
@@ -97,6 +98,17 @@ export interface AgentConfig {
    */
   grant?: Grant;
   /**
+   * Which executor class runs of this agent are placed on, when the profile
+   * doesn't say. Omit for DEFAULT_EXECUTOR (`persistent`) — the orchestrator
+   * machine, which is where anything touching live local state belongs.
+   *
+   * Declared per run rather than per install because the split is a property of
+   * the *work*: resolving a coding ticket needs a checkout and a model, and
+   * nothing on this machine; driving a logged-in browser needs this machine and
+   * nothing else. See docs/EXECUTORS.md.
+   */
+  executor?: ExecutorClass;
+  /**
    * Named run variants of this same agent. A profile keeps the agent's identity
    * and persona and varies only what it can reach and how long it may run.
    *
@@ -142,6 +154,13 @@ export interface AgentProfile {
    * `resolveGrant()`.
    */
   grant?: Grant;
+  /**
+   * Replaces the agent's executor class. A profile asking for `ephemeral` is
+   * asserting that every capability it keeps can run on a fresh container; the
+   * launcher checks that against what those capabilities declare and refuses
+   * the run if it can't, rather than taking the assertion on trust.
+   */
+  executor?: ExecutorClass;
 }
 
 /**

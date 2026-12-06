@@ -12,6 +12,15 @@ An install runs exactly one agent, defined in `harness/agent/`; variation
 between runs is a profile in its `agent.json`, never a second agent. Don't
 reintroduce an agent id.
 
+An install is **one agent, but not necessarily one machine.** A run is placed on
+an executor class — `persistent`, the orchestrator machine that owns the
+workspace, or `ephemeral`, a stateless container — named per run by
+`AgentProfile.executor` and defaulting to `persistent`. Capabilities declare
+what they need from their host in `requirements`, and the launcher refuses to
+place a run on an executor that lacks it rather than mounting a capability that
+degrades silently. Headed-browser work stays on `persistent` permanently; that
+is a decision, not a migration waypoint. See [docs/EXECUTORS.md](docs/EXECUTORS.md).
+
 The agent's workspace lives outside the repo at `~/.caddie/` (override with
 `WORKSPACE_DIR`; resolved by `workspaceDir()` in `harness/src/workspace.ts`).
 It's the agent's data, not app code. Don't reintroduce repo-relative workspace

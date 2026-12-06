@@ -333,7 +333,7 @@ starts, rather than giving the agent a tool.
 **Harness** is a pure TypeScript library. Two main functions:
 
 - `createRuntime()` -- instantiates an `AgentRuntime`: `claude-code` by default, or `opencode` for a run that has to execute on a provider cleared for student data. See [docs/RUNTIMES.md](docs/RUNTIMES.md).
-- `createLauncher(runtime, config)` -- returns `{ launch }` bound to agent and capability directories
+- `createLauncher(runtime, config)` -- returns `{ launch }` bound to agent and capability directories. `launch()` first checks that the run can be *placed* on the executor it asked for, and refuses it if a capability needs something that executor doesn't have. See [docs/EXECUTORS.md](docs/EXECUTORS.md).
 
 The **portal** imports the harness as a workspace dependency. The control API (`/api/control`) is the command surface for running the agent, sending notifications, and managing schedules. See [docs/BACKEND.md](docs/BACKEND.md) for the API server's client classes and endpoint groups.
 
@@ -463,6 +463,12 @@ A capability whose variables aren't set is **not mounted** — the run proceeds
 without it and the launcher logs which variable was missing. So a missing
 credential costs you that one capability; it never fails a run, and it never
 gives the agent tools that fail at first use.
+
+A capability can also declare what it needs from the *machine* it runs on, with
+`"requirements": ["persistent-profile", "stable-egress-ip"]`. That one fails
+differently: a run whose executor can't provide a requirement is **refused
+before it starts**, because such a capability would mount fine and then not
+work. See [docs/EXECUTORS.md](docs/EXECUTORS.md).
 
 Per-integration setup lives with each integration:
 [EMAIL.md](docs/EMAIL.md), [TELEGRAM.md](docs/TELEGRAM.md),

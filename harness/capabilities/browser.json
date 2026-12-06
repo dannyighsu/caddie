@@ -1,6 +1,7 @@
 {
   "name": "browser",
   "description": "Headed Playwright browser for web automation. Persistent profile preserves login sessions.",
+  "requirements": ["persistent-profile", "stable-egress-ip"],
   "server": {
     "command": "${HARNESS_ROOT}/node_modules/.bin/playwright-mcp",
     "args": [

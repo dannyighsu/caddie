@@ -4,7 +4,10 @@ How to stand up a Caddie install on a fresh machine, in order. Written so that a
 coding agent can follow it end to end; the steps that need a person — a browser
 sign-in, an admin console — say so.
 
-An install is one machine running one agent. Everything that makes it *this*
+An install is one agent. This guide stands up its **orchestrator machine** —
+the `persistent` executor, which owns the workspace and is the only executor
+that exists today; see [EXECUTORS.md](EXECUTORS.md) for the executor classes and
+why headed-browser work never leaves this machine. Everything that makes it *this*
 agent rather than another lives outside git: `portal/.env.local`,
 `harness/agent/PERSONA.md`, `harness/agent/.env`, `harness/credentials/`, the workspace at
 `~/.caddie/`, `harness/agent/.claude/skills/` and `harness/agent/pre-run`. Two installs share the repo

@@ -24,6 +24,8 @@ import {
   BASE_TOOLS_KEY,
 } from "../policy/permissions.js";
 import { runResolvers } from "../resolver/runner.js";
+import { checkPlacement, describePlacementRefusal } from "../executor/placement.js";
+import { DEFAULT_EXECUTOR } from "../executor/types.js";
 import type { TeamMember } from "../team/roster.js";
 import {
   journalConfig,
@@ -375,7 +377,38 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       configFiles: { ...baseAgent.configFiles, ...profile?.configFiles },
       runtime: profile?.runtime ?? baseAgent.runtime,
       grant: profile?.grant ?? baseAgent.grant,
+      executor: profile?.executor ?? baseAgent.executor ?? DEFAULT_EXECUTOR,
     };
+
+    // 1b. Placement. Before any filesystem work, any resolver and any
+    // subprocess: does the executor this run asked for actually provide what
+    // its capabilities need? A `persistent` run — the default, and every run
+    // today — is always placeable, so this is a few file reads on the common
+    // path.
+    //
+    // This refuses rather than downgrading. The failure it exists to prevent is
+    // the quiet one: a browser capability mounted on a stateless container
+    // hands the agent tools that open a browser with no logged-in session and
+    // an egress IP that changes every run. That looks like working tools and
+    // fails as a confusing mid-turn error, or worse, as an account lockout. A
+    // run refused at placement names the capability and what it needed.
+    const placement = await checkPlacement({
+      capabilities: agent.capabilities,
+      enableChrome: agent.enableChrome,
+      executor: agent.executor,
+      capabilitiesDir,
+    });
+    if (!placement.placeable) {
+      const reason = describePlacementRefusal(placement);
+      console.error(`[Launcher] ${reason}`);
+      return {
+        success: false,
+        output: null,
+        rawText: "",
+        sessionId: input.sessionId ?? "",
+        error: reason,
+      };
+    }
 
     // The runtime for this run: the one the profile (or agent) names, if the
     // caller supplied a factory to build it; otherwise the launcher's default.

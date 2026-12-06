@@ -13,6 +13,7 @@
 import { readFile } from "fs/promises";
 import { resolve } from "path";
 import type { MCPServerConfig } from "../runtime/types.js";
+import type { CapabilityRequirement } from "../executor/types.js";
 
 export interface CapabilityDefinition {
   name: string;
@@ -24,6 +25,15 @@ export interface CapabilityDefinition {
    * from the run entirely rather than left to instructions.
    */
   disallowedTools?: string[];
+  /**
+   * What this capability needs from the machine it runs on — a persistent
+   * browser profile, a stable egress IP, the host's own Chrome. Declared here
+   * so the dispatcher can refuse to place a run on an executor that lacks it,
+   * before the run starts; see ../executor/placement.ts and docs/EXECUTORS.md.
+   *
+   * Omit for a capability that runs anywhere, which is nearly all of them.
+   */
+  requirements?: CapabilityRequirement[];
   /** MCP server config. Omit for flag-only capabilities (e.g., chrome). */
   server?: {
     command: string;

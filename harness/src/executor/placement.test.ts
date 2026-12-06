@@ -1,0 +1,187 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { checkPlacement, describePlacementRefusal, provides } from "./placement.js";
+import * as fs from "fs/promises";
+
+vi.mock("fs/promises");
+
+const mockReadFile = vi.mocked(fs.readFile);
+
+/** Serve capability declarations by name, like the real directory would. */
+function capabilities(defs: Record<string, unknown>) {
+  mockReadFile.mockImplementation(async (path: any) => {
+    const name = String(path).split("/").pop()!.replace(/\.json$/, "");
+    if (!(name in defs)) throw new Error(`ENOENT: ${path}`);
+    return JSON.stringify(defs[name]);
+  });
+}
+
+const query = {
+  executor: "ephemeral" as const,
+  capabilitiesDir: "/caps",
+};
+
+describe("provides", () => {
+  it("persistent satisfies every requirement, including unknown ones", () => {
+    // The orchestrator machine is a real machine: a requirement this table has
+    // never heard of is still something it has.
+    expect(provides("persistent", "persistent-profile")).toBe(true);
+    expect(provides("persistent", "stable-egress-ip")).toBe(true);
+    expect(provides("persistent", "host-browser")).toBe(true);
+    expect(provides("persistent", "something-invented-later")).toBe(true);
+  });
+
+  it("ephemeral satisfies none of them", () => {
+    expect(provides("ephemeral", "persistent-profile")).toBe(false);
+    expect(provides("ephemeral", "stable-egress-ip")).toBe(false);
+    expect(provides("ephemeral", "host-browser")).toBe(false);
+  });
+});
+
+describe("checkPlacement", () => {
+  beforeEach(() => {
+    mockReadFile.mockReset();
+  });
+
+  it("places a run whose capabilities declare nothing", async () => {
+    capabilities({ notion: { name: "notion" }, reply: { name: "reply" } });
+
+    const result = await checkPlacement({ ...query, capabilities: ["notion", "reply"] });
+    expect(result.placeable).toBe(true);
+    expect(result.blocked).toEqual([]);
+  });
+
+  it("refuses a browser run on an ephemeral executor", async () => {
+    capabilities({
+      browser: {
+        name: "browser",
+        requirements: ["persistent-profile", "stable-egress-ip"],
+      },
+    });
+
+    const result = await checkPlacement({ ...query, capabilities: ["browser"] });
+    expect(result.placeable).toBe(false);
+    expect(result.blocked).toEqual([
+      { capability: "browser", unmet: ["persistent-profile", "stable-egress-ip"] },
+    ]);
+  });
+
+  it("places the same browser run on the persistent executor", async () => {
+    capabilities({
+      browser: {
+        name: "browser",
+        requirements: ["persistent-profile", "stable-egress-ip"],
+      },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      executor: "persistent",
+      capabilities: ["browser"],
+    });
+    expect(result.placeable).toBe(true);
+  });
+
+  it("reports every blocking capability, not just the first", async () => {
+    capabilities({
+      browser: { name: "browser", requirements: ["persistent-profile"] },
+      notion: { name: "notion" },
+      chrome: { name: "chrome", requirements: ["host-browser"] },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["browser", "notion", "chrome"],
+    });
+    expect(result.blocked.map((b) => b.capability)).toEqual(["browser", "chrome"]);
+  });
+
+  it("checks chrome's requirements when only the enableChrome flag asks for it", async () => {
+    // Chrome can be switched on by the flag alone, without "chrome" in the
+    // capability list. The capability nothing in a container reproduces must
+    // not be the one that slips through.
+    capabilities({ chrome: { name: "chrome", requirements: ["host-browser"] } });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: [],
+      enableChrome: true,
+    });
+    expect(result.placeable).toBe(false);
+    expect(result.blocked).toEqual([{ capability: "chrome", unmet: ["host-browser"] }]);
+  });
+
+  it("does not double-check chrome when both the flag and the capability ask for it", async () => {
+    capabilities({ chrome: { name: "chrome", requirements: ["host-browser"] } });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["chrome"],
+      enableChrome: true,
+    });
+    expect(result.blocked).toHaveLength(1);
+  });
+
+  it("treats an unknown requirement as unmet on an ephemeral executor", async () => {
+    // Fails closed in the direction that matters: a typo (or a requirement
+    // added before this table knew about it) keeps work on the machine that
+    // definitely has it, rather than silently placing it in the cloud.
+    capabilities({ odd: { name: "odd", requirements: ["gpu"] } });
+
+    const result = await checkPlacement({ ...query, capabilities: ["odd"] });
+    expect(result.placeable).toBe(false);
+    expect(result.blocked).toEqual([{ capability: "odd", unmet: ["gpu"] }]);
+  });
+
+  it("does not refuse a run over a declaration it could not read", async () => {
+    // An unreadable or missing declaration leaves the capability unmounted and
+    // warned about by the resolver; the run still proceeds without it, so
+    // placement must not be the thing that kills it.
+    capabilities({ notion: { name: "notion" } });
+
+    const result = await checkPlacement({ ...query, capabilities: ["notion", "gone"] });
+    expect(result.placeable).toBe(true);
+    expect(result.unreadable).toEqual(["gone"]);
+  });
+
+  it("does not refuse a run over malformed JSON", async () => {
+    mockReadFile.mockResolvedValue("{ not json");
+
+    const result = await checkPlacement({ ...query, capabilities: ["broken"] });
+    expect(result.placeable).toBe(true);
+    expect(result.unreadable).toEqual(["broken"]);
+  });
+
+  it("reads each capability once when it appears twice", async () => {
+    capabilities({ notion: { name: "notion" } });
+
+    await checkPlacement({ ...query, capabilities: ["notion", "notion"] });
+    expect(mockReadFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("describePlacementRefusal", () => {
+  it("names the capability, what it needs, and both ways out", () => {
+    const reason = describePlacementRefusal({
+      executor: "ephemeral",
+      placeable: false,
+      blocked: [{ capability: "browser", unmet: ["persistent-profile", "stable-egress-ip"] }],
+      unreadable: [],
+    });
+
+    expect(reason).toContain('"ephemeral"');
+    expect(reason).toContain('"browser"');
+    expect(reason).toContain("browser profile directory that survives between runs");
+    expect(reason).toContain("stable outbound IP address");
+    expect(reason).toContain('"persistent"');
+  });
+
+  it("passes an unknown requirement through verbatim rather than dropping it", () => {
+    const reason = describePlacementRefusal({
+      executor: "ephemeral",
+      placeable: false,
+      blocked: [{ capability: "odd", unmet: ["gpu"] }],
+      unreadable: [],
+    });
+    expect(reason).toContain("gpu");
+  });
+});
