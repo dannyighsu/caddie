@@ -29,6 +29,12 @@ twice at once. What may reuse a session — same trust tier, profile, delivery
 mode and executor — is a security boundary, not an optimization. See
 [docs/SESSIONS.md](docs/SESSIONS.md).
 
+A coding session **begins** as its own conversation rather than an existing
+thread being switched onto another executor: `open_session` posts a seed message
+into a channel and registers that thread on the session's profile before anyone
+replies, so one thread is one conversation is one container lane is one branch.
+Pinned at birth, never migrated.
+
 A conversation is also **pinned** to the executor its first run landed on, and
 to one container lane when that is `ephemeral`: its turns reach the same
 instance, and two conversations never share a workspace. A cloud conversation

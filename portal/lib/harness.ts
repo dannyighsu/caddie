@@ -19,6 +19,7 @@ import type {
   AgentConfig,
   AgentInput,
   AgentResult,
+  ExecutorClass,
   LaunchedSession,
   RunDispatcher,
   SessionExitReason,
@@ -246,4 +247,29 @@ export function getLauncher() {
       }
     },
   };
+}
+
+/**
+ * The executor class a profile's runs are placed on, from `agent.json` —
+ * `undefined` for a run with no profile, which is the base configuration.
+ *
+ * The inbound path needs this before the first run of a thread exists, because
+ * the answer decides how the answer is delivered: a cloud run cannot call
+ * `reply()`, so its conversation relays the run's final text instead (see
+ * ./messaging). A read failure is not worth failing a message over — the
+ * launcher re-reads the same file and is the real authority on placement — so it
+ * degrades to "unknown" and the message is handled as a persistent one.
+ */
+export async function profileExecutor(
+  profile: string | undefined
+): Promise<ExecutorClass | undefined> {
+  if (!profile) return undefined;
+  try {
+    const agent = await getAgentConfig();
+    const declared = agent.profiles?.[profile]?.executor ?? agent.executor;
+    return declared as ExecutorClass | undefined;
+  } catch (err) {
+    console.error(`[Harness] Could not read the executor for profile "${profile}":`, err);
+    return undefined;
+  }
 }

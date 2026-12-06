@@ -274,6 +274,54 @@ What the relay doesn't give you is an *unprompted* interim message from a cloud
 run ("still going, found something odd"); that needs the brokered control
 channel (MAT-161). Everything else about the back-and-forth works without it.
 
+## Opening a session from a channel
+
+A coding session begins as **its own conversation**, pinned at birth. The
+`open_session` control action (`portal/lib/sessions.ts`, rules in
+`portal/lib/session-entry.ts`, agent-facing tool on `egress`) posts a seed
+message into a Slack channel or DM, registers that thread as a conversation on
+the session's profile *before anyone replies*, and kicks the first turn off in
+the background.
+
+So: **one Slack thread = one conversation = one container lane = one branch.**
+
+Three things fall out of it:
+
+- **Nothing is ever migrated.** A live thread does not switch executor at turn
+  three, which would change its capability set under the person using it, drop
+  its live session and change how replies are delivered — all mid-conversation.
+  Pinned at birth, refused on a later mismatch.
+- **The profile must be declared.** The launcher only warns about an unknown
+  profile and runs the base configuration, which is right for a scheduled job.
+  Here it would be wrong: the registration decides what *every later turn* in
+  that thread runs as, so an undeclared name is refused outright.
+- **The opener does not wait.** A coding turn can run for many minutes, and the
+  caller is usually an agent run answering someone in a different thread. The
+  seed post is the acknowledgement; the turn's result is relayed into the thread
+  when it lands.
+
+Who may open one is settled by the capability grid, not a check in the action:
+the tool is on `egress`, which `harness/permissions.json` grants to `team` and
+denies to `guest` at every grant, so a guest run has no tool that reaches it.
+
+**Where to open it matters.** This install's Slack app subscribes to
+`app_mention`, `message.im` and `message.mpim`
+(`portal/slack-app-manifest.yml`), so in a channel every turn needs an
+@mention, while in a 1:1 DM every message already arrives. A channel session is
+legitimate — the seed post simply says which kind of thread the person is in.
+
+### Telling the person a turn is working
+
+A cloud turn is slow in a way nobody can see: a cold container starts, clones
+and reads before anything happens, and under relay nothing reaches the thread
+until the turn is finished. So an ephemeral conversation posts a short
+acknowledgement before launching (`CLOUD_TURN_ACK` in
+`portal/lib/messaging.ts`). It is delivery furniture, not an assistant turn, and
+is not recorded in the conversation — otherwise "On it." would be fed back into
+every later prompt as something the session said. A caller that has already said
+so passes `quiet: true`; opening a session does, because the seed post is the
+acknowledgement.
+
 ## Stickiness
 
 `conversations.executor` records the executor a conversation's first run
@@ -281,6 +329,13 @@ actually landed on, and every later turn is pinned to it — written from the
 run's result, so it is fact rather than intent and a run refused placement never
 pins anything. Both entry points honour it: `portal/lib/portal-run.ts` (the
 console) and `portal/lib/messaging.ts` (every inbound channel).
+
+Before the first run there is no pin, so the inbound path falls back to the
+*profile's* declared executor (`profileExecutor()` in `portal/lib/harness.ts`)
+when it decides how to deliver. Without that, the first turn of a thread opened
+on a cloud profile would be treated as a persistent run: delivery would wait for
+a `reply()` the run cannot make, and the sender would get silence and then a
+nudge. The pin still wins wherever it exists, because it is fact.
 
 Pinning rather than re-deciding is deliberate. The transcript `--resume` needs
 is on one machine, the lane's filesystem state is on one instance, and a thread
