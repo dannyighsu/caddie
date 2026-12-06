@@ -73,6 +73,15 @@ consequences worth knowing:
 - MCP servers are mounted with `codemode: false`. opencode's default reaches a
   server's tools through a single code-execution tool, which no per-tool rule
   can name; direct tools are what make the ruleset enforceable at all.
+- The run's **command policy** (`commandPolicyFor`, see
+  [PERMISSIONS.md](./PERMISSIONS.md#command-policy)) is appended as `shell`
+  rules with a command pattern as the resource, ordered to reproduce Claude
+  Code's precedence — deny beats allow beats ask — against opencode's
+  last-match-wins walk. **`ask` becomes `deny` here**: this runtime launches
+  with `--auto`, so there is no prompt and no escalate/approve/resume loop to
+  carry an `ask` back to a human, and reading it as an allow would be the one
+  outcome the policy never intends. A command policy rule that isn't a Bash rule
+  refuses the run, for the same reason an unmappable tool name does.
 
 **A run it cannot carry out as described is refused**, not downgraded. No model
 named, Chrome asked for, Bedrock credentials not all set, a denied tool it

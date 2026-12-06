@@ -55,6 +55,12 @@ import type {
   MCPServerConfig,
 } from "./types.js";
 import { agentBaseEnv, agentToolsPath } from "./claude-code.js";
+import {
+  commandPolicyFor,
+  parseBashRule,
+  type CommandPolicy,
+} from "../policy/command-policy.js";
+import { DEFAULT_GRANT } from "../agent/types.js";
 
 const DEFAULT_OPENCODE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes, as Claude Code's
 
@@ -116,6 +122,9 @@ const BUILTIN_TOOL_ACTIONS: Record<string, string> = {
   websearch: "websearch",
 };
 
+/** opencode's action for the shell tool — what Claude Code calls Bash. */
+const SHELL_ACTION = "shell";
+
 /** A permission rule in opencode's `permissions` ruleset. */
 export interface OpenCodePermissionRule {
   action: string;
@@ -166,16 +175,26 @@ export function opencodeToolAction(claudeToolName: string): string {
  *    permission) says otherwise;
  * 3. allow the tools of each server the launcher actually mounted;
  * 4. deny each individually disallowed tool, last, so it outranks its server's
- *    blanket allow.
+ *    blanket allow;
+ * 5. apply the run's command policy to `shell` (opencode's name for Bash),
+ *    last of all, so a command-level rule outranks the blanket allow on the
+ *    shell tool.
  *
- * This is the opencode counterpart of Claude Code's `--tools ""` and
- * `--disallowedTools`, and unlike them it is default-deny rather than
- * deny-by-subtraction.
+ * This is the opencode counterpart of Claude Code's `--tools ""`,
+ * `--disallowedTools` and `--settings` permission ruleset, and unlike the first
+ * two it is default-deny rather than deny-by-subtraction.
+ *
+ * **`ask` becomes `deny` here.** This runtime launches with `--auto`, so there
+ * is no prompt and no escalate/approve/resume loop to carry an `ask` back to a
+ * human. Treating it as an allow would be the one outcome the policy never
+ * intends, so it is refused instead — stricter than Claude Code, which can
+ * report the denial and be resumed with an approval.
  */
 export function buildPermissions(input: {
   disableBuiltinTools?: boolean;
   disallowedTools?: string[];
   mcpServers?: Record<string, MCPServerConfig>;
+  commandPolicy?: CommandPolicy;
 }): OpenCodePermissionRule[] {
   const rules: OpenCodePermissionRule[] = [{ action: "*", resource: "*", effect: "deny" }];
 
@@ -196,6 +215,36 @@ export function buildPermissions(input: {
   // Last, so a specific denial beats its server's allow above.
   for (const tool of input.disallowedTools ?? []) {
     rules.push({ action: opencodeToolAction(tool), resource: "*", effect: "deny" });
+  }
+
+  // Command-level rules, after the blanket allow on `shell`. Order within the
+  // policy reproduces Claude Code's precedence, which is by effect rather than
+  // by position: deny beats ask beats allow. Since opencode takes the *last*
+  // matching rule, that means allow first, then ask-as-deny, then the hard
+  // denials last of all, so nothing overrides them.
+  if (!input.disableBuiltinTools) {
+    const policy = input.commandPolicy ?? commandPolicyFor(DEFAULT_GRANT);
+    for (const [effect, ruleStrings] of [
+      ["allow", policy.allow],
+      ["deny", policy.ask],
+      ["deny", policy.deny],
+    ] as const) {
+      for (const rule of ruleStrings) {
+        const command = parseBashRule(rule);
+        if (command === null) {
+          // A tool-level rule in the command policy. Claude Code applies these
+          // alongside the command ones; expressing it here would mean guessing
+          // at an opencode action, and guessing wrong on a deny is the failure
+          // this runtime refuses to risk.
+          throw new OpenCodePolicyError(
+            `Command policy rule "${rule}" is not a Bash command rule, and this ` +
+              `runtime has no way to express it. The run is refused rather than ` +
+              `executed without it. See harness/src/policy/command-policy.ts.`
+          );
+        }
+        rules.push({ action: SHELL_ACTION, resource: `${command}*`, effect });
+      }
+    }
   }
 
   return rules;

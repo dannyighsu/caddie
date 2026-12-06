@@ -11,6 +11,8 @@ import { existsSync } from "fs";
 import { delimiter, join } from "path";
 import { tmpdir } from "os";
 import { v4 as uuid } from "uuid";
+import { commandPolicyFor, type CommandPolicy } from "../policy/command-policy.js";
+import { DEFAULT_GRANT } from "../agent/types.js";
 import type {
   AgentRuntime,
   AgentRuntimeInput,
@@ -51,6 +53,23 @@ export function agentBaseEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   }
   return out;
 }
+
+/**
+ * Built-in tools auto-approved on every run that is allowed built-in tools at
+ * all (`base-tools`). Whether the run has them is the permission policy's call,
+ * made in the launcher; the `auto` classifier should not get a second vote.
+ *
+ * Bash is not here, and must not be: the command policy narrows it, and a
+ * blanket allow would undo that. Nor is any tool the harness strips with
+ * `--disallowedTools` — a removed tool has nothing left to approve.
+ */
+const ALWAYS_ALLOWED_TOOLS = [
+  "Read", "Write", "Edit", "NotebookEdit",
+  "Glob", "Grep",
+  "WebFetch", "WebSearch",
+  "TodoWrite", "Task", "Skill",
+  "BashOutput", "KillShell", "ExitPlanMode",
+];
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 
@@ -173,13 +192,22 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       "-p", input.prompt,
       "--output-format", "json",
       "--max-turns", String(input.maxTurns),
-      "--dangerously-skip-permissions",
       // Only the servers the harness mounts via --mcp-config. Without this the
       // CLI also loads the host's own MCP servers — including claude.ai
       // connectors (e.g. Google Drive) tied to the logged-in account — which
       // bypass the capability/permission policy entirely.
       "--strict-mcp-config",
+      // Nobody is at a terminal, so nobody can answer a prompt: anything the
+      // ruleset or the classifier won't auto-approve is denied and reported
+      // back to the agent, which is what makes the escalate/approve/resume loop
+      // possible. This replaced --dangerously-skip-permissions (MAT-151) — with
+      // that flag the declarative rules below were ignored entirely.
+      "--permission-prompts", "none",
     ];
+
+    const policy = input.commandPolicy ?? commandPolicyFor(DEFAULT_GRANT);
+    args.push("--permission-mode", policy.mode);
+    args.push("--settings", JSON.stringify(this.settingsFor(policy, input)));
 
     if (input.outputSchema) {
       args.push("--json-schema", JSON.stringify(input.outputSchema));
@@ -208,9 +236,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
 
     if (input.disallowedTools?.length) {
-      // Removes the tools from the run, not just from auto-approval — runs use
-      // --dangerously-skip-permissions, so a settings.json deny rule is not
-      // something to rely on here.
+      // Removes the tools from the run outright, rather than only from
+      // auto-approval. A settings.json deny rule would also bite now that runs
+      // are no longer launched with --dangerously-skip-permissions, but
+      // removing the tool is the stronger statement and leaves nothing for the
+      // classifier to adjudicate.
       args.push("--disallowedTools", input.disallowedTools.join(","));
     }
 
@@ -219,6 +249,35 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
 
     return args;
+  }
+
+  /**
+   * The `--settings` payload for a run: its command ruleset, plus blanket
+   * allows for everything the *capability* policy already decided this run may
+   * have.
+   *
+   * Those allows matter. `auto` mode would otherwise send the built-in file
+   * tools and every mounted MCP tool back through the classifier, which has no
+   * view of the permission grid and would re-adjudicate decisions the launcher
+   * already made — a run losing `reply` to a classifier judgement is a run that
+   * executes and then says nothing. Bash is deliberately absent: narrowing it
+   * is the entire point of the command policy.
+   *
+   * Passed as a JSON string rather than a temp file so there is no file to
+   * clean up and nothing on disk for the run itself to edit.
+   */
+  private settingsFor(
+    policy: CommandPolicy,
+    input: AgentRuntimeInput
+  ): Record<string, unknown> {
+    const allow = [...policy.allow];
+    if (!input.disableBuiltinTools) allow.push(...ALWAYS_ALLOWED_TOOLS);
+    for (const server of Object.keys(input.mcpServers ?? {})) {
+      allow.push(`mcp__${server}`);
+    }
+    return {
+      permissions: { allow, ask: policy.ask, deny: policy.deny },
+    };
   }
 
   private buildEnv(input: AgentRuntimeInput): Record<string, string> {

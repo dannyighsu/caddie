@@ -71,6 +71,18 @@ export {
   type CapabilityFilterResult,
 } from "./policy/permissions.js";
 
+// Command policy (what a run's Bash tool may actually run, given its grant)
+export {
+  commandPolicyFor,
+  bashRule,
+  parseBashRule,
+  CREDENTIAL_DENY,
+  INFRA_MUTATION,
+  INFRA_READ,
+  type CommandPolicy,
+  type PermissionMode,
+} from "./policy/command-policy.js";
+
 // Resolver
 export type {
   ResolverDefinition,

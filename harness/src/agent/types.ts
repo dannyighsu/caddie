@@ -160,6 +160,22 @@ export interface AgentInput {
   prompt: string;
   /** Resume a prior session for conversation continuation. */
   sessionId?: string;
+  /**
+   * Permission rules a human has approved for *this session*, replayed into the
+   * resumed run as `allow` rules (see `commandPolicyFor`).
+   *
+   * The resumed run is a fresh agent process, so an approval given on a thread
+   * is not something it remembers. Without replaying it, the rule that stopped
+   * the run last time stops it again and the loop never completes.
+   *
+   * Entries are permission-rule strings — `Bash(tofu apply:*)`. They widen
+   * nothing the grant didn't already reach: `deny` outranks `allow`, so a `user`
+   * run's approved `tofu apply` still doesn't run. Supply only approvals a
+   * verified team member actually gave, scoped to the session they gave them
+   * in, and expire them with it — an approval that outlives its session is a
+   * standing grant nobody decided to make.
+   */
+  approvedCommands?: string[];
   /** Template variables injected into the persona ({{key}} -> value). */
   context?: Record<string, string>;
   /** How/why this agent was triggered. */
