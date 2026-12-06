@@ -21,12 +21,19 @@
 
 import { Container, getContainer } from "@cloudflare/containers";
 
-export class CaddieRunner extends Container {
+export class CaddieRunner extends Container<Env> {
   defaultPort = 8080;
   // Max 6h; 30m is the figure the executor design is written around.
   sleepAfter = "30m";
   // Arbitrary outbound (git, GitHub, the model API) needs this explicitly.
   enableInternet = true;
+  // A Worker secret does NOT reach the container on its own: the container has
+  // its own environment, and `envVars` is the only thing that populates it.
+  // containers/runner/server.mjs refuses to start without EXECUTOR_TOKEN, so
+  // without this line every container exits at start with an open-runner error.
+  // Empty only when the secret is unset, which the Worker's gate refuses
+  // before any container is started.
+  envVars = { EXECUTOR_TOKEN: this.env.EXECUTOR_TOKEN ?? "" };
 
   override onStart() {
     console.log("[CaddieRunner] container started");
@@ -39,13 +46,39 @@ export class CaddieRunner extends Container {
 
 interface Env {
   CADDIE_RUNNER: DurableObjectNamespace<CaddieRunner>;
+  /**
+   * The bearer token the orchestrator presents, checked here and again inside
+   * the container. Set with `wrangler secret put EXECUTOR_TOKEN`; it must match
+   * the orchestrator's. Unset means every request is refused, never allowed.
+   */
+  EXECUTOR_TOKEN?: string;
+}
+
+/** Compares in constant time, so a wrong token leaks nothing about the right one. */
+function tokenMatches(presented: string, expected: string): boolean {
+  const a = new TextEncoder().encode(presented);
+  const b = new TextEncoder().encode(expected);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    // Authorize BEFORE reaching for a container. `getContainer().fetch()` starts
+    // an instance, so checking auth only inside the container would let anybody
+    // who finds this URL spin up billable compute. The container checks the
+    // token again — this gate is about what gets started, not about trusting it.
+    if (!env.EXECUTOR_TOKEN) {
+      return Response.json({ error: "executor not configured" }, { status: 503 });
+    }
+    const presented = (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+    if (!tokenMatches(presented, env.EXECUTOR_TOKEN)) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+
     const lane = request.headers.get("x-caddie-lane") ?? "default";
-    // Auth is checked inside the container, which is the thing that would act
-    // on the request; the Worker only decides which instance gets it.
     return getContainer(env.CADDIE_RUNNER, lane).fetch(request);
   },
 };
