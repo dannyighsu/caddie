@@ -80,6 +80,65 @@ export interface RemoteDispatcherConfig {
 
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/**
+ * How much of an error body the executor sent is worth keeping when it isn't
+ * this protocol's own `{ error }` JSON.
+ */
+const MAX_ERROR_BODY_CHARS = 200;
+
+/**
+ * What the executor's error body actually says, in one line.
+ *
+ * The endpoint is a URL in a `.env` file, so the likeliest failure is that
+ * nothing is listening at it — and what answers then is a CDN's HTML error
+ * page, not this protocol. Inlining that verbatim put kilobytes of markup into
+ * the run's `error`, the run ledger and the portal's view of the failure,
+ * burying the one fact that mattered. So: read the runner's own `{ error }`
+ * JSON when that is what came back, name an HTML page as an HTML page, and
+ * truncate anything else.
+ */
+function describeErrorBody(body: string): string | null {
+  const text = body.trim();
+  if (!text) return null;
+  if (text.startsWith("{") || text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const message = parsed?.error ?? parsed?.message;
+      if (typeof message === "string" && message.trim()) return message.trim();
+    } catch {
+      // Not the protocol's JSON after all; fall through and treat it as text.
+    }
+  }
+  if (text.startsWith("<")) {
+    return "the endpoint answered with an HTML error page, not this protocol";
+  }
+  return text.length > MAX_ERROR_BODY_CHARS
+    ? `${text.slice(0, MAX_ERROR_BODY_CHARS)}\u2026`
+    : text;
+}
+
+/**
+ * The failure message for an executor that answered, but refused. The two
+ * statuses worth a hint are the two misconfigurations: a 404 means the URL has
+ * no runner behind it, and a 401/403 means the two halves of the shared token
+ * disagree. Both are a `.env` fix, and saying so beats making someone read a
+ * status code.
+ */
+export function describeExecutorRefusal(
+  status: number,
+  body: string,
+  endpoint: string
+): string {
+  const detail = describeErrorBody(body);
+  const hint =
+    status === 404
+      ? ` There is no runner at ${endpoint} — check EXECUTOR_ENDPOINT, and that the Worker is deployed.`
+      : status === 401 || status === 403
+        ? " The executor rejected the bearer token: EXECUTOR_TOKEN has to match the secret set on the runner."
+        : "";
+  return `Executor refused the run: ${status}${detail ? ` (${detail})` : ""}.${hint}`;
+}
+
 export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispatcher {
   const {
     endpoint,
@@ -192,10 +251,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
         );
       }
       if (!res.ok) {
-        return failed(
-          input,
-          `Executor refused the run: ${res.status} ${await res.text().catch(() => "")}`.trim()
-        );
+        const body = await res.text().catch(() => "");
+        return failed(input, describeExecutorRefusal(res.status, body, base));
       }
       ({ runId } = (await res.json()) as RunAccepted);
       if (!runId) return failed(input, "Executor accepted the run without a run id.");
