@@ -22,6 +22,16 @@ image_build_context = "../.."
 # 4 vCPU / 12 GiB / 20 GB disk is the largest documented default instance.
 instance_type = "standard-4"
 max_instances = 5
+# Immutable once the application exists: moving to "durable_object" later means
+# a replacement application on a new Durable Object namespace, carrying over
+# neither instances nor DO storage. Deliberately the simpler policy first — it
+# lets the Worker extend the `Container` class (port readiness, request
+# proxying, sleep timeouts) and supports `max_instances`, so the first deploy
+# validates the image and the runner rather than new orchestration code.
+# Nothing here persists in instances or DO storage, so that move costs a
+# redeploy and nothing else. `durable_object` is where per-instance images and
+# snapshots live, and is the documented shape for agent sandboxes.
+scheduling_policy = "default"
 
 # EXECUTOR_TOKEN is the container's bearer token. Set it as a secret, never here:
 #   pnpm dlx wrangler secret put EXECUTOR_TOKEN

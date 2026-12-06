@@ -50,11 +50,49 @@ EXECUTOR_TOKEN=<the same token>
 CLAUDE_CODE_OAUTH_TOKEN=<from `claude setup-token`>
 ```
 
-The first two are required: with either missing, a run that asks for
-`ephemeral` fails with that reason — it never silently runs here instead. The
-third is how a cloud run authenticates to the model on the install's
-subscription rather than on API billing; see docs/EXECUTORS.md § Model
-credentials and docs/SETUP.md § 11.
+`EXECUTOR_ENDPOINT` and `EXECUTOR_TOKEN` are required, and have to be in the
+**portal's** environment: placing a run and posting it is the portal's work,
+done before any agent process exists. `harness/agent/.env` is read per run and
+injected into the run's subprocess — the thing being dispatched — so a token
+there never reaches the dispatcher. With either missing, a run that asks for
+`ephemeral` fails with that reason; it never silently runs here instead.
+
+`CLAUDE_CODE_OAUTH_TOKEN` is how a cloud run authenticates to the model on the
+install's subscription rather than on API billing. It can live in either file;
+the difference is whether *local* runs use it too. See docs/EXECUTORS.md §
+Model credentials and docs/SETUP.md § 11.
+
+## Smoke test
+
+The `cloud` profile in `harness/agent/agent.json` exists for this: `executor:
+"ephemeral"`, no skills, and every capability that needs the orchestrator
+removed — so it is placeable on a container, which
+`harness/src/executor/cloud-profile.shipped.test.ts` asserts against the real
+agent definition. It keeps `web-search` and the built-in tools, which is enough
+to prove a container runs the agent.
+
+```bash
+curl -s -X POST localhost:3000/api/control \
+  -H 'content-type: application/json' \
+  -d '{"action":"run","profile":"cloud","prompt":"Print node --version, the OS release and the current working directory, then stop."}'
+```
+
+The dispatcher posts the run, polls it, brings the result and the transcript
+home, and the response carries the run's output. A cloud run on this profile
+cannot `reply` or send mail — those capabilities need the control API, which is
+MAT-161 — so the control-API response and the portal's trace view are how you
+read it.
+
+Worth checking on the first run:
+
+- The portal log names the executor (`[Dispatch] Profile "cloud" -> ephemeral
+  executor`) and lists what the secret policy withheld.
+- The transcript appears under the orchestrator's `~/.claude/projects`, which is
+  what makes a cloud run visible to `introspect` and to the portal.
+- Cold start, wall time and cost for one run. Memory and disk bill on
+  *provisioned* size while an instance is awake, and an agent run is long and
+  mostly idle waiting on the model, so this is the number that decides whether
+  the lane is worth having.
 
 ## Constraints that shaped this
 

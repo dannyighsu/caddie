@@ -368,6 +368,15 @@ EXECUTOR_ENDPOINT=https://caddie-runner.<workers-subdomain>.workers.dev
 EXECUTOR_TOKEN=<the same token the Worker holds>
 ```
 
+**These two have to be in the portal's environment, not the agent's.** Choosing
+an executor and posting the run is the portal's work, done before any agent
+process exists (`ephemeralExecutor()` in `portal/lib/harness.ts` reads them
+from `process.env`). `harness/agent/.env` is loaded *per run* and injected into
+the run's subprocess, which is the thing being dispatched — so a token there
+reaches the agent and never reaches the dispatcher. An install that put them
+there would see every `ephemeral` run fail with "no ephemeral executor is
+configured", correctly.
+
 ### The cloud lane's model credential
 
 A container has no Claude login and no keychain, so a cloud run can't use the
@@ -386,11 +395,17 @@ CLAUDE_CODE_OAUTH_TOKEN=<the token>
 
 - It is a **one-year** token, subscription-scoped, and it does not refresh
   itself. Renewing it is a calendar item, not an automatic thing.
-- It lives in `portal/.env.local` on purpose. Runs on this machine keep using
-  the stored login: the runtime's env allowlist refuses to pass this name
-  through to a local run, because the token outranks that login and is a
-  credential for the whole account. An install with *no* interactive login puts
-  it in `harness/agent/.env` instead, which does reach local runs.
+- Either file works, and the choice is about **local** runs, not cloud ones:
+  - `portal/.env.local` — cloud runs use the token, runs on this machine keep
+    using the stored login. The runtime's env allowlist refuses to pass this
+    name from the host environment into a run, precisely so lending the
+    subscription to the cloud lane doesn't move local runs onto a credential
+    that expires in a year and never refreshes.
+  - `harness/agent/.env` — one credential for everything. The agent's `.env` is
+    injected as `additionalEnv`, which is deliberately *not* filtered, and the
+    token outranks the stored login, so local runs authenticate with it too.
+    The right choice for a headless orchestrator with no interactive login; a
+    deliberate trade on a machine that has one.
 - Don't also set `ANTHROPIC_API_KEY`. Claude Code ranks the key above the
   subscription token and uses it whenever it is set, so a cloud run would bill
   the API while the install believed otherwise. `harness/secrets.json` declares
