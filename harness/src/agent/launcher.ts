@@ -23,6 +23,7 @@ import {
   resolveGrant,
   BASE_TOOLS_KEY,
 } from "../policy/permissions.js";
+import { commandPolicyFor } from "../policy/command-policy.js";
 import { runResolvers } from "../resolver/runner.js";
 import type { TeamMember } from "../team/roster.js";
 import {
@@ -602,6 +603,14 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       console.log(`[Launcher] Tier "${trustTier}" / grant "${grant}" — built-in tools disabled`);
     }
 
+    // Which *commands* the run may issue with the Bash tool it was granted.
+    // base-tools is a superset — Bash reaches anything on the box — so the
+    // capability filter above cannot tell an admin run from a user one on its
+    // own. `input.approvedCommands` are this session's human-approved
+    // escalations, replayed so a resumed run isn't blocked by the same rule
+    // that stopped it.
+    const commandPolicy = commandPolicyFor(grant, input.approvedCommands);
+
     const resolved = trustFiltered.kept.length > 0
       ? await resolveCapabilities(trustFiltered.kept, capabilitiesDir, {
           ...(await capabilityVars().catch((err) => {
@@ -676,6 +685,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
         enableChrome,
         disableBuiltinTools: !baseToolsAllowed,
         disallowedTools: resolved?.disallowedTools,
+        commandPolicy,
         harnessRoot,
         additionalEnv: { ...secrets, ...input.additionalEnv },
       });

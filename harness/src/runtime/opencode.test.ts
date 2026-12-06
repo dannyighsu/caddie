@@ -11,6 +11,7 @@ import {
   type OpenCodePermissionRule,
 } from "./opencode.js";
 import type { AgentRuntimeInput } from "./types.js";
+import { bashRule, commandPolicyFor } from "../policy/command-policy.js";
 
 const BEDROCK_ENV = {
   BEDROCK_ACCESS_KEY_ID: "AKIAEXAMPLE",
@@ -29,20 +30,25 @@ function input(overrides: Partial<AgentRuntimeInput> = {}): AgentRuntimeInput {
   return { prompt: "hello", maxTurns: 10, workingDirectory: "/tmp/ws", ...overrides };
 }
 
+const matchesPattern = (pattern: string, value: string) =>
+  new RegExp(`^${pattern.replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "*" ? ".*" : `\\${c}`))}$`).test(
+    value
+  );
+
 /**
  * What opencode would actually decide for a tool, given a ruleset: the *last*
  * matching rule wins (https://opencode.ai/docs/permissions), and nothing
  * matching means `ask`. Tests assert through this rather than against rule
  * positions, so they pin the decision and not the shape of the array.
+ *
+ * Rules with a narrower resource than `*` are skipped — this answers "what may
+ * this tool do in general", and a command-level rule on `shell` is not an
+ * answer to that. `decideCommand` is the one that walks those.
  */
 function decide(rules: OpenCodePermissionRule[], action: string): string {
-  const matches = (pattern: string, value: string) =>
-    new RegExp(`^${pattern.replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "*" ? ".*" : `\\${c}`))}$`).test(
-      value
-    );
   let effect = "ask";
   for (const rule of rules) {
-    if (matches(rule.action, action)) effect = rule.effect;
+    if (rule.resource === "*" && matchesPattern(rule.action, action)) effect = rule.effect;
   }
   return effect;
 }
@@ -455,5 +461,74 @@ describe("parseOutput", () => {
   it("returns no structured output, since the runtime has none", () => {
     const stdout = event({ type: "text", sessionID: "s", part: { text: "{\"a\":1}" } });
     expect(parseOutput(stdout).output).toBeNull();
+  });
+});
+
+/**
+ * What opencode would decide for a *command*, not just a tool: the same
+ * last-match-wins walk, but matching the rule's resource against the command
+ * string as well as its action against `shell`.
+ */
+function decideCommand(rules: OpenCodePermissionRule[], command: string): string {
+  let effect = "ask";
+  for (const rule of rules) {
+    if (matchesPattern(rule.action, "shell") && matchesPattern(rule.resource, command)) {
+      effect = rule.effect;
+    }
+  }
+  return effect;
+}
+
+describe("buildPermissions — command policy", () => {
+  it("applies the default grant's policy when the run doesn't carry one", () => {
+    const rules = buildPermissions({});
+    expect(decideCommand(rules, "tofu apply -auto-approve")).toBe("deny");
+  });
+
+  it("denies credential minting on an admin run", () => {
+    const rules = buildPermissions({ commandPolicy: commandPolicyFor("admin") });
+    expect(decideCommand(rules, "aws iam create-access-key --user-name bot")).toBe("deny");
+  });
+
+  it("lets an ordinary command through to the blanket shell allow", () => {
+    const rules = buildPermissions({ commandPolicy: commandPolicyFor("admin") });
+    expect(decideCommand(rules, "pnpm test")).toBe("allow");
+  });
+
+  it("turns `ask` into `deny`, since nothing here can carry a prompt to a human", () => {
+    // Claude Code reports the denial and can be resumed with an approval; this
+    // runtime has no such loop, so the stricter reading is the only safe one.
+    const policy = commandPolicyFor("admin");
+    expect(policy.ask).toContain(bashRule("tofu apply"));
+    const rules = buildPermissions({ commandPolicy: policy });
+    expect(decideCommand(rules, "tofu apply")).toBe("deny");
+  });
+
+  it("honours an approved command on an admin run", () => {
+    const rules = buildPermissions({
+      commandPolicy: commandPolicyFor("admin", [bashRule("tofu apply")]),
+    });
+    expect(decideCommand(rules, "tofu apply")).toBe("allow");
+  });
+
+  it("still refuses an approved command the grant denies", () => {
+    const rules = buildPermissions({
+      commandPolicy: commandPolicyFor("user", [bashRule("tofu apply")]),
+    });
+    expect(decideCommand(rules, "tofu apply")).toBe("deny");
+  });
+
+  it("applies no command rules when the run has no shell at all", () => {
+    const rules = buildPermissions({
+      disableBuiltinTools: true,
+      commandPolicy: commandPolicyFor("admin"),
+    });
+    expect(rules.every((r) => r.action !== "shell" || r.resource === "*")).toBe(true);
+  });
+
+  it("refuses the run rather than dropping a rule it cannot express", () => {
+    expect(() =>
+      buildPermissions({ commandPolicy: { mode: "auto", allow: [], ask: [], deny: ["Read"] } })
+    ).toThrow(OpenCodePolicyError);
   });
 });

@@ -3,6 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, join } from "path";
 import { ClaudeCodeRuntime, DEFAULT_TIMEOUT_MS, agentBaseEnv } from "./claude-code.js";
+import { commandPolicyFor } from "../policy/command-policy.js";
+import { DEFAULT_GRANT } from "../agent/types.js";
 
 describe("ClaudeCodeRuntime", () => {
   describe("constructor defaults", () => {
@@ -56,7 +58,10 @@ describe("ClaudeCodeRuntime", () => {
       expect(args).toContain("json");
       expect(args).toContain("--max-turns");
       expect(args).toContain("5");
-      expect(args).toContain("--dangerously-skip-permissions");
+      expect(args).not.toContain("--dangerously-skip-permissions");
+      expect(args).toContain("--permission-prompts");
+      expect(args).toContain("none");
+      expect(args[args.indexOf("--permission-mode") + 1]).toBe("auto");
       expect(args).toContain("--model");
       expect(args).toContain("opus");
     });
@@ -161,6 +166,63 @@ describe("ClaudeCodeRuntime", () => {
       });
       expect(args).toContain("--verbose");
       expect(args).toContain("--debug");
+    });
+  });
+
+  describe("permission settings", () => {
+    const rt = new ClaudeCodeRuntime();
+    const buildArgs = (rt as any).buildArgs.bind(rt);
+    const settings = (input: any) => {
+      const args: string[] = buildArgs(input);
+      return JSON.parse(args[args.indexOf("--settings") + 1]);
+    };
+
+    it("applies the default grant's policy when the run doesn't carry one", () => {
+      const { permissions } = settings({ prompt: "hi", maxTurns: 5, workingDirectory: "/tmp" });
+      // Never an unrestricted run: an absent policy means `user`, not "no rules".
+      expect(permissions.deny).toEqual(commandPolicyFor(DEFAULT_GRANT).deny);
+    });
+
+    it("carries the run's own policy through to the ruleset", () => {
+      const { permissions } = settings({
+        prompt: "hi",
+        maxTurns: 5,
+        workingDirectory: "/tmp",
+        commandPolicy: commandPolicyFor("admin"),
+      });
+      expect(permissions.ask).toContain("Bash(tofu apply:*)");
+      expect(permissions.allow).toContain("Bash(tofu plan:*)");
+      expect(permissions.deny).toContain("Bash(aws iam create-access-key:*)");
+    });
+
+    it("auto-approves the built-in tools the policy already granted, but not Bash", () => {
+      const { permissions } = settings({ prompt: "hi", maxTurns: 5, workingDirectory: "/tmp" });
+      expect(permissions.allow).toContain("Read");
+      expect(permissions.allow).toContain("Write");
+      expect(permissions.allow).not.toContain("Bash");
+    });
+
+    it("auto-approves every mounted MCP server, so the classifier can't drop one", () => {
+      const { permissions } = settings({
+        prompt: "hi",
+        maxTurns: 5,
+        workingDirectory: "/tmp",
+        mcpServers: { reply: { command: "node", args: [] }, linear: { command: "node", args: [] } },
+      });
+      expect(permissions.allow).toContain("mcp__reply");
+      expect(permissions.allow).toContain("mcp__linear");
+    });
+
+    it("allows no built-in tool when base-tools is denied", () => {
+      const { permissions } = settings({
+        prompt: "hi",
+        maxTurns: 5,
+        workingDirectory: "/tmp",
+        disableBuiltinTools: true,
+        mcpServers: { reply: { command: "node", args: [] } },
+      });
+      expect(permissions.allow).not.toContain("Read");
+      expect(permissions.allow).toContain("mcp__reply");
     });
   });
 

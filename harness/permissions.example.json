@@ -25,7 +25,7 @@
     },
 
     "user": {
-      "_doc": "The default grant for every run. Everything the agent does today: run the application, edit code, push a branch, open a PR, and all of its own capabilities. No infrastructure writes — but note that base-tools is a superset (see docs/PERMISSIONS.md), so that limit is not yet enforced at the command level. Narrowing it is MAT-151.",
+      "_doc": "The default grant for every run. Everything the agent does today: run the application, edit code, push a branch, open a PR, and all of its own capabilities. No infrastructure writes: base-tools is a superset (see docs/PERMISSIONS.md), so that limit is enforced by the command policy in harness/src/policy/command-policy.ts rather than by any key here.",
       "artifacts": true,
       "browser": true,
       "chrome": true,

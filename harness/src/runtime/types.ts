@@ -6,6 +6,8 @@
  * Execution services use this interface without knowledge of the underlying engine.
  */
 
+import type { CommandPolicy } from "../policy/command-policy.js";
+
 export interface MCPServerConfig {
   command: string;
   args: string[];
@@ -45,6 +47,18 @@ export interface AgentRuntimeInput {
    * this run entirely. Comes from capabilities' `disallowedTools`.
    */
   disallowedTools?: string[];
+  /**
+   * Which commands this run may issue with the Bash tool it was given, derived
+   * from the run's grant (`commandPolicyFor`). Tool-level permissions can't
+   * distinguish an `admin` run from a `user` one, because Bash can reach
+   * anything on the box; this is what narrows it.
+   *
+   * Omit and the runtime applies the default grant's policy — never an
+   * unrestricted run. Each runtime enforces it in its own terms, and a runtime
+   * that cannot express a denial refuses the run rather than dropping it; see
+   * docs/PERMISSIONS.md and docs/RUNTIMES.md.
+   */
+  commandPolicy?: CommandPolicy;
   /** Absolute path to the harness root directory (for hook scripts). */
   harnessRoot?: string;
   /** Runtime-specific additional arguments (escape hatch). */
