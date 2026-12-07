@@ -85,6 +85,22 @@ export interface LauncherConfig {
    * see, instead of the whole process being pinned to one runtime at boot.
    */
   runtimeFor?: RuntimeFactory;
+  /**
+   * Set when the workspace this launcher runs in is thrown away with the
+   * machine — an `ephemeral` container, whose `/workspace` is seeded from the
+   * image and lost when the instance sleeps. It turns the config journal off:
+   * no drift detection, no snapshots.
+   *
+   * The journal exists to protect the orchestrator's durable memory from being
+   * clobbered out of band (config-journal.ts). A container has no durable
+   * memory to protect, and the snapshots it would write die with it — but it
+   * does carry the image's copy of the agent definition, so without this it
+   * compares the seed config it just bootstrapped against the *install's*
+   * accumulated history and reports every real standing instruction as deleted.
+   * Observed on the first cloud run: "config/team/danny.md deleted,
+   * config/preferences.md lost a dozen lines", none of it true.
+   */
+  ephemeralWorkspace?: boolean;
 }
 
 async function loadAgentConfig(agentDir: string): Promise<AgentConfig> {
@@ -452,7 +468,23 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     team = () => [],
     capabilityVars = async () => ({}),
     runtimeFor,
+    ephemeralWorkspace = false,
   } = config;
+
+  // The config journal, or nothing at all when the workspace isn't durable —
+  // see `LauncherConfig.ephemeralWorkspace`. One decision in one place, because
+  // a journal that is half on (snapshotting but not drift-checking, or the
+  // reverse) is worse than either: the drift check reads what the snapshots
+  // wrote, and the two disagreeing is exactly how phantom drift is reported.
+  const journalMemory = ephemeralWorkspace
+    ? async (): Promise<string[]> => []
+    : (wd: string) => journalConfig(agentDir, wd);
+  const watchMemory = ephemeralWorkspace
+    ? async (): Promise<() => Promise<void>> => async () => {}
+    : (wd: string) => watchJournal(agentDir, wd);
+  const driftInMemory = ephemeralWorkspace
+    ? async (): Promise<ConfigDrift[]> => []
+    : (wd: string) => detectConfigDrift(agentDir, wd);
 
   /**
    * Everything a run needs before anything is executed: profile resolution,
@@ -557,7 +589,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // config-journal.ts. A backup must never take down a run, hence the catch.
     let configDrift: ConfigDrift[] = [];
     try {
-      configDrift = (await detectConfigDrift(agentDir, workingDirectory)) ?? [];
+      configDrift = (await driftInMemory(workingDirectory)) ?? [];
       for (const drift of configDrift) {
         console.warn(
           `[Launcher] ${drift.relPath} ${drift.deleted ? "was deleted" : "lost content"} ` +
@@ -565,7 +597,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
             `Previous version: ${drift.snapshotPath}`
         );
       }
-      await journalConfig(agentDir, workingDirectory);
+      await journalMemory(workingDirectory);
     } catch (err) {
       console.warn(`[Launcher] Config journal failed: ${(err as Error).message}`);
     }
@@ -888,7 +920,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
 
     // 8. Execute via runtime, snapshotting journaled files as they change so a
     // team member's mid-run edit survives the agent overwriting the file.
-    const stopWatching = await watchJournal(agentDir, prepared.workingDirectory);
+    const stopWatching = await watchMemory(prepared.workingDirectory);
     let result;
     try {
       result = await prepared.runtime.execute({
@@ -904,7 +936,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       // run that crashed still edited files, and a missed snapshot would show
       // up as phantom drift on the next run.
       try {
-        const journaled = await journalConfig(agentDir, prepared.workingDirectory);
+        const journaled = await journalMemory(prepared.workingDirectory);
         if (journaled?.length) {
           console.log(`[Launcher] Journaled config changes: ${journaled.join(", ")}`);
         }
@@ -970,14 +1002,14 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // Journaling runs for the whole session, not per turn: a team member's
     // mid-session edit to config/ has to survive the agent overwriting the file
     // just as it does during a one-shot run.
-    const stopWatching = await watchJournal(agentDir, prepared.workingDirectory);
+    const stopWatching = await watchMemory(prepared.workingDirectory);
     let journaled = false;
     const finish = async () => {
       if (journaled) return;
       journaled = true;
       await stopWatching();
       try {
-        const changed = await journalConfig(agentDir, prepared.workingDirectory);
+        const changed = await journalMemory(prepared.workingDirectory);
         if (changed?.length) {
           console.log(`[Launcher] Journaled config changes: ${changed.join(", ")}`);
         }

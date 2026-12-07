@@ -4,7 +4,12 @@ import type { AgentRuntime, AgentRuntimeOutput } from "../runtime/types.js";
 import * as fs from "fs/promises";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
 import { filterCapabilitiesByPolicy, isAllowed, resolveGrant } from "../policy/permissions.js";
-import { journalConfig, detectConfigDrift, describeConfigDrift } from "./config-journal.js";
+import {
+  journalConfig,
+  watchJournal,
+  detectConfigDrift,
+  describeConfigDrift,
+} from "./config-journal.js";
 
 vi.mock("fs/promises");
 vi.mock("../capability/mcp-resolver.js", () => ({
@@ -1357,6 +1362,7 @@ describe("config journal", () => {
     vi.mocked(journalConfig).mockClear().mockResolvedValue([]);
     vi.mocked(detectConfigDrift).mockClear().mockResolvedValue([]);
     vi.mocked(describeConfigDrift).mockClear().mockReturnValue("");
+    vi.mocked(watchJournal).mockClear().mockResolvedValue(async () => {});
   });
 
   it("snapshots config before and after the run", async () => {
@@ -1406,6 +1412,51 @@ describe("config journal", () => {
       prompt: "go",
     });
     expect((guestRt.execute as any).mock.calls[0][0].prompt).not.toContain("DRIFT_NOTE");
+  });
+
+  it("is off entirely on an ephemeral workspace", async () => {
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+      workspace: "/workspace",
+      ephemeralWorkspace: true,
+    });
+
+    await launcher.launch({ identity: ID, prompt: "go" });
+
+    // Nothing to protect and nowhere durable to write: a container's workspace
+    // is seeded from the image and dies with the instance.
+    expect(journalConfig).not.toHaveBeenCalled();
+    expect(watchJournal).not.toHaveBeenCalled();
+    expect(detectConfigDrift).not.toHaveBeenCalled();
+  });
+
+  it("reports no drift on an ephemeral workspace, even carrying the install's journal", async () => {
+    // The regression. The image carries harness/agent/ whole, so a container
+    // had the install's snapshot history beside the seed config it bootstraps —
+    // and every cloud run opened by announcing that real standing instructions
+    // had been deleted. They hadn't.
+    vi.mocked(detectConfigDrift).mockResolvedValue(drift);
+    // Faithful to the real function, which says nothing about an empty list:
+    // the point is that the launcher never asks for the drift in the first
+    // place, not that it asks and discards the answer.
+    vi.mocked(describeConfigDrift).mockImplementation((d) =>
+      d.length ? "DRIFT_NOTE" : ""
+    );
+
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+      ephemeralWorkspace: true,
+    });
+    await launcher.launch({
+      identity: { trustTier: "team", senderIdentity: "Danny", originChannel: "email" },
+      prompt: "go",
+    });
+
+    expect((runtime.execute as any).mock.calls[0][0].prompt).not.toContain("DRIFT_NOTE");
   });
 
   it("runs the agent anyway when journaling fails", async () => {
