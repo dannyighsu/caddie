@@ -19,6 +19,7 @@ import {
   updateConversationBranch,
   type Message,
 } from "./db";
+import { branchForTurn, branchAfterRun } from "./session-branch";
 import { currentTimePST } from "./helpers";
 import { assembleInboundPrompt, type Attachment } from "./inbound-prompt";
 import {
@@ -337,7 +338,7 @@ export async function handleInboundMessage(
       // turn needs to be told where to recover from — see MAT-164 and
       // `AgentInput.branch`. Undefined on a session's first turn, and on every
       // conversation that isn't a coding session.
-      branch: conversation.branch ?? undefined,
+      branch: branchForTurn(conversation),
       identity: toRunIdentity(identity),
       prompt: fullPrompt,
       context: {
@@ -432,11 +433,13 @@ export async function handleInboundMessage(
     }
 
     // And where the work is, which the run read off its work tree. Written
-    // every turn rather than once: a turn that created or switched the branch
-    // is the turn whose record has to change, and the alternative is the
-    // orchestrator guessing. See `updateConversationBranch`.
-    if (result.branch) {
-      await updateConversationBranch(conversation.id, result.branch);
+    // per turn rather than pinned once: a turn that created or switched the
+    // branch is the turn whose record has to change. The rule — including why
+    // a run that reported nothing must not erase what is there — is
+    // ./session-branch.
+    const nextBranch = branchAfterRun(conversation, result);
+    if (nextBranch) {
+      await updateConversationBranch(conversation.id, nextBranch);
     }
 
     // In "tool" mode a run that delivered no reply leaves the sender with
