@@ -27,7 +27,7 @@ import {
   type ListChannelsOptions,
   type SlackChannelSummary,
 } from "./slack-channels";
-import { teamLookup } from "@caddie/harness";
+import { teamLookup, teamMember } from "@caddie/harness";
 import { teamRoster } from "./team";
 import type { SlackFile } from "./slack-files";
 import {
@@ -264,6 +264,133 @@ export async function setCodeChannelStatus(
   } catch (err) {
     console.error(`[Slack] Failed to set code channel ${channel} to ${status}:`, err);
   }
+}
+
+/**
+ * Create a code channel, with this app as its agent.
+ *
+ * Slack invites the calling bot and attributes it as the channel's agent as
+ * part of creation, so there is nothing to do afterwards to make the channel
+ * ours. Two arguments carry most of the value:
+ *
+ * - `sessionId` is an idempotency key. A second create with the same one
+ *   returns the channel that already exists, which is how one ticket stays one
+ *   channel across retries and across runs.
+ * - `origin` links the channel back to the message that asked for it. Slack
+ *   then invites that message's author automatically — the only way a person
+ *   gets into the channel without a separate `conversations.invite` — and an
+ *   origin link is also what lets the eventual archive post its summary back on
+ *   that message.
+ *
+ * Returns the refusal rather than throwing: a session that can't have a channel
+ * opens in a thread instead (see ./sessions), so the caller needs the reason,
+ * not an exception.
+ */
+export async function createCodeChannel(input: {
+  name: string;
+  sessionId?: string;
+  isPrivate?: boolean;
+  origin?: { channel: string; messageTs: string };
+}): Promise<{ ok: true; channelId: string } | { ok: false; code?: string; needed?: string }> {
+  try {
+    const result = await getWebClient().apiCall("agents.conversations.create", {
+      name: input.name,
+      ...(input.sessionId && { session_id: input.sessionId }),
+      ...(input.isPrivate !== undefined && { is_private: input.isPrivate }),
+      ...(input.origin && {
+        origin_channel_id: input.origin.channel,
+        origin_message_ts: input.origin.messageTs,
+      }),
+    });
+    const channelId = (result as { channel_id?: string }).channel_id;
+    if (!channelId) {
+      console.error("[Slack] agents.conversations.create returned no channel_id:", result);
+      return { ok: false, code: "channel_creation_failed" };
+    }
+    // The inbound path asks `conversations.info` whether a channel is a code
+    // channel. We know, and a channel's kind never changes, so seed the answer
+    // and the first message in it skips the lookup.
+    codeChannelCache.set(channelId, true);
+    return { ok: true, channelId };
+  } catch (err) {
+    const data = slackError(err);
+    console.error(`[Slack] Could not create code channel "${input.name}":`, data?.error ?? err);
+    return { ok: false, code: data?.error, needed: data?.needed };
+  }
+}
+
+/** Codes meaning the origin link was the problem, so a retry without it is worth trying. */
+const ORIGIN_REFUSALS = new Set([
+  "invalid_origin_link",
+  "origin_channel_externally_shared",
+  "origin_channel_is_file_channel",
+  "origin_message_not_found",
+  "origin_channel_not_found",
+]);
+
+export function isOriginRefusal(code: string | undefined): boolean {
+  return !!code && ORIGIN_REFUSALS.has(code);
+}
+
+/**
+ * Invite people to a channel. `already_in_channel` is success: the point is
+ * that they can see it, not that this call is what put them there (Slack
+ * auto-invites the origin message's author, so that is a normal outcome).
+ *
+ * Needs `channels:manage` / `groups:write` — a scope an install from before
+ * code channels won't have until the app is reinstalled.
+ */
+export async function inviteToChannel(
+  channel: string,
+  users: string[],
+): Promise<{ ok: boolean; code?: string; needed?: string }> {
+  if (users.length === 0) return { ok: true };
+  try {
+    await getWebClient().conversations.invite({ channel, users: users.join(","), force: true });
+    return { ok: true };
+  } catch (err) {
+    const data = slackError(err);
+    if (data?.error === "already_in_channel") return { ok: true };
+    console.warn(`[Slack] Could not invite ${users.join(",")} to ${channel}:`, data?.error ?? err);
+    return { ok: false, code: data?.error, needed: data?.needed };
+  }
+}
+
+/**
+ * Archive a finished code channel. Slack never archives one itself, so without
+ * this they accumulate for as long as the install runs.
+ *
+ * `summaryMessageTs` is shared back as a reply on the channel's origin message,
+ * which is the closing report where the work was asked for — and it only works
+ * when the channel has an origin link, so a channel opened without one archives
+ * silently instead. Already archived is success.
+ */
+export async function archiveCodeChannel(
+  channel: string,
+  summaryMessageTs?: string,
+): Promise<{ ok: boolean; code?: string }> {
+  try {
+    await getWebClient().apiCall("agents.conversations.archive", {
+      channel_id: channel,
+      ...(summaryMessageTs && { summary_message_ts: summaryMessageTs }),
+    });
+    return { ok: true };
+  } catch (err) {
+    const data = slackError(err);
+    if (data?.error === "already_archived") return { ok: true };
+    // A summary that can't be shared back is not a reason to leave the channel
+    // open: retry the archive without it.
+    if ((data?.error === "no_origin_link" || data?.error === "summary_message_not_found") && summaryMessageTs) {
+      return archiveCodeChannel(channel);
+    }
+    console.error(`[Slack] Could not archive code channel ${channel}:`, data?.error ?? err);
+    return { ok: false, code: data?.error };
+  }
+}
+
+/** A team member's Slack id, for inviting them to a channel opened on their behalf. */
+export function slackIdForMember(userId: UserId): string | undefined {
+  return teamMember(teamRoster(), userId)?.slackId;
 }
 
 // --- Channel discovery ---

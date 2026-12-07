@@ -128,7 +128,7 @@ const tools = [
       "Start a CODING SESSION in its own Slack thread — a separate agent session, on a repo, in a cloud container, that the person then talks to directly in that thread. " +
       "Use this when the work is a coding task on a git repository (fix this bug, add this test, refactor that module) rather than something you do yourself here. " +
       "The session is a sub-agent: it has no calendar, no email, no Notion and no memory of this conversation — it gets the `task` text and the repo's own conventions, nothing else. So write `task` as a standalone brief: name the repo, the branch or issue, what done looks like, and anything you already ruled out. " +
-      "It opens a NEW thread; it does not move this conversation. Tell the person where it went, and that the session's own replies land in that thread. " +
+      "WHERE IT OPENS: if the work has a ticket, it opens a Slack Code channel of its own named for the ticket (e.g. `MAT-161: Broker the control API`), which needs no @mention and shows the session's status; if it doesn't, it opens a thread next to this conversation. Either way it is a NEW place, not this conversation. Tell the person where it went, and that the session's own replies land there. " +
       "Its first turn starts immediately and can take several minutes, so this returns as soon as the thread exists — do not wait for a result here, and do not open a second session for the same task. " +
       "A session's filesystem does not survive the container sleeping, so its state lives on a pushed branch; expect it to say so when it re-clones.",
     inputSchema: {
@@ -151,10 +151,43 @@ const tools = [
         },
         title: {
           type: "string",
-          description: "Title for the session's conversation in the portal. Defaults to a summary of the task.",
+          description: "Title for the session's conversation in the portal, and the code channel's name after the ticket. Defaults to a summary of the task.",
+        },
+        ticket: {
+          type: "string",
+          description:
+            "The ticket the work belongs to, e.g. 'MAT-161'. Given one, the session gets its own Slack Code channel named for it. Omit it for ad-hoc work and the session opens in a thread instead — don't invent a ticket to get a channel. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
+        },
+        codeChannel: {
+          type: "boolean",
+          description:
+            "Override where it opens: true for a code channel even with no ticket, false for a thread even with one. Leave unset unless you have a reason.",
         },
       },
       required: ["task"],
+    },
+  },
+  {
+    name: "close_session",
+    description:
+      "Close a finished coding session's Slack Code channel: post a closing report and archive the channel. " +
+      "Slack never archives a code channel by itself, so finished ones pile up in everyone's sidebar until this is called. " +
+      "Use it when the work is genuinely done and delivered (the PR is merged, or the person says it's finished) — archiving a channel whose work is still going strands it. " +
+      "Only for a code channel (a session opened for a ticket); a session in a thread has nothing to archive. The history survives: an archived channel can be reopened and the session resumes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: {
+          type: "string",
+          description: "The code channel's id, as returned when the session was opened.",
+        },
+        summary: {
+          type: "string",
+          description:
+            "The closing report, posted in the channel before it is archived and shared back as a reply on the message that asked for the session. A few lines: what was delivered, and where (the PR).",
+        },
+      },
+      required: ["channel"],
     },
   },
   {
@@ -672,23 +705,31 @@ async function handleDeleteSchedule(args) {
  * session opens next to the conversation that asked for it without the model
  * having to know, or be able to choose, where that is.
  */
-function currentSlackChannel() {
+function currentSlackTarget() {
   try {
     const target = JSON.parse(process.env.CADDIE_REPLY_TARGET || "{}");
-    return target?.slack?.channel;
+    return target?.slack ?? {};
   } catch {
-    return undefined;
+    return {};
   }
 }
 
 async function handleOpenSession(args) {
-  const channel = args.channel || currentSlackChannel();
+  const current = currentSlackTarget();
+  const channel = args.channel || current.channel;
+  // The message this run is answering becomes the new channel's origin, which is
+  // how the person who asked gets added to it. Only when the session opens next
+  // to that conversation — an explicit `channel` is somewhere else.
+  const originMessageTs = !args.channel && current.channel ? current.threadTs : undefined;
   const result = await callControl({
     action: "open_session",
     task: args.task,
     profile: args.profile || "coding",
     ...(channel && { slackChannel: channel }),
     ...(args.title && { title: args.title }),
+    ...(args.ticket && { ticket: args.ticket }),
+    ...(args.codeChannel !== undefined && { codeChannel: args.codeChannel }),
+    ...(originMessageTs && { originMessageTs }),
   });
   if (!result.success) {
     return {
@@ -699,14 +740,55 @@ async function handleOpenSession(args) {
   const mention = result.requiresMention
     ? " Replies there must mention the bot, since it's a channel rather than a DM."
     : "";
+  const where =
+    result.kind === "code-channel"
+      ? `Session opened on profile "${result.profile}" (${result.executor}) in its own Slack Code channel ` +
+        `${result.channel} — "${result.channelName}". Every message there is a turn, no mention needed.` +
+        (result.invited === false
+          ? " WARNING: the person could NOT be added to the channel, so they can't see it — tell them, and that it needs a `channels:manage` scope and a reinstall."
+          : "")
+      : `Session opened on profile "${result.profile}" (${result.executor}) in channel ${result.channel}, ` +
+        `thread ${result.threadTs}.${mention}` +
+        (result.fellBackToThread
+          ? ` It wanted a code channel of its own and couldn't have one: ${result.fellBackToThread}. Say so rather than hiding it.`
+          : "");
   return {
     content: [
       {
         type: "text",
         text:
-          `Session opened on profile "${result.profile}" (${result.executor}) in channel ${result.channel}, ` +
-          `thread ${result.threadTs}. Its first turn is running now and will post its own result in that thread.${mention}\n` +
+          `${where} Its first turn is running now and will post its own result there.\n` +
           JSON.stringify(result, null, 2),
+      },
+    ],
+  };
+}
+
+/** Archive a finished session's code channel, with its closing report as the summary. */
+async function handleCloseSession(args) {
+  const result = await callControl({
+    action: "close_session",
+    slackChannel: args.channel,
+    ...(args.summary && { summary: args.summary }),
+  });
+  if (!result.success) {
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `Could not close the session: ${result.error ?? "unknown error"}` +
+            (result.summaryPosted ? " The closing report was posted, so the channel is still open with it in." : ""),
+        },
+      ],
+      isError: true,
+    };
+  }
+  return {
+    content: [
+      {
+        type: "text",
+        text: `Code channel ${args.channel} archived${result.summaryPosted ? " with the closing report as its summary" : ""}.`,
       },
     ],
   };
@@ -716,6 +798,7 @@ const handlers = {
   post_to_slack: handlePostToSlack,
   list_slack_channels: handleListSlackChannels,
   open_session: handleOpenSession,
+  close_session: handleCloseSession,
   schedule_reminder: handleScheduleReminder,
   schedule_recurring: handleScheduleRecurring,
   schedule_oneshot_run: handleScheduleOneshotRun,

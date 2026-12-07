@@ -111,3 +111,167 @@ export function seedPost(opts: {
     `Every turn in this thread goes to this session, and its work lives on a branch.`,
   ].join("\n");
 }
+
+// --- Slack Code channels ---
+//
+// A session that belongs to a ticket gets its own Slack Code channel, named for
+// the ticket; a session that doesn't gets a thread, as before. The reasoning is
+// that a code channel is a durable, findable home for one piece of tracked work
+// — Slack titles it, shows session status in it, and takes every message in it
+// as a turn with no @mention — while an ad-hoc two-line fix shouldn't mint a
+// channel (or a ticket number) to live in. See docs/SLACK-CODE.md.
+
+/** A ticket key inside a tracker URL, e.g. `linear.app/matilda-ai/issue/MAT-161/...`. */
+const TICKET_IN_URL = /\/issue\/([A-Za-z][A-Za-z0-9]*-\d+)/;
+
+/** A bare ticket key, e.g. `MAT-161`. Upper case only: `Fix-2` is not a key. */
+const TICKET_KEY = /\b([A-Z][A-Z0-9]{1,5})-(\d{1,6})\b/;
+
+/**
+ * Prefixes that match the shape of a ticket key but never are one. Without this
+ * a brief mentioning `UTF-8` or `GPT-4` would open a channel titled after an
+ * encoding. The cost of a miss either way is cosmetic — a channel named oddly,
+ * or a session in a thread — so this is a short list of the ones that actually
+ * turn up in a coding brief rather than an attempt at completeness. A caller
+ * that knows can always pass `ticket` explicitly.
+ */
+const NOT_TICKET_PREFIXES = new Set([
+  "AES", "API", "ASCII", "CSS", "CVE", "ES", "GPT", "HTML", "HTTP", "HTTPS",
+  "IPV", "ISO", "JSON", "PR", "RFC", "RSA", "SHA", "SQL", "TLS", "UTF", "UTC",
+]);
+
+/**
+ * The ticket key a brief names, if it names one. A tracker URL wins over a bare
+ * key, since a brief that links the issue is unambiguous about which one it is.
+ */
+export function detectTicket(text: string): string | undefined {
+  const inUrl = TICKET_IN_URL.exec(text ?? "");
+  if (inUrl) return inUrl[1].toUpperCase();
+  const bare = TICKET_KEY.exec(text ?? "");
+  if (!bare) return undefined;
+  if (NOT_TICKET_PREFIXES.has(bare[1])) return undefined;
+  return `${bare[1]}-${bare[2]}`;
+}
+
+/** Slack has no documented cap on a code channel's display name; keep it legible. */
+const CHANNEL_NAME_LIMIT = 80;
+
+/**
+ * The code channel's display name: the ticket, then what the work is. Slack
+ * takes this as a free-form title (not a channel slug), so it keeps its spaces
+ * and its case — `MAT-161: Broker the control API to cloud runs`.
+ *
+ * The ticket is stripped out of the summary when it already opens it, so the
+ * key isn't printed twice.
+ */
+export function codeChannelName(opts: { ticket?: string; task: string; title?: string }): string {
+  const summary = firstLine(opts.title ?? opts.task, opts.ticket);
+  const prefix = opts.ticket ? `${opts.ticket}: ` : "";
+  const room = CHANNEL_NAME_LIMIT - prefix.length;
+  const trimmed = summary.length > room ? `${summary.slice(0, Math.max(0, room - 3)).trimEnd()}...` : summary;
+  return `${prefix}${trimmed}` || "Coding session";
+}
+
+/** The first sentence or line of a brief, with a leading ticket key removed. */
+function firstLine(text: string, ticket?: string): string {
+  let source = (text ?? "").replace(/\s+/g, " ").trim();
+  if (ticket) {
+    source = source.replace(new RegExp(`^${ticket}\\s*[:\\-–—]?\\s*`, "i"), "").trim();
+  }
+  const stop = source.search(/[.\n]/);
+  const line = stop > 20 ? source.slice(0, stop) : source;
+  return line.trim();
+}
+
+/**
+ * The `session_id` passed to `agents.conversations.create`, which Slack treats
+ * as an idempotency key: a second create with the same one returns the existing
+ * channel instead of making another. Keyed on the ticket, so one ticket is one
+ * channel however many times a session is opened for it — which is the property
+ * we want and would otherwise have to enforce ourselves.
+ */
+export function codeChannelSessionId(ticket: string): string {
+  return `caddie-${ticket.toLowerCase()}`;
+}
+
+export type SessionRoute =
+  | { kind: "code-channel"; ticket?: string; name: string; sessionId?: string }
+  | { kind: "thread" };
+
+/**
+ * Where a session opens: a code channel of its own, or a thread.
+ *
+ * A ticket is the trigger, because it is the thing that makes the work worth a
+ * durable, separately named home — and the channel can be titled after it. An
+ * ad-hoc task stays a thread rather than minting a channel (and the DM thread
+ * is also the frictionless one: no @mention needed).
+ *
+ * `codeChannel` is an explicit override in either direction, for a caller that
+ * knows better than the brief's text does.
+ */
+export function decideSessionRoute(input: {
+  task: string;
+  title?: string;
+  ticket?: string;
+  codeChannel?: boolean;
+}): SessionRoute {
+  const ticket = input.ticket?.trim().toUpperCase() || detectTicket(`${input.title ?? ""} ${input.task}`);
+  const wanted = input.codeChannel ?? !!ticket;
+  if (!wanted) return { kind: "thread" };
+  return {
+    kind: "code-channel",
+    ...(ticket ? { ticket, sessionId: codeChannelSessionId(ticket) } : {}),
+    name: codeChannelName({ ticket, task: input.task, title: input.title }),
+  };
+}
+
+/**
+ * The message that opens a code channel. Shorter than a thread's seed post: the
+ * channel needs no instructions about mentioning the bot (Slack delivers
+ * everything said in a code channel) and Slack's own session indicator shows
+ * when the agent is working.
+ */
+export function codeChannelSeedPost(opts: { task: string; profile: string; ticket?: string }): string {
+  const what = opts.ticket ? `*Coding session for ${opts.ticket}* — \`${opts.profile}\`` : `*Coding session* — \`${opts.profile}\``;
+  return [
+    what,
+    "",
+    opts.task.trim(),
+    "",
+    "Working on the first turn now; it runs in a container, so give it a few minutes. Every message in this channel is a turn of this session — no mention needed — and its work lives on a branch.",
+  ].join("\n");
+}
+
+/**
+ * What to say when Slack refuses to create a code channel. The session still
+ * opens — it falls back to a thread — so these are explanations rather than
+ * errors, and each one names the thing a person would have to change.
+ *
+ * Codes are from `agents.conversations.create`; `undefined` covers a transport
+ * failure that never reached Slack.
+ */
+export function codeChannelRefusal(code: string | undefined, needed?: string): string {
+  switch (code) {
+    case "feature_disabled":
+      return "this app isn't authorized to create code channels — Slack Code has to be enabled for the workspace and for the installing user";
+    case "missing_scope":
+      return `the Slack app is missing the ${needed ?? "code_channels:manage"} scope; add it and reinstall`;
+    case "not_allowed_token_type":
+      return "code channels can only be created with a bot token";
+    case "restricted_action":
+    case "no_permission":
+    case "access_denied":
+      return "the workspace doesn't allow this app to create that kind of channel";
+    case "channel_not_viewable":
+      return "a channel already exists for this ticket but this app can't see it — someone has to invite the bot back to it";
+    case "invite_failed":
+    case "open_failed":
+      return "Slack created the channel but couldn't finish setting it up; opening a session for the same ticket again will return that channel rather than a second one";
+    case "ratelimited":
+      return "Slack rate-limited the create call";
+    case undefined:
+      return "the create call didn't reach Slack";
+    default:
+      return `Slack refused it with \`${code}\``;
+  }
+}
