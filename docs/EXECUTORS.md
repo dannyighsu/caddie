@@ -196,6 +196,54 @@ workspace) before the next run resumes. The same Claude conversation continues;
 what does not survive is a frozen process, which is why a coding run pushes WIP
 to its branch. Container snapshots are deliberately not load-bearing.
 
+### A turn does not end until its work is on the remote
+
+Transcript continuity *without* filesystem continuity is worse than no
+continuity, because the agent remembers editing a tree that no longer exists and
+acts on the memory. So the branch is the session's real state, and it is
+enforced rather than merely instructed. The `cloud-coding-session` skill tells
+the agent to push before its final message; `harness/src/executor/worktree.ts`
+is what happens when it doesn't.
+
+After **every** turn in a container — including one whose run threw, which is
+the case most likely to leave an unpushed tree — the runner commits anything
+uncommitted, pushes anything unpushed, and appends a line to the turn's answer
+saying it had to. A healthy turn is silent: the agent pushed, said so, and a
+second voice confirming it is noise.
+
+What it will not do:
+
+- **Refuse the turn.** That was the open question on the issue, and the answer
+  is no. A turn is one process, already finished by the time this runs; refusing
+  would discard a completed answer *and* still lose the code. Only a push
+  prevents the loss being defended against.
+- **Push to the default branch.** Work left dirty on `main` is a session that
+  skipped `git checkout -b`. It goes to `wip/<lane>` instead — named for the
+  lane, so a second rescue in the same session fast-forwards the branch the
+  first one made. Nothing lands where people pull from, and nothing is lost.
+- **Rewrite anything.** No amend, no force, no rebase. A rejected push is
+  reported, not retried harder.
+
+The runner also runs `gh auth setup-git` before the turn, because `GH_TOKEN` in
+the environment authenticates `gh` but not `git`, and a push with no credential
+helper fails on a prompt nobody can answer.
+
+### A container has no durable memory
+
+The config journal (`harness/src/agent/config-journal.ts`) protects the
+orchestrator's `config/` from being clobbered out of band. A container has
+nothing to protect: `/workspace` is seeded from the image and discarded. The
+launcher is told so by `LauncherConfig.ephemeralWorkspace`, which the runner
+sets, and the journal is then off entirely — no snapshots, no drift check.
+
+That is a correctness requirement, not a saving. The image carries
+`harness/agent/` whole, so without it a container compared the seed config it
+had just bootstrapped against the *install's* accumulated snapshot history and
+reported every real standing instruction as deleted out of band. The first cloud
+run did exactly that. `.dockerignore` now also keeps `config-history/` out of
+the image, since the install's memory has no business travelling to a container
+either way.
+
 ### Live sessions are persistent-only
 
 A live session ([SESSIONS.md](SESSIONS.md)) is an agent process held open

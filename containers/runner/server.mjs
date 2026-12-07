@@ -56,6 +56,12 @@ const launcher = createLauncher(
     // The roster is private to the orchestrator and travels with the run
     // context, not with the image: a container gets no team directory.
     team: () => [],
+    // Nor does it get durable memory. `/workspace` is seeded from the image and
+    // dies with the instance, so there is nothing for the config journal to
+    // protect — and leaving it on makes every cloud run open by reporting the
+    // install's real standing instructions as deleted. See
+    // `LauncherConfig.ephemeralWorkspace`.
+    ephemeralWorkspace: true,
   }
 );
 

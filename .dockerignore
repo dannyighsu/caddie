@@ -3,6 +3,11 @@
 **/.env
 **/.env.*
 harness/credentials/
+# Durable memory and its backups belong to the orchestrator. A container seeds
+# its workspace from harness/agent/config/ (generic templates) and never needs
+# the install's accumulated history — carrying it in only means the journal's
+# drift check comparing seeds against real standing instructions.
+harness/agent/config-history/
 harness/.browser-profile/
 harness/.agent-venv/
 **/node_modules/
