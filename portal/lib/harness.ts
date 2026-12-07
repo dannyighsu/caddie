@@ -11,6 +11,7 @@ import {
   createLauncher,
   createDispatcher,
   createRemoteDispatcher,
+  createMcpProxyHost,
   loadAgentSecrets,
   loadSecretPolicy,
   workspaceDir,
@@ -121,7 +122,9 @@ function ephemeralExecutor(): RunDispatcher | null {
     // The install's own secrets, filtered by harness/secrets.json. The portal's
     // settings-held capability values (artifacts, Linear) are deliberately not
     // included: they are host-only, and the capabilities that need them refuse
-    // ephemeral placement anyway.
+    // ephemeral placement anyway. Still true with the MCP proxy below: a
+    // proxied capability's token is used *here*, and what reaches the
+    // container is the tool result.
     //
     // The one value the portal adds is the model credential. A container has no
     // Claude login and no keychain, so the subscription travels as the
@@ -137,6 +140,27 @@ function ephemeralExecutor(): RunDispatcher | null {
         : {}),
     }),
     policy: secretPolicy,
+    // The orchestrator's own MCP servers, for a profile that declares
+    // `proxyCapabilities` (MAT-170). It is handed the same `${VAR}`
+    // substitutions the launcher uses — including `capabilityVars`, which is
+    // where the Linear app token actually lives — because the whole point is
+    // that a proxied server runs here, with this machine's credentials, while
+    // the container gets only the tools.
+    //
+    // Wiring it grants nothing: which servers a run may reach is read per run
+    // from the profile, and defaults to none.
+    mcpProxy: createMcpProxyHost({
+      agentDir,
+      capabilitiesDir: resolve(harnessRoot, "capabilities"),
+      provided: async () => ({
+        ...(await capabilityVars().catch((err) => {
+          console.warn("[McpProxy] Couldn't read capability settings:", err);
+          return {};
+        })),
+        HARNESS_ROOT: harnessRoot,
+        CADDIE_WORKSPACE: workspace,
+      }),
+    }),
   });
 }
 

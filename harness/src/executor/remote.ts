@@ -34,6 +34,14 @@
  *    `reply` is supplied *here*, from the orchestrator's own record, and never
  *    travels into the container. See ./control-broker.ts and MAT-161.
  *
+ * 6. **It proxies this machine's MCP servers.** The same poll carries a second
+ *    kind of call: `tools/list` and `tools/call` from the container's stub
+ *    server, resolved against the capability declarations *here* and executed
+ *    with the install's own credentials. Which servers a run may reach is its
+ *    profile's `proxyCapabilities` declaration, which defaults to none — so
+ *    this does nothing at all unless a profile asked for it. See ./mcp-proxy.ts
+ *    and MAT-170.
+ *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
  * thrown error: a cloud outage should fail one run the way any other run fails,
@@ -52,6 +60,12 @@ import {
   type RunStatus,
 } from "./protocol.js";
 import { executeControlCall, type BrokerScope } from "./control-broker.js";
+import {
+  executeProxyCall,
+  isMcpProxyAction,
+  type McpProxyHost,
+  type McpProxySession,
+} from "./mcp-proxy.js";
 import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 
@@ -101,6 +115,14 @@ export interface RemoteDispatcherConfig {
    * need for a broker. Defaults to the portal on this machine.
    */
   controlUrl?: string;
+  /**
+   * The orchestrator's own MCP servers, for runs whose profile declares it may
+   * proxy some of them (MAT-170). Omit on an install that proxies nothing, and
+   * every proxied call a container makes is refused — which is also what
+   * happens when it is present and the profile declares nothing. Default deny
+   * does not depend on this being wired. See ./mcp-proxy.ts.
+   */
+  mcpProxy?: McpProxyHost;
   /** The orchestrator's workspace, where transcripts are read and written. */
   workspace: string;
   /** Home directory holding `.claude/projects`. Defaults to the real one. */
@@ -221,6 +243,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     secrets,
     policy,
     perRunEnv,
+    mcpProxy,
     controlUrl = `${process.env.PORTAL_URL ?? "http://localhost:3000"}/api/control`,
     workspace,
     home,
@@ -313,6 +336,40 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
   }
 
   /**
+   * What this run may proxy, and the live session it proxies through.
+   *
+   * `granted` travels alongside `session` rather than being read off it,
+   * because the empty case has to be representable without a session existing:
+   * a run that proxies nothing gets `{ granted: [], session: null }`, and every
+   * proxied call it makes is refused.
+   */
+  interface ProxyGrant {
+    granted: string[];
+    session: McpProxySession | null;
+  }
+
+  const NO_PROXY: ProxyGrant = { granted: [], session: null };
+
+  /**
+   * Open the proxy for this run, or don't.
+   *
+   * Nothing is started for a profile that declares nothing — no client, no
+   * subprocess, no cost. The servers themselves connect lazily inside the
+   * session, on the first `tools/list`, which is what the stub asks for at
+   * container start.
+   */
+  async function openProxy(input: AgentInput): Promise<ProxyGrant> {
+    if (!mcpProxy) return NO_PROXY;
+    const granted = await mcpProxy.grantedFor(input);
+    if (granted.length === 0) return NO_PROXY;
+    console.log(
+      `[RemoteExecutor] Profile "${input.profile ?? "(base)"}" may proxy MCP ` +
+        `servers: ${granted.join(", ")}`
+    );
+    return { granted, session: mcpProxy.open(granted) };
+  }
+
+  /**
    * Execute the control calls one poll collected, and post the answers back.
    *
    * Sequentially, in the order the container queued them: two `reply` calls
@@ -328,7 +385,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     runId: string,
     lane: string,
     pending: ControlCall[],
-    scope: BrokerScope
+    scope: BrokerScope,
+    proxy: ProxyGrant
   ): Promise<void> {
     const results: ControlResult[] = [];
     for (const pendingCall of pending) {
@@ -336,8 +394,16 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
         `[RemoteExecutor] Brokering "${pendingCall.action}" for run ${runId} ` +
           `(call ${pendingCall.callId})`
       );
+      // Two destinations on one queue. A control action goes to the local
+      // control API through the broker's allowlist; an MCP proxy action never
+      // touches that API at all and is resolved against this machine's own
+      // mounted servers instead. The split is on the action name because the
+      // two authorize against different things — a verb allowlist, and a
+      // per-profile capability grant. See ./mcp-proxy.ts.
       results.push(
-        await executeControlCall(pendingCall, scope, { controlUrl, fetchImpl })
+        isMcpProxyAction(pendingCall.action)
+          ? await executeProxyCall(pendingCall, proxy.session, proxy.granted)
+          : await executeControlCall(pendingCall, scope, { controlUrl, fetchImpl })
       );
     }
     try {
@@ -439,6 +505,32 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     console.log(
       `[RemoteExecutor] Run ${runId} started on the ephemeral executor (lane "${lane}")`
     );
+
+    // Opened for the life of the run and closed in `finally`, because the
+    // servers it holds are child processes on this machine: a run that ends
+    // without closing them leaks a `bunx mcp-remote` per cloud turn.
+    const proxy = await openProxy(input);
+    try {
+      return await poll(input, runId, lane, scope, proxy);
+    } finally {
+      await proxy.session?.close().catch((err) => {
+        console.warn(
+          `[RemoteExecutor] Couldn't close the MCP proxy for run ${runId}: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+      });
+    }
+  }
+
+  /** Poll one started run to completion. The body of `launch` after dispatch. */
+  async function poll(
+    input: AgentInput,
+    runId: string,
+    lane: string,
+    scope: BrokerScope,
+    proxy: ProxyGrant
+  ): Promise<AgentResult> {
     const deadline = Date.now() + runCeilingMs;
     while (Date.now() < deadline) {
       await sleep(pollIntervalMs);
@@ -469,7 +561,9 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
 
       // Before the done check: a run can queue a call and then finish, and the
       // tool waiting on it should get an answer either way.
-      if (status.pending?.length) await brokerCalls(runId, lane, status.pending, scope);
+      if (status.pending?.length) {
+        await brokerCalls(runId, lane, status.pending, scope, proxy);
+      }
 
       if (status.status !== "done") continue;
 

@@ -1,0 +1,13 @@
+{
+  "name": "mcp-proxy",
+  "description": "Forwards tools/list and tools/call to the MCP servers mounted on the orchestrator, over the run's own poll — so a cloud run gets the real Linear (or Notion, or calendar) tools backed by a token that never leaves that machine. Mounted automatically, and only, when the run's profile declares `proxyCapabilities`; which servers it may reach is that declaration, which defaults to none. Never add this by hand.",
+  "requirements": [
+    "brokered-mcp"
+  ],
+  "server": {
+    "command": "node",
+    "args": [
+      "${HARNESS_ROOT}/tools/mcp-proxy-mcp.mjs"
+    ]
+  }
+}
