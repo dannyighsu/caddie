@@ -10,12 +10,16 @@
  * Linear marks a session unresponsive if nothing comes back within 10 seconds
  * of `created`, and a run takes longer than that to start, so an ephemeral
  * thought goes out first. The next activity replaces it.
+ *
+ * A session our own app actor created is dropped: see `isSelfCreated`. The
+ * trigger is meant to be a person asking from the Linear UI, and nothing else.
  */
 
 import { handleInboundMessage } from "./messaging";
 import { createAgentActivity, resolveLinearIdentity } from "./linear";
 import {
   inboundTextOf,
+  isSelfCreated,
   isStopSignal,
   promptContextOf,
   senderOf,
@@ -28,6 +32,14 @@ export async function handleLinearAgentSessionEvent(event: AgentSessionEvent): P
 
   if (event.action !== "created" && event.action !== "prompted") {
     console.log(`[Linear Handler] Ignoring agent session action "${event.action}" session=${sessionId}`);
+    return;
+  }
+
+  if (isSelfCreated(event)) {
+    // Our own write (a self-delegation) opened this. Running on it would be the
+    // app triggering itself; no activity goes back either, so the session is
+    // left as Linear made it.
+    console.log(`[Linear Handler] Ignoring self-created agent session session=${sessionId} issue=${issue?.identifier ?? "-"}`);
     return;
   }
 
