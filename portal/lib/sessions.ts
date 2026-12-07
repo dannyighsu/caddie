@@ -12,7 +12,18 @@
  * part that talks to Slack, the database and the launcher.
  */
 
-import { sendMessage, replyInThread, isSlackConfigured, getBotUserId } from "./slack";
+import {
+  sendMessage,
+  replyInThread,
+  isSlackConfigured,
+  getBotUserId,
+  createCodeChannel,
+  inviteToChannel,
+  archiveCodeChannel,
+  setCodeChannelStatus,
+  slackIdForMember,
+  isOriginRefusal,
+} from "./slack";
 import { createConversation, getConversationByExternalId, appendMessages, getSetting } from "./db";
 import { getAgentConfig } from "./harness";
 import { handleInboundMessage } from "./messaging";
@@ -23,7 +34,11 @@ import {
   sessionTitle,
   requiresMention,
   seedPost,
+  decideSessionRoute,
+  codeChannelSeedPost,
+  codeChannelRefusal,
 } from "./session-entry";
+import { codeChannelExternalId } from "./slack-inbound";
 
 export interface OpenSlackSessionInput {
   /** What the session is for. Becomes the seed post and the first turn's prompt. */
@@ -36,18 +51,41 @@ export interface OpenSlackSessionInput {
   title?: string;
   /** The team member the session's runs are attributed to. */
   portalOwner: UserId;
+  /**
+   * The ticket this session is for, e.g. `MAT-161`. Given one, the session gets
+   * its own Slack Code channel named for the ticket instead of a thread. Omitted,
+   * it is detected from the brief; see `decideSessionRoute`.
+   */
+  ticket?: string;
+  /** Force a code channel (true) or a thread (false), whatever the brief says. */
+  codeChannel?: boolean;
+  /**
+   * The message that asked for this session, when there is one. Linked as the
+   * new channel's origin, which is what gets its author invited and what lets
+   * the closing report be shared back there.
+   */
+  origin?: { channel: string; messageTs: string };
 }
 
 export type OpenSlackSessionResult =
   | {
       success: true;
+      /** `thread` in a conversation thread, `code-channel` in a channel of its own. */
+      kind: "thread" | "code-channel";
       conversationId: string;
       channel: string;
+      /** The seed post's timestamp. In a code channel the conversation is the channel, not this thread. */
       threadTs: string;
       externalId: string;
       profile: string;
       executor: string;
       requiresMention: boolean;
+      /** Code channel only: its display name, the ticket it is for, and who was invited. */
+      channelName?: string;
+      ticket?: string;
+      invited?: boolean;
+      /** Set when a code channel was wanted but couldn't be created, and why. */
+      fellBackToThread?: string;
     }
   | { success: false; error: string };
 
@@ -76,13 +114,45 @@ export async function openSlackSession(
   const check = resolveSessionProfile(agent, input.profile);
   if (!check.ok) return { success: false, error: check.error };
 
+  // A ticketed session gets a code channel of its own; everything else stays a
+  // thread. A code channel that can't be created is a reason to fall back, not
+  // to fail: the session still opens, in a thread, and says why.
+  const route = decideSessionRoute({
+    task: input.task,
+    title: input.title,
+    ticket: input.ticket,
+    codeChannel: input.codeChannel,
+  });
+  let fellBackToThread: string | undefined;
+  if (route.kind === "code-channel") {
+    const opened = await openCodeChannelSession({
+      input,
+      name: route.name,
+      ticket: route.ticket,
+      sessionId: route.sessionId,
+      profile: check.profile,
+      executor: check.executor,
+    });
+    if (opened.success) return opened;
+    fellBackToThread = opened.error;
+    console.warn(`[Sessions] No code channel for ${route.ticket ?? route.name}: ${opened.error}`);
+  }
+
+  // Only the thread route needs a channel to post into: a code channel is
+  // created, not chosen, so an install with no default channel can still open a
+  // ticketed session.
   let channel = input.channel;
   if (!channel) {
     const defaultChannel = await getSetting<{ channelId: string }>("default_slack_channel");
     channel = defaultChannel?.channelId;
   }
   if (!channel) {
-    return { success: false, error: "No Slack channel given and no default configured" };
+    return {
+      success: false,
+      error:
+        "No Slack channel given and no default configured" +
+        (fellBackToThread ? `, and no code channel either: ${fellBackToThread}` : ""),
+    };
   }
 
   const mustMention = requiresMention(channel);
@@ -155,6 +225,7 @@ export async function openSlackSession(
 
   return {
     success: true,
+    kind: "thread",
     conversationId: conversation.id,
     channel,
     threadTs,
@@ -162,5 +233,179 @@ export async function openSlackSession(
     profile: check.profile,
     executor: check.executor,
     requiresMention: mustMention,
+    ...(fellBackToThread && { fellBackToThread }),
   };
+}
+
+/**
+ * Open the session in a Slack Code channel of its own.
+ *
+ * The channel is a better home than a thread for work that has a ticket: Slack
+ * titles it after the ticket, shows the agent's session status in it, takes
+ * every message in it as a turn with no @mention, and gives the person a stop
+ * button. The portal already handles all of that for a channel *Slack* opens
+ * (see ./slack-handler) — the only new thing here is opening one ourselves and
+ * pinning its conversation to the session's profile before the first turn, as
+ * the thread path does.
+ *
+ * Failure returns a reason rather than throwing: the caller falls back to a
+ * thread, which is worse but still a working session.
+ */
+async function openCodeChannelSession(opts: {
+  input: OpenSlackSessionInput;
+  name: string;
+  ticket?: string;
+  sessionId?: string;
+  profile: string;
+  executor: string;
+}): Promise<OpenSlackSessionResult> {
+  const { input, name, ticket, sessionId, profile, executor } = opts;
+
+  // The origin link is what gets the requester invited (Slack invites the origin
+  // message's author itself) and what lets the closing report be shared back on
+  // that message. Slack refuses some origins — an externally shared channel, for
+  // one — so a refusal that names the origin is retried without it.
+  let created = await createCodeChannel({ name, sessionId, origin: input.origin });
+  if (!created.ok && isOriginRefusal(created.code)) {
+    console.warn(`[Sessions] Origin link refused (${created.code}); creating "${name}" without one`);
+    created = await createCodeChannel({ name, sessionId });
+  }
+  if (!created.ok) {
+    return { success: false, error: codeChannelRefusal(created.code, created.needed) };
+  }
+  const channel = created.channelId;
+
+  // Slack invites the bot as part of creation, and the origin author if there
+  // was an origin. Neither covers the person this session is *for*, so invite
+  // them explicitly; `already_in_channel` comes back as success.
+  const memberSlackId = slackIdForMember(input.portalOwner);
+  const invite = memberSlackId ? await inviteToChannel(channel, [memberSlackId]) : { ok: false };
+  if (!invite.ok) {
+    console.warn(
+      `[Sessions] Could not add ${input.portalOwner} to ${channel}` +
+        (memberSlackId ? "" : " (no Slack id on the roster)"),
+    );
+  }
+
+  const body = codeChannelSeedPost({ task: input.task, profile, ticket });
+  let threadTs: string | undefined;
+  try {
+    threadTs = await sendMessage(channel, body);
+  } catch (err) {
+    // The commonest cause is the idempotency key returning a channel that has
+    // since been archived — `close_session` archived the last session for this
+    // ticket. Posting into it fails, so the session opens in a thread and says
+    // so; reopening the channel in Slack is what makes it usable again.
+    const code = (err as { data?: { error?: string } }).data?.error;
+    console.error(`[Sessions] Could not post into code channel ${channel}:`, code ?? err);
+    return {
+      success: false,
+      error:
+        code === "is_archived"
+          ? `a code channel for this ticket already exists but is archived (${channel}); reopen it in Slack to use it again`
+          : `Slack created the channel but refused the opening post with \`${code ?? "an unknown error"}\``,
+    };
+  }
+  if (!threadTs) {
+    return { success: false, error: "Slack created the channel but returned no timestamp for the opening post" };
+  }
+
+  // The channel *is* the conversation (codeChannelRoute), so register it under
+  // the channel's own key. Pinning the profile here is what makes every later
+  // message in the channel run the session's profile rather than
+  // SLACK_CODE_CHANNEL_PROFILE, which is the install's default for a channel
+  // Slack opened and knows nothing about this one.
+  const externalId = codeChannelExternalId(channel);
+  const existing = await getConversationByExternalId(externalId);
+  const conversation =
+    existing ?? (await createConversation(sessionTitle(name, input.title), externalId, profile));
+
+  await appendMessages(conversation.id, [
+    { role: "assistant", content: body, timestamp: new Date().toISOString() },
+  ]);
+
+  await setCodeChannelStatus(channel, "processing");
+
+  // The first turn, in the background, exactly as the thread path does it. The
+  // status goes back to `active` when it lands; inbound turns do their own
+  // bookkeeping in ./slack-handler.
+  void handleInboundMessage({
+    text: input.task,
+    externalId,
+    traceName: "slack-session-open",
+    identity: portalIdentity(input.portalOwner),
+    traceMetadata: { channel, profile, ...(ticket && { ticket }) },
+    context: { originChannel: "slack" },
+    deliveryMode: "auto",
+    quiet: true,
+    replyFn: async (text) => {
+      // Top-level, as Slack's code channel guidance asks.
+      await sendMessage(channel, text);
+    },
+  })
+    .catch(async (err) => {
+      const error = err instanceof Error ? err.message : String(err);
+      console.error(`[Sessions] First turn failed for ${externalId}:`, error);
+      try {
+        await sendMessage(channel, `The session's first turn failed: ${error}`);
+      } catch {
+        // Best effort.
+      }
+    })
+    .finally(async () => {
+      await setCodeChannelStatus(channel, "active");
+    });
+
+  console.log(
+    `[Sessions] Opened ${profile} session in code channel ${channel} ("${name}") -> ${conversation.id}`,
+  );
+
+  return {
+    success: true,
+    kind: "code-channel",
+    conversationId: conversation.id,
+    channel,
+    threadTs,
+    externalId,
+    profile,
+    executor,
+    // Slack delivers every message in a code channel, mention or not.
+    requiresMention: false,
+    channelName: name,
+    ...(ticket && { ticket }),
+    invited: invite.ok,
+  };
+}
+
+/**
+ * Close a finished session's code channel: post the closing report, then
+ * archive, sharing that report back on the message the session was asked for.
+ *
+ * Slack never archives a code channel itself, so a finished one sits in
+ * everybody's sidebar until something does. Nothing detects "the PR merged" —
+ * so this is a deliberate call by whoever decides the work is done, not an
+ * automatic close.
+ *
+ * The conversation is left alone: the channel's history and the session's
+ * transcript both survive archiving, so a reopened channel resumes.
+ */
+export async function closeSlackSession(input: {
+  channel: string;
+  summary?: string;
+}): Promise<{ success: boolean; error?: string; summaryPosted?: boolean }> {
+  if (!isSlackConfigured()) return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+  let summaryTs: string | undefined;
+  if (input.summary?.trim()) {
+    summaryTs = await sendMessage(input.channel, input.summary);
+  }
+  const archived = await archiveCodeChannel(input.channel, summaryTs);
+  if (!archived.ok) {
+    return {
+      success: false,
+      error: `Slack refused the archive with \`${archived.code ?? "no code"}\``,
+      summaryPosted: !!summaryTs,
+    };
+  }
+  console.log(`[Sessions] Archived code channel ${input.channel}`);
+  return { success: true, summaryPosted: !!summaryTs };
 }

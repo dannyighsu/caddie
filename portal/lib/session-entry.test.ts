@@ -6,6 +6,12 @@ import {
   sessionTitle,
   requiresMention,
   seedPost,
+  detectTicket,
+  codeChannelName,
+  codeChannelSessionId,
+  decideSessionRoute,
+  codeChannelSeedPost,
+  codeChannelRefusal,
 } from "./session-entry.ts";
 
 const AGENT = {
@@ -115,5 +121,122 @@ describe("seedPost", () => {
   test("says the turn is already running — it is the session's acknowledgement", () => {
     const post = seedPost({ task: "t", profile: "coding", requiresMention: false });
     assert.match(post, /first turn/);
+  });
+});
+
+describe("detectTicket", () => {
+  test("finds a bare ticket key", () => {
+    assert.equal(detectTicket("MAT-161: broker the control API"), "MAT-161");
+    assert.equal(detectTicket("Finish the last bullet on mat-164"), undefined, "lower case is not a key");
+    assert.equal(detectTicket("Pick up MAT-164 where the PR left off"), "MAT-164");
+  });
+
+  test("a tracker URL wins over a bare key, since the link is unambiguous", () => {
+    const task = "See https://linear.app/matilda-ai/issue/MAT-161/broker-the-control-api — related to MAT-99";
+    assert.equal(detectTicket(task), "MAT-161");
+  });
+
+  test("ticket-shaped things that are never tickets are ignored", () => {
+    // Otherwise a brief that mentions an encoding opens a channel named for it.
+    assert.equal(detectTicket("Fix the UTF-8 handling in the importer"), undefined);
+    assert.equal(detectTicket("Swap the GPT-4 call for Claude"), undefined);
+    assert.equal(detectTicket("Patch CVE-2026-1234 in the lockfile"), undefined);
+  });
+
+  test("no key at all", () => {
+    assert.equal(detectTicket("Fix the flaky poller test"), undefined);
+  });
+});
+
+describe("decideSessionRoute", () => {
+  test("a ticket opens a code channel named for it", () => {
+    const route = decideSessionRoute({ task: "MAT-161: broker the control API to cloud runs" });
+    assert.equal(route.kind, "code-channel");
+    assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
+    assert.equal(
+      route.kind === "code-channel" && route.name,
+      "MAT-161: broker the control API to cloud runs",
+      "the key is not printed twice",
+    );
+  });
+
+  test("no ticket stays a thread — an ad-hoc fix shouldn't mint a channel", () => {
+    assert.deepEqual(decideSessionRoute({ task: "Fix the flaky poller test" }), { kind: "thread" });
+  });
+
+  test("an explicit ticket beats the brief's text, and is normalized", () => {
+    const route = decideSessionRoute({ task: "see MAT-99 for context", ticket: "mat-161" });
+    assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
+  });
+
+  test("the override works in both directions", () => {
+    assert.equal(decideSessionRoute({ task: "MAT-161: x", codeChannel: false }).kind, "thread");
+    const forced = decideSessionRoute({ task: "Fix the flaky poller test", codeChannel: true });
+    assert.equal(forced.kind, "code-channel");
+    assert.equal(forced.kind === "code-channel" && forced.ticket, undefined);
+    assert.equal(forced.kind === "code-channel" && forced.sessionId, undefined);
+  });
+
+  test("the session id is stable per ticket, so one ticket is one channel", () => {
+    const first = decideSessionRoute({ task: "MAT-161: first attempt" });
+    const second = decideSessionRoute({ task: "MAT-161: asked again hours later" });
+    assert.equal(
+      first.kind === "code-channel" && first.sessionId,
+      second.kind === "code-channel" && second.sessionId,
+    );
+    assert.equal(codeChannelSessionId("MAT-161"), "caddie-mat-161");
+  });
+});
+
+describe("codeChannelName", () => {
+  test("takes the first sentence of a long brief", () => {
+    const name = codeChannelName({
+      ticket: "MAT-161",
+      task: "Carry the branch name on the conversation record. The transcript holds it today, which is the problem.",
+    });
+    assert.equal(name, "MAT-161: Carry the branch name on the conversation record");
+  });
+
+  test("an explicit title wins over the task", () => {
+    const name = codeChannelName({ ticket: "MAT-161", task: "a long brief", title: "Broker the control API" });
+    assert.equal(name, "MAT-161: Broker the control API");
+  });
+
+  test("stays within a legible length, ticket included", () => {
+    const name = codeChannelName({ ticket: "MAT-161", task: "x".repeat(300) });
+    assert.ok(name.length <= 80, `${name.length} characters`);
+    assert.ok(name.startsWith("MAT-161: "));
+    assert.ok(name.endsWith("..."));
+  });
+
+  test("works with no ticket at all", () => {
+    assert.equal(codeChannelName({ task: "Fix the flaky poller test" }), "Fix the flaky poller test");
+  });
+});
+
+describe("codeChannelSeedPost", () => {
+  test("names the ticket and the profile, and says no mention is needed", () => {
+    const post = codeChannelSeedPost({ task: "Broker it", profile: "coding", ticket: "MAT-161" });
+    assert.match(post, /MAT-161/);
+    assert.match(post, /`coding`/);
+    assert.match(post, /no mention needed/);
+    assert.doesNotMatch(post, /mention me/);
+  });
+});
+
+describe("codeChannelRefusal", () => {
+  test("names what a person would have to change", () => {
+    assert.match(codeChannelRefusal("missing_scope", "channels:manage"), /channels:manage/);
+    assert.match(codeChannelRefusal("missing_scope", "channels:manage"), /reinstall/);
+    assert.match(codeChannelRefusal("feature_disabled"), /Slack Code/);
+  });
+
+  test("a partial create says a retry returns the same channel, not a second one", () => {
+    assert.match(codeChannelRefusal("invite_failed"), /same ticket again will return that channel/);
+  });
+
+  test("an unknown code is quoted rather than swallowed", () => {
+    assert.match(codeChannelRefusal("some_new_code"), /`some_new_code`/);
+    assert.match(codeChannelRefusal(undefined), /didn't reach Slack/);
   });
 });

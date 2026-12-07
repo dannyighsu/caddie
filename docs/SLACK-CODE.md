@@ -10,6 +10,7 @@ Slack's own documentation: <https://docs.slack.dev/ai/slack-code/>.
 ## Contents
 
 - [What Slack does](#what-slack-does)
+- [Opening one ourselves](#opening-one-ourselves)
 - [How Caddie handles it](#how-caddie-handles-it)
 - [The stop button](#the-stop-button)
 - [Setting up an existing install](#setting-up-an-existing-install)
@@ -24,6 +25,64 @@ that, every message in the channel reaches the app as a `message.session`
 event, whether or not it mentions the bot. Slack shows the agent's session
 state in the channel ("Working…", ready, and so on), and offers the person a
 stop button while it is working.
+
+## Opening one ourselves
+
+Slack isn't the only thing that can open a code channel: `open_session` opens
+one when the work has a **ticket**, through `agents.conversations.create`.
+
+| The brief | Where the session opens | Why |
+|---|---|---|
+| Names a ticket (`MAT-161`, or a tracker URL) | Its own code channel, named `MAT-161: <what the work is>` | Tracked work deserves a durable, findable home, and the ticket is a name to give it |
+| Names none | A thread, as before | A two-line fix shouldn't mint a channel — and shouldn't mint a ticket to get one |
+
+The ticket is detected from the brief (`detectTicket` in
+[portal/lib/session-entry.ts](../portal/lib/session-entry.ts)), or passed
+explicitly as `ticket`; `codeChannel` overrides the decision either way.
+Ticket-shaped strings that are never tickets (`UTF-8`, `GPT-4`, `CVE-2026-1234`)
+are ignored, because the alternative is a channel named after an encoding.
+
+Three properties of the create call are load-bearing:
+
+- **`session_id` is an idempotency key.** It is derived from the ticket, so
+  opening a session for `MAT-161` twice returns the same channel rather than a
+  second one. One ticket is one channel without us tracking it.
+- **`origin_channel_id` + `origin_message_ts` link the channel to the message
+  that asked for it.** Slack invites that message's author automatically, and an
+  origin link is also what lets the eventual archive share its summary back
+  there. Slack refuses some origins (an externally shared channel, for one), and
+  a refusal naming the origin is retried without it.
+- **The calling bot is the channel's agent**, invited as part of creation. So
+  everything below — detection, one conversation per channel, `auto` delivery,
+  session status, the stop button — applies unchanged to a channel we opened.
+
+Two things are ours rather than Slack's:
+
+- **The person has to be invited.** `agents.conversations.create` has no invite
+  argument, and the automatic invite only covers an origin message's author, so
+  the member the session was opened for is invited with
+  `conversations.invite` — which needs `channels:manage`. Without that scope the
+  channel exists and they cannot see it, which is worse than a thread, so the
+  tool result says so loudly.
+- **The profile is the session's, not the install's.** The conversation is
+  registered on `open_session`'s profile before the first turn, so
+  `SLACK_CODE_CHANNEL_PROFILE` applies only to channels *Slack* opened — those
+  carry no profile of their own.
+
+If the channel can't be created, the session still opens, **in a thread**, and
+says why (`codeChannelRefusal` maps Slack's error codes to the thing a person
+would have to change).
+
+### Closing one
+
+`close_session` posts a closing report and archives the channel
+(`agents.conversations.archive`), sharing that report back on the origin
+message. Slack never archives a code channel itself, so finished ones pile up
+until something does.
+
+It is a deliberate call, not automatic: nothing here observes a PR merging, and
+archiving a channel whose work is still going strands it. The history survives —
+an archived channel can be reopened and the session resumes.
 
 ## How Caddie handles it
 
@@ -170,7 +229,7 @@ existing app needs:
 
 | Where in the app settings | Add |
 |---|---|
-| OAuth & Permissions, bot scopes | `code_channels:manage`, `channels:history`, `groups:history` |
+| OAuth & Permissions, bot scopes | `code_channels:manage`, `channels:manage`, `channels:history`, `groups:history` |
 | Event Subscriptions, bot events | `message.session`, `agent_session_stopped` |
 | App features | Code channels enabled (`features.code_channels.enabled` in the manifest) |
 
@@ -190,8 +249,8 @@ Two limits on Slack's side:
 
 | Slack capability | API | Status |
 |---|---|---|
-| Caddie opening a code channel itself, e.g. from a mention elsewhere | `agents.conversations.create` | Not built. Needs a decision on what triggers it |
-| Archiving a finished channel | `agents.conversations.archive` | Not built. Slack does not archive code channels automatically, so they accumulate until someone archives them by hand |
+| Caddie opening a code channel itself | `agents.conversations.create` | Built — a session whose brief names a ticket. See [Opening one ourselves](#opening-one-ourselves) |
+| Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately. Nothing detects a PR merging, so no channel archives itself |
 | Context bar, including PR status | `setProperties` | Not built |
 | Tabs | `setView` | Not built |
 | `suspended` status (waiting on the person) | `agents.sessions.setStatus` | Not used. Caddie sets only `processing` and `active` |

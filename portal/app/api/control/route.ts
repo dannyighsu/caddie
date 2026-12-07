@@ -52,7 +52,7 @@ import { purgeContent } from "@/lib/purge";
 import type { PurgeReason } from "@/lib/db";
 import { rebuildIndex, ragEnabled } from "@/lib/workspace-index";
 import { getTeamRoster } from "@/lib/team";
-import { openSlackSession } from "@/lib/sessions";
+import { openSlackSession, closeSlackSession } from "@/lib/sessions";
 
 interface ControlRequest {
   action:
@@ -65,6 +65,7 @@ interface ControlRequest {
     | "trigger"
     | "list_slack_channels"
     | "open_session"
+    | "close_session"
     | "purge"
     | "rag_rebuild";
 
@@ -153,6 +154,23 @@ interface ControlRequest {
   task?: string;
   /** Conversation title; defaults to a summary of the task. */
   title?: string;
+  /**
+   * The ticket the session is for, e.g. `MAT-161`. With one, the session opens
+   * in a Slack Code channel named for the ticket instead of a thread; without
+   * one it is detected from `task`. See lib/session-entry.
+   */
+  ticket?: string;
+  /** Force a code channel (true) or a thread (false), whatever the brief says. */
+  codeChannel?: boolean;
+  /** The message that asked for the session: linked as the channel's origin. */
+  originMessageTs?: string;
+
+  // --- close_session fields ---
+  /**
+   * Closing report posted before the channel is archived, and shared back on
+   * the channel's origin message. Uses `slackChannel` for which channel.
+   */
+  summary?: string;
 
   // --- scheduling ---
   scheduledFor?: string;    // ISO timestamp for one-shot deferred execution
@@ -247,6 +265,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executeListSlackChannels(req);
     case "open_session":
       return executeOpenSession(req, portalOwner);
+    case "close_session":
+      return executeCloseSession(req);
     case "purge":
       return executePurge(req);
     case "rag_rebuild":
@@ -492,6 +512,30 @@ async function executeOpenSession(
     channel: req.slackChannel,
     title: req.title,
     portalOwner,
+    ...(req.ticket && { ticket: req.ticket }),
+    ...(req.codeChannel !== undefined && { codeChannel: req.codeChannel }),
+    ...(req.slackChannel && req.originMessageTs && {
+      origin: { channel: req.slackChannel, messageTs: req.originMessageTs },
+    }),
+  });
+  return result as unknown as Record<string, unknown>;
+}
+
+/**
+ * Archive a finished session's code channel, with its closing report as the
+ * summary shared back where the session was asked for.
+ *
+ * Deliberately a decision someone makes rather than something that happens: a
+ * merged PR isn't observed here, and archiving a channel whose work isn't
+ * actually finished is the kind of tidy-up that loses a thread of work.
+ */
+async function executeCloseSession(req: ControlRequest): Promise<Record<string, unknown>> {
+  if (!req.slackChannel) {
+    return { success: false, error: "A Slack channel id is required: it is the session's channel." };
+  }
+  const result = await closeSlackSession({
+    channel: req.slackChannel,
+    ...(req.summary && { summary: req.summary }),
   });
   return result as unknown as Record<string, unknown>;
 }

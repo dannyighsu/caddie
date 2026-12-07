@@ -30,10 +30,13 @@ mode and executor — is a security boundary, not an optimization. See
 [docs/SESSIONS.md](docs/SESSIONS.md).
 
 A coding session **begins** as its own conversation rather than an existing
-thread being switched onto another executor: `open_session` posts a seed message
-into a channel and registers that thread on the session's profile before anyone
-replies, so one thread is one conversation is one container lane is one branch.
-Pinned at birth, never migrated.
+thread being switched onto another executor: `open_session` posts a seed message,
+registers that conversation on the session's profile before anyone replies, and
+only then runs the first turn — so one session is one conversation is one
+container lane is one branch. Pinned at birth, never migrated. Work that names a
+**ticket** gets its own Slack Code channel titled after it (no @mention needed,
+session status shown, `close_session` archives it when it is done); work that
+doesn't gets a thread. See [docs/SLACK-CODE.md](docs/SLACK-CODE.md).
 
 A conversation is also **pinned** to the executor its first run landed on, and
 to one container lane when that is `ephemeral`: its turns reach the same
