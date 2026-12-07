@@ -55,6 +55,7 @@ import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
+import { writeSeededGitExclude } from "./seeded-paths.js";
 
 export interface RunnerConfig {
   /** The launcher, built for this container's agent dir and workspace. */
@@ -209,6 +210,12 @@ export function createRunner(config: RunnerConfig) {
       if (controlUrl) process.env.CADDIE_CONTROL_URL = controlUrl;
       // After materializeEnv, which is what puts GH_TOKEN in `process.env`.
       await setupGitCredential();
+      // Keep the agent's seeded home out of the checkout's `git status`, so the
+      // session's own `git add -A` is as safe as the runner's. A no-op when the
+      // workspace isn't a repo, which is every run that isn't a coding session.
+      // The turn that *clones* does it itself (`cloud-coding-session`), because
+      // the clone happens after this point; this covers every turn after it.
+      await writeSeededGitExclude(workspace);
       if (request.transcript) {
         const path = await restoreSession(request.transcript, { workspace, home });
         console.log(`[Runner] Restored session ${request.transcript.sessionId} to ${path}`);

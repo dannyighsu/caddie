@@ -6,10 +6,11 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
+import { SEEDED_PATHS, isSeededPath, writeSeededGitExclude } from "./seeded-paths.js";
 
 let root: string;
 let remote: string;
@@ -219,5 +220,231 @@ describe("secureWorkTree", () => {
     expect(work.kind).toBe("secured");
     expect(work.branch).toBe("wip/slack-C123-thread-99");
     expect(remoteBranches()).toContain("wip/slack-C123-thread-99");
+  });
+});
+
+/**
+ * In a container the workspace root is both the checkout and the place the
+ * launcher seeds the agent's home into, so what the rescue path stages has to
+ * be narrowed to the repo's own files (MAT-164, seeded-paths.ts).
+ */
+describe("secureWorkTree: the agent's seeded home", () => {
+  /** Everything a launcher + a run leaves at the workspace root. */
+  function seedAgentHome(): void {
+    mkdirSync(join(ws, ".claude", "skills", "cloud-coding-session"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "settings.json"), "{}");
+    writeFileSync(join(ws, ".claude", "skills", "cloud-coding-session", "SKILL.md"), "x");
+    mkdirSync(join(ws, "config", "team"), { recursive: true });
+    writeFileSync(join(ws, "config", "preferences.md"), "the install's standing instructions");
+    writeFileSync(join(ws, "config", "team", "danny.md"), "a real person's profile");
+    mkdirSync(join(ws, "runs", "2026-12", "7_monday", "artifacts"), { recursive: true });
+    writeFileSync(join(ws, "runs", "2026-12", "7_monday", "run.jsonl"), "{}");
+    mkdirSync(join(ws, "mounts", "some-repo"), { recursive: true });
+    writeFileSync(join(ws, "mounts", "some-repo", "file.txt"), "another repo entirely");
+    mkdirSync(join(ws, "conversations", "slack"), { recursive: true });
+    writeFileSync(join(ws, "conversations", "slack", "1.md"), "private message history");
+    mkdirSync(join(ws, "jobs"), { recursive: true });
+    writeFileSync(join(ws, "jobs", "morning.md"), "a job procedure");
+    mkdirSync(join(ws, "state"), { recursive: true });
+    writeFileSync(join(ws, "state", "morning.md"), "steering notes");
+    mkdirSync(join(ws, ".rag", "db"), { recursive: true });
+    writeFileSync(join(ws, ".rag", "manifest.json"), "{}");
+    writeFileSync(join(ws, ".env"), "SECRET=very");
+    writeFileSync(join(ws, ".env.local"), "SECRET=also");
+  }
+
+  /** Paths in the tree the remote now has for `branch`. */
+  function remoteFiles(branch: string): string[] {
+    return git(remote, "ls-tree", "-r", "--name-only", branch).split("\n").filter(Boolean).sort();
+  }
+
+  it("keeps the seeded home out of the commit it rescues", async () => {
+    git(ws, "checkout", "-q", "-b", "task");
+    seedAgentHome();
+    write("src.ts", "the work the turn actually did");
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    expect(work).toMatchObject({ kind: "secured", branch: "task", committed: true });
+    // The repo's own files, and nothing of the install's.
+    expect(remoteFiles("task")).toEqual(["README", "src.ts"]);
+  });
+
+  it("reports clean when the only thing the turn dirtied was its own home", async () => {
+    git(ws, "checkout", "-q", "-b", "task");
+    git(ws, "push", "-q", "-u", "origin", "task");
+    seedAgentHome();
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    // Nothing of the repo's changed, so there is nothing to say and nothing to
+    // push — rather than an empty commit, or a "the runner had to step in" note
+    // on a turn that did nothing wrong.
+    expect(work.kind).toBe("clean");
+    expect(describeSecuredWork(work)).toBe("");
+    expect(remoteFiles("task")).toEqual(["README"]);
+  });
+
+  it("does not rescue the seeded home onto wip/ either", async () => {
+    seedAgentHome();
+    write("on-main.txt", "dirty on main");
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    expect(work).toMatchObject({ kind: "secured", branch: "wip/lane-1" });
+    expect(remoteFiles("wip/lane-1")).toEqual(["README", "on-main.txt"]);
+  });
+
+  it("still commits changes to a path the repo itself tracks", async () => {
+    // A repo with a `config/` and a `.claude/` of its own. The exclusions are
+    // for untracked seeded copies; a tracked path is the repo's business and
+    // its edits must survive — which is why staging is `add -u` and then `add`,
+    // not one `add -A` with exclusions.
+    mkdirSync(join(ws, "config"), { recursive: true });
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    writeFileSync(join(ws, "config", "app.yml"), "theirs: 1");
+    writeFileSync(join(ws, ".claude", "settings.json"), '{"theirs":1}');
+    git(ws, "add", "config/app.yml", ".claude/settings.json");
+    git(ws, "commit", "-q", "-m", "the repo's own config");
+    git(ws, "push", "-q", "origin", "main");
+    git(ws, "checkout", "-q", "-b", "task");
+
+    writeFileSync(join(ws, "config", "app.yml"), "theirs: 2");
+    writeFileSync(join(ws, ".claude", "settings.json"), '{"theirs":2}');
+    // …and the install's own seeded files land in the same directories.
+    writeFileSync(join(ws, "config", "preferences.md"), "the install's, not theirs");
+    mkdirSync(join(ws, ".claude", "skills"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "skills", "x.md"), "seeded");
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    expect(work).toMatchObject({ kind: "secured", committed: true });
+    expect(git(remote, "show", "task:config/app.yml")).toBe("theirs: 2");
+    expect(git(remote, "show", "task:.claude/settings.json")).toBe('{"theirs":2}');
+    expect(remoteFiles("task")).toEqual([".claude/settings.json", "README", "config/app.yml"]);
+  });
+
+  it("commits a deletion the turn made", async () => {
+    git(ws, "checkout", "-q", "-b", "task");
+    seedAgentHome();
+    rmSync(join(ws, "README"));
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    expect(work).toMatchObject({ kind: "secured", committed: true });
+    expect(remoteFiles("task")).toEqual([]);
+  });
+});
+
+describe("isSeededPath", () => {
+  it("catches the agent's home at the workspace root", () => {
+    for (const rel of [
+      "config/preferences.md",
+      "config/team/danny.md",
+      ".claude/settings.json",
+      ".claude/skills/x/SKILL.md",
+      "mounts/some-repo/file.txt",
+      "runs/2026-12/7_monday/run.jsonl",
+      "conversations/slack/1.md",
+      "jobs/morning.md",
+      "state/morning.md",
+      ".rag/manifest.json",
+      ".env",
+      ".env.local",
+    ]) {
+      expect(isSeededPath(rel), rel).toBe(true);
+    }
+  });
+
+  it("matches the first segment only, so the repo's own nesting is safe", () => {
+    // `harness/agent/config` is a real tracked path in this very repo, and a
+    // gitignore-style bare `config` would have swallowed it.
+    for (const rel of [
+      "harness/agent/config/preferences.md",
+      "portal/config/next.ts",
+      "src/state/store.ts",
+      "docs/runs.md",
+      "app/.env.d.ts",
+      "configuration.yml",
+      "runs.txt",
+    ]) {
+      expect(isSeededPath(rel), rel).toBe(false);
+    }
+  });
+
+  it("leaves `artifacts/` alone — that one is caddie's own tracked directory", () => {
+    expect(SEEDED_PATHS).not.toContain("artifacts");
+    expect(isSeededPath("artifacts/wrangler.toml")).toBe(false);
+  });
+});
+
+describe("writeSeededGitExclude", () => {
+  function excludeFile(): string {
+    return readFileSync(join(ws, ".git", "info", "exclude"), "utf-8");
+  }
+
+  it("makes the agent's own `git status` clean", async () => {
+    mkdirSync(join(ws, "config"), { recursive: true });
+    writeFileSync(join(ws, "config", "preferences.md"), "the install's");
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "settings.json"), "{}");
+    writeFileSync(join(ws, ".env"), "SECRET=very");
+    expect(git(ws, "status", "--porcelain")).not.toBe("");
+
+    expect(await writeSeededGitExclude(ws)).toBe(true);
+
+    // Which is the point: the *agent's* `git add -A` is now as safe as the
+    // runner's, and nothing of the install's shows up in its diff.
+    expect(git(ws, "status", "--porcelain")).toBe("");
+  });
+
+  it("anchors every pattern at the repo root", async () => {
+    await writeSeededGitExclude(ws);
+    for (const line of excludeFile().split("\n")) {
+      if (!line || line.startsWith("#")) continue;
+      expect(line.startsWith("/"), line).toBe(true);
+    }
+  });
+
+  it("is idempotent, and keeps whatever was already there", async () => {
+    mkdirSync(join(ws, ".git", "info"), { recursive: true });
+    writeFileSync(join(ws, ".git", "info", "exclude"), "# theirs\nscratch/\n");
+
+    await writeSeededGitExclude(ws);
+    const once = excludeFile();
+    await writeSeededGitExclude(ws);
+    await writeSeededGitExclude(ws);
+
+    expect(excludeFile()).toBe(once);
+    expect(once).toContain("scratch/");
+    expect(once.match(/\/config\//g)).toHaveLength(1);
+  });
+
+  it("rewrites its own block rather than stacking a second one", async () => {
+    await writeSeededGitExclude(ws);
+    writeFileSync(
+      join(ws, ".git", "info", "exclude"),
+      excludeFile().replace("/config/", "/stale-name/")
+    );
+
+    await writeSeededGitExclude(ws);
+
+    expect(excludeFile()).toContain("/config/");
+    expect(excludeFile()).not.toContain("/stale-name/");
+  });
+
+  it("never writes a .gitignore into the repo under work", async () => {
+    await writeSeededGitExclude(ws);
+    expect(existsSync(join(ws, ".gitignore"))).toBe(false);
+    expect(git(ws, "status", "--porcelain")).toBe("");
+  });
+
+  it("is a no-op, not an error, when the workspace isn't a repo", async () => {
+    const plain = mkdtempSync(join(tmpdir(), "not-a-repo-"));
+    try {
+      expect(await writeSeededGitExclude(plain)).toBe(false);
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
   });
 });
