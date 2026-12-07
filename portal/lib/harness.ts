@@ -135,16 +135,23 @@ function ephemeralExecutor(): RunDispatcher | null {
   });
 }
 
-let secretPolicy = { exportable: {}, conflicts: {}, harnessProvided: [] } as Awaited<
-  ReturnType<typeof loadSecretPolicy>
->;
+let secretPolicyOnce: ReturnType<typeof loadSecretPolicy> | null = null;
 
 /**
- * Read the export policy once at boot. Deny-all until it loads, which is the
- * right way round: the window costs a cloud run a clear failure, not a leak.
+ * The export policy, read once and reused.
+ *
+ * Read on the first cloud run rather than at boot. The file is committed and
+ * changes with a deploy, so once is enough — but it has to be *asked for* by
+ * the code that needs it. The previous shape was a module-level snapshot that
+ * a boot step filled in, and nothing ever called that step: the dispatcher
+ * held a deny-all policy for the life of the process, every secret was
+ * withheld, and a cloud run reached the container with no model credential and
+ * died inside the agent with "Not logged in". A missing initializer should not
+ * be able to look like a policy decision.
  */
-export async function initSecretPolicy(): Promise<void> {
-  secretPolicy = await loadSecretPolicy(harnessRoot);
+function secretPolicy(): ReturnType<typeof loadSecretPolicy> {
+  secretPolicyOnce ??= loadSecretPolicy(harnessRoot);
+  return secretPolicyOnce;
 }
 
 function getRawLauncher(): RunDispatcher {

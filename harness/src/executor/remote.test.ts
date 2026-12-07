@@ -64,7 +64,7 @@ function dispatcher(
     endpoint: "https://runner.test/",
     token: "tok",
     secrets: async () => secrets,
-    policy,
+    policy: async () => policy,
     workspace: ORCHESTRATOR,
     home,
     pollIntervalMs: 0,
@@ -97,8 +97,8 @@ describe("createRemoteDispatcher", () => {
       endpoint: "https://runner.test",
       token: "tok",
       secrets: async () => ({}),
-      policy,
-      perRunEnv: async () => ({ GH_TOKEN: "ghs-scoped" }),
+      policy: async () => policy,
+      perRunEnv: async () => ({ ANTHROPIC_API_KEY: "sk-brokered", GH_TOKEN: "ghs-scoped" }),
       workspace: ORCHESTRATOR,
       home,
       pollIntervalMs: 0,
@@ -106,7 +106,10 @@ describe("createRemoteDispatcher", () => {
       sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
     }).launch(input);
 
-    expect(svc.sent[0].env).toEqual({ GH_TOKEN: "ghs-scoped" });
+    expect(svc.sent[0].env).toEqual({
+      ANTHROPIC_API_KEY: "sk-brokered",
+      GH_TOKEN: "ghs-scoped",
+    });
   });
 
   it("carries the session transcript out when resuming", async () => {
@@ -266,8 +269,8 @@ describe("createRemoteDispatcher", () => {
     const result = await createRemoteDispatcher({
       endpoint: "https://runner.test",
       token: "tok",
-      secrets: async () => ({}),
-      policy,
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
       workspace: ORCHESTRATOR,
       home,
       pollIntervalMs: 1,
@@ -277,6 +280,67 @@ describe("createRemoteDispatcher", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("did not finish");
+  });
+
+  it("refuses before dispatch when the policy withheld the model credential", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    const result = await createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      // The deny-all policy a missing initializer used to produce.
+      policy: async () => ({ exportable: {}, conflicts: {}, harnessProvided: [] }),
+      workspace: ORCHESTRATOR,
+      home,
+      pollIntervalMs: 0,
+      fetchImpl: svc.fetchImpl,
+    }).launch(input);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("ANTHROPIC_API_KEY");
+    expect(result.error).toContain("export policy");
+    // Nothing was posted: the run would only have failed inside the container.
+    expect(svc.sent).toHaveLength(0);
+  });
+
+  it("refuses before dispatch when the install has no model credential at all", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    const result = await createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ NOTION_INTERNAL_TOKEN: "ntn-x" }),
+      policy: async () => policy,
+      workspace: ORCHESTRATOR,
+      home,
+      pollIntervalMs: 0,
+      fetchImpl: svc.fetchImpl,
+    }).launch(input);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(svc.sent).toHaveLength(0);
+  });
+
+  it("reads the policy per run rather than once at construction", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    let reads = 0;
+    const d = createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => {
+        reads++;
+        return policy;
+      },
+      workspace: ORCHESTRATOR,
+      home,
+      pollIntervalMs: 0,
+      fetchImpl: svc.fetchImpl,
+      sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+    });
+    expect(reads).toBe(0);
+    await d.launch(input);
+    expect(reads).toBe(1);
   });
 });
 
