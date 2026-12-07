@@ -213,6 +213,23 @@ export interface AgentInput {
    */
   lane?: string;
   /**
+   * The git branch this coding session's work lives on, as the conversation's
+   * record of it rather than as the agent's recollection.
+   *
+   * A container's disk does not survive a sleep but its transcript does, so a
+   * resumed turn has an agent that remembers a working tree that is gone. The
+   * recovery is to re-clone and check this branch out — which only works if the
+   * turn is *told* the name. Carried into the run context (`Session branch:`),
+   * and sent out on every later turn from whatever the previous turn reported
+   * in `AgentResult.branch`, so the name survives a container that slept and an
+   * agent that simply forgot.
+   *
+   * Omitted on the session's first turn, when there is no branch yet — the
+   * agent names it, and the result carries it home. See MAT-164 and
+   * ../executor/worktree.ts.
+   */
+  branch?: string;
+  /**
    * Origin identity for this run — trust tier, sender, and origin channel,
    * bundled so they always travel together. Required: every entry point must
    * state who is driving the run and at what trust.
@@ -280,4 +297,19 @@ export interface AgentResult {
    * ledger can tell a cloud run from a local one.
    */
   executor?: ExecutorClass;
+  /**
+   * The branch this run's work ended up on, read from the work tree itself at
+   * the end of the turn — not from what the agent said it did.
+   *
+   * This is the write-back half of `AgentInput.branch`: the caller persists it
+   * on the conversation, and the next turn is handed it. Because it is observed
+   * rather than reported, a turn that created the branch or switched to another
+   * one updates the record without the orchestrator having to guess, and a turn
+   * whose work had to be rescued onto `wip/<lane>` points the next turn at
+   * where the code actually is.
+   *
+   * Absent for a run whose workspace is not a git checkout — which is most
+   * cloud runs — and for a run that never reached a container at all.
+   */
+  branch?: string;
 }

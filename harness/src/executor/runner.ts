@@ -22,7 +22,10 @@
  *   5. Get the turn's work onto a remote branch, whether or not the agent
  *      remembered to — see worktree.ts and MAT-164. The disk dies with the
  *      instance; the branch is the only state that survives.
- *   6. Export the transcript so the result can carry it home.
+ *   6. Report the branch that work is on, so the conversation can hold the
+ *      name and hand it back on the next turn — the agent remembering it is
+ *      exactly what must not be depended on.
+ *   7. Export the transcript so the result can carry it home.
  *
  * Runs are tracked in memory by `runId` because the container is the thing that
  * holds them: it stays awake between turns (its inactivity timeout), and if it
@@ -190,6 +193,15 @@ export function createRunner(config: RunnerConfig) {
       console.log(`[Runner] ${secured.kind}: ${note.replace(/\s+/g, " ")}`);
       result = { ...result, rawText: `${result.rawText}\n\n${note}`.trim() };
     }
+
+    // Carry the branch home so the conversation can hold it and the next turn
+    // can be handed it instead of recalling it (MAT-164, `AgentResult.branch`).
+    // Taken from `secureWorkTree`, which read it off the work tree — so what
+    // travels is where the code *is*, including when the turn created the
+    // branch, switched to another one, or had its work rescued onto
+    // `wip/<lane>`. A run with no repo in its workspace reports none, which is
+    // what keeps most cloud runs from recording a branch they never had.
+    if (secured.branch) result = { ...result, branch: secured.branch };
 
     // Export even on failure. A run that errored mid-conversation is one the
     // person may still reply to, and it's the one whose transcript a human most

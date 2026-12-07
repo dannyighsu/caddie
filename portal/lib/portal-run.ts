@@ -15,6 +15,7 @@ import {
   appendMessages,
   updateSessionId,
   updateConversationExecutor,
+  updateConversationBranch,
   type Message,
 } from "./db";
 import { currentTimePST } from "./helpers";
@@ -108,6 +109,10 @@ export async function runPortalAgent(
       // instance, with the clone and the branch they left there. Ignored on
       // the persistent executor.
       lane: conversation.id,
+      // Where this session's work is, from the conversation rather than from
+      // the agent's recollection of it. The container's disk may be gone; this
+      // is what a resumed turn recovers from. See MAT-164.
+      branch: conversation.branch ?? undefined,
       profile,
       identity: toRunIdentity(portalIdentity(input.portalOwner)),
       prompt: input.prompt,
@@ -140,6 +145,11 @@ export async function runPortalAgent(
     // the first run, and the thing later turns are pinned to.
     if (result.executor) {
       await updateConversationExecutor(conversation.id, result.executor);
+    }
+    // And the branch the run's work ended on, observed from its work tree, so
+    // the next turn is handed it instead of remembering it.
+    if (result.branch) {
+      await updateConversationBranch(conversation.id, result.branch);
     }
 
     await finishFromResult(runId, result);
