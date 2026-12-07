@@ -292,6 +292,7 @@ Telegram, see [TELEGRAM.md](TELEGRAM.md); it needs step 6 to be reachable. For
 Slack, run `make slack-app` to get a link that creates the app, then see the
 Slack section in [portal/README.md](../portal/README.md) for the rest; Slack
 uses an outbound socket and needs no public URL.
+Slack Code channels are covered in [SLACK-CODE.md](SLACK-CODE.md).
 
 ## 9. Optional: workspace search
 

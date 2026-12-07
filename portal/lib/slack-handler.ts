@@ -14,15 +14,67 @@
  * ./slack-attachments). One that was uploaded but couldn't be fetched is still
  * named in the prompt — an attachment the agent can't see at all is one it will
  * tell the sender never arrived.
+ *
+ * A Slack Code channel is handled differently in four ways, all because there
+ * the channel *is* the conversation (see codeChannelRoute):
+ *   - one conversation per channel, not per thread, so every message in it is a
+ *     turn of the same agent session;
+ *   - the answer is posted top-level, as Slack's lifecycle guidance asks, and
+ *     threaded only when the person threaded first;
+ *   - a new one starts on SLACK_CODE_CHANNEL_PROFILE, since opening a code
+ *     channel is itself the request for coding work;
+ *   - the session status Slack shows ("Working…") is moved by the turn, and the
+ *     stop button closes the session (handleSlackSessionStopped).
  */
 
-import { replyInThread, resolveSlackIdentity, updateMessage } from "./slack";
-import { handleInboundMessage } from "./messaging";
-import type { SlackMessageHandler } from "./slack";
+import {
+  isCodeChannel,
+  replyInThread,
+  resolveSlackIdentity,
+  sendMessage,
+  setCodeChannelStatus,
+  updateMessage,
+} from "./slack";
+import { handleInboundMessage, type InboundMessageParams } from "./messaging";
+import { closeSession } from "./live-sessions";
+import type { SlackMessageHandler, SlackSessionStoppedHandler } from "./slack";
 import { selectInboundSlackFiles, unretrievedNotice } from "./slack-files";
 import { collectThreadSlackFiles, downloadSlackFiles } from "./slack-attachments";
-import { createMessageClaims } from "./slack-inbound";
+import { codeChannelExternalId, codeChannelRoute, createMessageClaims } from "./slack-inbound";
 import { decideInteraction, type SlackInteractionPayload } from "./slack-interactions";
+
+/**
+ * The profile a new code channel conversation starts on. Unset means the
+ * install's default profile; `coding` is the shipped choice for an install with
+ * an ephemeral executor.
+ */
+function codeChannelProfile(): string | undefined {
+  return process.env.SLACK_CODE_CHANNEL_PROFILE?.trim() || undefined;
+}
+
+/**
+ * Bumped each time the person presses stop in a code channel. A turn records
+ * the value it started under; if it has moved by the time the turn ends, the
+ * turn was stopped, and nothing it produced — answer, error notice or status —
+ * is posted. A cloud run can't be killed from here, so this is also what keeps
+ * one that was stopped from answering anyway.
+ *
+ * Only channels with work in flight have an entry: a stop with nothing running
+ * has nothing to withhold, and the entry goes when the channel's last turn ends.
+ */
+const stopGenerations = new Map<string, number>();
+
+function stopGeneration(channel: string): number {
+  return stopGenerations.get(channel) ?? 0;
+}
+
+/**
+ * Messages being handled per code channel. The channel is marked ready only
+ * when the last one finishes: a steer settles with the turn it joined, but a
+ * cloud conversation runs each message as its own run, and the first of two to
+ * finish must not show the channel idle while the other is still working.
+ */
+const inFlight = new Map<string, number>();
 
 export const handleSlackMessage: SlackMessageHandler = async ({
   text,
@@ -31,8 +83,14 @@ export const handleSlackMessage: SlackMessageHandler = async ({
   threadTs,
   user,
   files,
+  codeChannel = false,
 }) => {
-  const conversationThreadTs = threadTs ?? ts;
+  const { externalId, conversationThreadTs, replyThreadTs } = codeChannelRoute(
+    channel,
+    ts,
+    threadTs,
+    codeChannel,
+  );
   const identity = resolveSlackIdentity(user);
   console.log(
     `[Slack Handler] Identity: kind=${identity.kind}` +
@@ -64,8 +122,7 @@ export const handleSlackMessage: SlackMessageHandler = async ({
     );
   }
 
-  const externalId = `slack:${channel}:${conversationThreadTs}`;
-  await handleInboundMessage({
+  const common = {
     text: promptText,
     externalId,
     traceName: "slack-message",
@@ -73,20 +130,82 @@ export const handleSlackMessage: SlackMessageHandler = async ({
     traceMetadata: { channel, text: text.substring(0, 100) },
     context: { originChannel: "slack" },
     attachments: attachments.length > 0 ? attachments : undefined,
-    // Inbound conversations respond via the `reply` tool (with the escape hatch);
-    // only direct portal runs auto-deliver final text.
-    deliveryMode: "tool",
-    replyTarget: { channel: "slack", externalId, slack: { channel, threadTs: conversationThreadTs } },
-    // Used only for the error-notice path in tool mode.
-    replyFn: async (replyText) => {
-      // Format trace links as Slack mrkdwn
-      const formatted = replyText.replace(
-        /\n(https?:\/\/[^\s]+)$/,
-        (_, url) => `\n<${url}|View trace>`
-      );
-      await replyInThread(channel, conversationThreadTs, formatted);
-    },
-  });
+  } satisfies Partial<InboundMessageParams>;
+
+  if (!codeChannel) {
+    // Thread conversations exist only outside a code channel, so this is set.
+    const thread = conversationThreadTs!;
+    await handleInboundMessage({
+      ...common,
+      // Inbound conversations respond via the `reply` tool (with the escape hatch);
+      // only direct portal runs auto-deliver final text.
+      deliveryMode: "tool",
+      replyTarget: { channel: "slack", externalId, slack: { channel, threadTs: thread } },
+      // Used only for the error-notice path in tool mode.
+      replyFn: async (replyText) => {
+        await replyInThread(channel, thread, formatTraceLink(replyText));
+      },
+    });
+    return;
+  }
+
+  const generation = stopGeneration(channel);
+  const stopped = () => stopGeneration(channel) !== generation;
+  inFlight.set(channel, (inFlight.get(channel) ?? 0) + 1);
+  await setCodeChannelStatus(channel, "processing");
+  try {
+    await handleInboundMessage({
+      ...common,
+      profile: codeChannelProfile(),
+      // The run's final text is the answer. A code channel's natural profile
+      // runs in a container with no `reply` tool, and `reply` threads by
+      // design, where a code channel wants top-level posts — so the
+      // orchestrator posts it, the same relay a cloud conversation gets.
+      deliveryMode: "auto",
+      replyFn: async (replyText) => {
+        if (stopped()) {
+          console.log(`[Slack Handler] Code channel ${channel} was stopped; not posting the turn's output`);
+          return;
+        }
+        const formatted = formatTraceLink(replyText);
+        if (replyThreadTs) await replyInThread(channel, replyThreadTs, formatted);
+        else await sendMessage(channel, formatted);
+      },
+    });
+  } finally {
+    // A stopped turn was already marked ready by the stop.
+    const wasStopped = stopped();
+    const remaining = (inFlight.get(channel) ?? 1) - 1;
+    if (remaining > 0) {
+      inFlight.set(channel, remaining);
+    } else {
+      inFlight.delete(channel);
+      stopGenerations.delete(channel);
+    }
+    if (remaining === 0 && !wasStopped) await setCodeChannelStatus(channel, "active");
+  }
+};
+
+/** A trailing trace URL, as Slack mrkdwn. */
+function formatTraceLink(text: string): string {
+  return text.replace(/\n(https?:\/\/[^\s]+)$/, (_, url) => `\n<${url}|View trace>`);
+}
+
+/**
+ * The stop button in a code channel. Closes the channel's live session, which
+ * ends the turn in flight at once on the persistent executor; on the ephemeral
+ * one there is no held-open process, so the run finishes in its container and
+ * only its answer is withheld. Either way the channel is marked ready, which
+ * Slack leaves to the app.
+ *
+ * The conversation itself survives: the next message resumes the same Claude
+ * session, so "stop, do it this way instead" works as it does in a thread.
+ */
+export const handleSlackSessionStopped: SlackSessionStoppedHandler = async ({ channel, user }) => {
+  console.log(`[Slack Handler] Stop pressed in code channel ${channel} by ${user ?? "unknown"}`);
+  if (inFlight.has(channel)) stopGenerations.set(channel, stopGeneration(channel) + 1);
+  await closeSession(codeChannelExternalId(channel));
+  await setCodeChannelStatus(channel, "active");
 };
 
 /** A form takes one answer: a double click, or a second person, stands down. */
@@ -119,5 +238,6 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload): 
     console.error(`[Slack Handler] Failed to close form in ${channel} (${ts}):`, err);
   }
 
-  await handleSlackMessage({ text, channel, ts, threadTs, user });
+  const codeChannel = await isCodeChannel(channel);
+  await handleSlackMessage({ text, channel, ts, threadTs, user, codeChannel });
 }

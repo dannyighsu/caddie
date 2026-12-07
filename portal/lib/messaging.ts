@@ -129,6 +129,14 @@ export interface InboundMessageParams {
   quiet?: boolean;
   /** Optional: file attachments, already downloaded to the workspace */
   attachments?: Attachment[];
+  /**
+   * The profile a *new* conversation starts on. An existing conversation keeps
+   * the profile it was created with, so this can't move a thread mid-flight.
+   * For a channel whose very kind is the person's choice of profile — a Slack
+   * Code channel is a request for coding work — never for anything read out of
+   * the message text.
+   */
+  profile?: string;
 }
 
 export interface InboundMessageResult {
@@ -206,11 +214,13 @@ export async function handleInboundMessage(
       // profile chosen once (e.g. from the portal) carries across replies.
       profile = conversation.profile ?? undefined;
     } else {
-      // Inbound messages always run the default profile. Profiles are an
-      // explicit choice — made from the portal or on a scheduled job — never
-      // inferred from message text.
+      // Inbound messages run the default profile unless the channel itself is
+      // the choice (`params.profile`). Profiles are an explicit choice — made
+      // from the portal, on a scheduled job, or by opening a Slack Code
+      // channel — never inferred from message text.
       const title = text.length > 80 ? text.substring(0, 80) + "..." : text;
-      conversation = await createConversation(title, externalId);
+      conversation = await createConversation(title, externalId, params.profile);
+      profile = conversation.profile ?? undefined;
       console.log(`[Messaging] New thread (${traceName})`);
     }
 
