@@ -256,6 +256,156 @@ describe("checkPlacement", () => {
   });
 });
 
+describe("checkPlacement: the proxy declaration", () => {
+  beforeEach(() => {
+    mockReadFile.mockReset();
+  });
+
+  it("places a run that declares no proxied servers, reading nothing extra", async () => {
+    // The default, and the common path: no declaration, no work, no refusal.
+    capabilities({ "web-search": { name: "web-search" } });
+
+    const result = await checkPlacement({ ...query, capabilities: ["web-search"] });
+    expect(result.placeable).toBe(true);
+    expect(result.unproxyable).toEqual([]);
+    expect(mockReadFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("places a declared capability that is a real MCP server", async () => {
+    capabilities({
+      "mcp-proxy": { name: "mcp-proxy", requirements: ["brokered-mcp"], server: { command: "node", args: [] } },
+      linear: { name: "linear", server: { command: "bunx", args: [] } },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["mcp-proxy"],
+      proxyCapabilities: ["linear"],
+    });
+    expect(result.placeable, describePlacementRefusal(result)).toBe(true);
+  });
+
+  it("refuses a declared capability with no declaration file, and says so", async () => {
+    capabilities({ "mcp-proxy": { name: "mcp-proxy", server: { command: "node", args: [] } } });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["mcp-proxy"],
+      proxyCapabilities: ["linaer"],
+    });
+    expect(result.placeable).toBe(false);
+    const reason = describePlacementRefusal(result);
+    expect(reason).toContain('"linaer"');
+    expect(reason).toContain("no \"linaer.json\" capability declaration");
+    // The refusal is the point: a typo must not read as "proxying is off".
+    expect(reason).toContain("proxyCapabilities");
+  });
+
+  it("refuses a flag-only capability, which has no tools to forward", async () => {
+    capabilities({
+      "mcp-proxy": { name: "mcp-proxy", server: { command: "node", args: [] } },
+      chrome: { name: "chrome", requirements: ["host-browser"] },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["mcp-proxy"],
+      proxyCapabilities: ["chrome"],
+    });
+    expect(result.placeable).toBe(false);
+    expect(describePlacementRefusal(result)).toContain("no MCP server");
+  });
+
+  it("refuses to proxy anything that posts to the control API", async () => {
+    // The standing decision MAT-161 made. These already have a channel with a
+    // deliberately short allowlist; a second, wider one would make it
+    // decorative. Declaring them on purpose is still refused.
+    capabilities({
+      "mcp-proxy": { name: "mcp-proxy", server: { command: "node", args: [] } },
+      purge: { name: "purge", requirements: ["control-api"], server: { command: "node", args: [] } },
+      reply: { name: "reply", requirements: ["brokered-control"], server: { command: "node", args: [] } },
+    });
+
+    for (const name of ["purge", "reply"]) {
+      const result = await checkPlacement({
+        ...query,
+        capabilities: ["mcp-proxy"],
+        proxyCapabilities: [name],
+      });
+      expect(result.placeable, `${name} must not be proxyable`).toBe(false);
+      expect(describePlacementRefusal(result)).toContain("control API");
+    }
+  });
+
+  it("refuses to proxy a capability the run also mounts directly", async () => {
+    capabilities({
+      "mcp-proxy": { name: "mcp-proxy", server: { command: "node", args: [] } },
+      linear: { name: "linear", server: { command: "bunx", args: [] } },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["mcp-proxy", "linear"],
+      proxyCapabilities: ["linear"],
+    });
+    expect(result.placeable).toBe(false);
+    expect(describePlacementRefusal(result)).toContain("mounted directly");
+  });
+
+  it("refuses to proxy the proxy", async () => {
+    capabilities({ "mcp-proxy": { name: "mcp-proxy", server: { command: "node", args: [] } } });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["mcp-proxy"],
+      proxyCapabilities: ["mcp-proxy"],
+    });
+    expect(result.placeable).toBe(false);
+    expect(describePlacementRefusal(result)).toContain("cannot proxy itself");
+  });
+
+  it("refuses a proxy declaration on the persistent executor", async () => {
+    // Proxying forwards a container's MCP calls to this machine. A run already
+    // on it should mount the server, not talk to itself — and a profile that
+    // says otherwise is a misconfiguration worth naming rather than absorbing.
+    capabilities({ linear: { name: "linear", server: { command: "bunx", args: [] } } });
+
+    const result = await checkPlacement({
+      ...query,
+      executor: "persistent",
+      capabilities: [],
+      proxyCapabilities: ["linear"],
+    });
+    expect(result.placeable).toBe(false);
+    expect(describePlacementRefusal(result)).toContain("already on it");
+  });
+
+  it("reports an unmet requirement and an unproxyable declaration together", async () => {
+    capabilities({
+      browser: { name: "browser", requirements: ["persistent-profile"] },
+      "mcp-proxy": { name: "mcp-proxy", server: { command: "node", args: [] } },
+      chrome: { name: "chrome", requirements: ["host-browser"] },
+    });
+
+    const result = await checkPlacement({
+      ...query,
+      capabilities: ["browser", "mcp-proxy"],
+      proxyCapabilities: ["chrome"],
+    });
+    const reason = describePlacementRefusal(result);
+    expect(reason).toContain('"browser"');
+    expect(reason).toContain('"chrome"');
+  });
+});
+
+describe("provides: brokered-mcp", () => {
+  it("is the one thing an ephemeral executor provides beyond brokered control", () => {
+    expect(provides("ephemeral", "brokered-control")).toBe(true);
+    expect(provides("ephemeral", "brokered-mcp")).toBe(true);
+    expect(provides("ephemeral", "control-api")).toBe(false);
+  });
+});
+
 describe("describePlacementRefusal", () => {
   it("names the capability, what it needs, and both ways out", () => {
     const reason = describePlacementRefusal({

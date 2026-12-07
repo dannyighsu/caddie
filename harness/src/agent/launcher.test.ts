@@ -530,6 +530,93 @@ describe("createLauncher", () => {
     expect(names).toContain("browser");
   });
 
+  describe("the profile's MCP proxy declaration", () => {
+    /** agent.json with one profile, plus the capability declarations placement reads. */
+    function mockAgent(profile: Record<string, unknown>) {
+      mockFs.readFile.mockImplementation(async (path: any) => {
+        const p = String(path);
+        if (p.endsWith("agent.json")) {
+          return JSON.stringify({
+            ...baseAgentConfig,
+            capabilities: ["reply"],
+            profiles: { cloud: { executor: "ephemeral", ...profile } },
+          });
+        }
+        if (p.endsWith("reply.json")) {
+          return JSON.stringify({ name: "reply", requirements: ["brokered-control"] });
+        }
+        if (p.endsWith("mcp-proxy.json")) {
+          return JSON.stringify({
+            name: "mcp-proxy",
+            requirements: ["brokered-mcp"],
+            server: { command: "node", args: ["mcp-proxy-mcp.mjs"] },
+          });
+        }
+        if (p.endsWith("linear.json")) {
+          return JSON.stringify({ name: "linear", server: { command: "bunx", args: [] } });
+        }
+        if (p.endsWith("purge.json")) {
+          return JSON.stringify({
+            name: "purge",
+            requirements: ["control-api"],
+            server: { command: "node", args: [] },
+          });
+        }
+        if (p.endsWith("secrets.json")) {
+          return JSON.stringify({ exportable: {}, conflicts: {}, harnessProvided: [] });
+        }
+        if (/(PERSONA|SYSTEM)\.md$/.test(p)) return "persona";
+        throw new Error(`Unmocked: ${path}`);
+      });
+    }
+
+    it("mounts no proxy stub for a profile that declares nothing", async () => {
+      // Default deny, as the absence of a capability rather than a check
+      // inside one: the run is handed no proxy tool to call.
+      mockAgent({});
+      const launcher = createLauncher(mockRuntime(), {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+      });
+
+      const result = await launcher.launch({ identity: ID, prompt: "go", profile: "cloud" });
+      expect(result.success).toBe(true);
+      const [names] = vi.mocked(filterCapabilitiesByPolicy).mock.calls.at(-1)!;
+      expect(names).not.toContain("mcp-proxy");
+    });
+
+    it("mounts the stub for a profile that declares something", async () => {
+      mockAgent({ proxyCapabilities: ["linear"] });
+      const launcher = createLauncher(mockRuntime(), {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+      });
+
+      const result = await launcher.launch({ identity: ID, prompt: "go", profile: "cloud" });
+      expect(result.success, result.error).toBe(true);
+      const [names] = vi.mocked(filterCapabilitiesByPolicy).mock.calls.at(-1)!;
+      expect(names).toContain("mcp-proxy");
+      // And not the proxied capability itself: its server runs on the
+      // orchestrator, and mounting it here would need the credential.
+      expect(names).not.toContain("linear");
+    });
+
+    it("refuses the run when a declared capability cannot be proxied", async () => {
+      // Silent absence is the bug: a capability that fails to mount must not
+      // be indistinguishable from one never configured.
+      mockAgent({ proxyCapabilities: ["purge"] });
+      const launcher = createLauncher(mockRuntime(), {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+      });
+
+      const result = await launcher.launch({ identity: ID, prompt: "go", profile: "cloud" });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("proxyCapabilities");
+      expect(result.error).toContain('"purge"');
+    });
+  });
+
   it("gives capability servers the agent's workspace, trust tier and disallowed tools", async () => {
     mockFs.readFile.mockImplementation(async (path: any) => {
       if (String(path).endsWith("agent.json")) {
