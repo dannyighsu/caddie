@@ -10,7 +10,9 @@ this is the `ephemeral` lane.
 portal ──createDispatcher()──► persistent: in-process launcher
                            └─► ephemeral:  createRemoteDispatcher()
                                              │ POST /run  { input, env, transcript? }
+                                             │              input.branch ──┐
                                              │ GET  /run/{id} → result + transcript
+                                             │              result.branch ─┘
                                              ▼
                                  Worker (routes by lane)
                                              ▼
@@ -126,7 +128,9 @@ Worth checking on the first run:
 - **Disk is ephemeral.** A sleeping instance loses its disk; the next start is a
   fresh one from the image. The conversation therefore travels as a transcript
   (`harness/src/executor/transcript.ts`), and a coding run's real state belongs
-  on a pushed branch. Snapshots (public beta) capture the filesystem but not
+  on a pushed branch — whose *name* travels too, out on `input.branch` and home
+  on `result.branch`, so recovering it doesn't depend on the agent recalling it
+  (docs/EXECUTORS.md § Resume). Snapshots (public beta) capture the filesystem but not
   memory or processes, and nothing here depends on them.
 - **No documented stable egress IP**, which is why headed-browser work stays on
   the orchestrator permanently rather than waiting on a container feature.

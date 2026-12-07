@@ -47,11 +47,28 @@ it uses) before you start reading code, since you'll want the tests.
 the container restarted, you re-cloned, and what state the branch is in. Don't
 bury it, and don't pretend continuity you don't have.
 
-## Branch naming
+## Which branch is `<task-branch>`
 
-One branch per session, named for the task, created once and reused for every
-turn: `<something-short-and-kebab>`. Put it in your first reply so the person —
-and your later self, after a sleep — can find it.
+**Your run context tells you.** A `Session branch:` line in the run context is
+the conversation's own record of this session's branch, and it is authoritative
+— more so than your memory of naming it, which is exactly what a sleep
+destroys. When that line is present, that name is `<task-branch>`: check it out,
+and do not invent a variation on it because the name looks unfamiliar. An
+unfamiliar name is the normal case on a resumed turn.
+
+```bash
+git fetch -q origin <task-branch> && git checkout <task-branch>
+```
+
+There is no `Session branch:` line on a session's **first** turn, because no
+branch exists yet. Then it is yours to name: one branch per session, named for
+the task, `<something-short-and-kebab>`, created once and reused for every turn.
+Put it in your first reply so the person can find it.
+
+You do not have to report the name back for the record to be kept — the runner
+reads it off the work tree at the end of every turn and the orchestrator stores
+it. Which also means the record follows what you actually *do*: if you switch
+branches mid-session, the next turn is pointed at the new one.
 
 ## End of turn
 

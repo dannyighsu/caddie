@@ -228,6 +228,31 @@ The runner also runs `gh auth setup-git` before the turn, because `GH_TOKEN` in
 the environment authenticates `gh` but not `git`, and a push with no credential
 helper fails on a prompt nobody can answer.
 
+### And the next turn is told which branch that was
+
+A pushed branch is only recoverable if the turn that has to recover it knows the
+name. The transcript holds it — the agent typed it there once — but reading it
+back is the agent remembering, which is the thing that fails after a sleep. So
+the name lives on the conversation instead, beside the executor pin and the
+lane: `conversations.branch` in the portal's store.
+
+It is a **round trip**, not a setting:
+
+| Direction | Carried by | Written from |
+|---|---|---|
+| Out, every turn | `AgentInput.branch` → `POST /run` → the run context's `Session branch:` line | the conversation record |
+| Home, every turn | `AgentResult.branch` → `GET /run/{id}` | the work tree, read by `secureWorkTree` |
+
+Two consequences worth stating. The branch comes home **observed rather than
+reported**: it is whatever `git rev-parse` says at the end of the turn, so a
+turn that created the branch, switched to another one, or had its work rescued
+onto `wip/<lane>` corrects the record by acting, and the orchestrator never
+guesses. And unlike the executor pin, the branch is **not** write-once — where a
+conversation runs must never move, but where its code sits is a fact a later
+turn is entitled to change. A run that reports no branch leaves the record
+alone, because a failed dispatch or a turn that only read code is not evidence
+that the session has no branch; the rule is `portal/lib/session-branch.ts`.
+
 ### A container has no durable memory
 
 The config journal (`harness/src/agent/config-journal.ts`) protects the
