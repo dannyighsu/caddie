@@ -18,6 +18,11 @@
  */
 
 import type { SlackFile } from "./slack-files.ts";
+import {
+  attachmentFiles,
+  messageText,
+  type SlackAttachment,
+} from "./slack-forwards.ts";
 
 /** The fields of a `message` event this path uses; all optional, as Slack's shape is untrusted. */
 export interface SlackMessageEvent {
@@ -30,6 +35,8 @@ export interface SlackMessageEvent {
   ts?: string;
   thread_ts?: string;
   files?: SlackFile[];
+  /** Forwarded/shared messages and link previews. See ./slack-forwards. */
+  attachments?: SlackAttachment[];
 }
 
 /** Subtypes that are still a person saying something. Any other is housekeeping. */
@@ -73,8 +80,10 @@ export function decideDirectMessage(
   const pattern = mentionPattern(botUserId);
   if (type === "mpim" && raw.search(pattern) === -1) return skip("group DM without a mention");
 
-  const text = raw.replace(pattern, "").trim();
-  const files = event.files ?? [];
+  // A forward carries its content in `attachments`, not `text` — often with no
+  // words typed at all — so it is folded into the text the agent is given.
+  const text = messageText(raw.replace(pattern, ""), event.attachments);
+  const files = [...(event.files ?? []), ...attachmentFiles(event.attachments)];
   // A file dropped in with no words is a real message, same as in a channel.
   if (!text && files.length === 0) return skip("empty text");
   return { action: "handle", text, files };

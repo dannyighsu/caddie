@@ -123,6 +123,41 @@ const tools = [
     },
   },
   {
+    name: "open_session",
+    description:
+      "Start a CODING SESSION in its own Slack thread — a separate agent session, on a repo, in a cloud container, that the person then talks to directly in that thread. " +
+      "Use this when the work is a coding task on a git repository (fix this bug, add this test, refactor that module) rather than something you do yourself here. " +
+      "The session is a sub-agent: it has no calendar, no email, no Notion and no memory of this conversation — it gets the `task` text and the repo's own conventions, nothing else. So write `task` as a standalone brief: name the repo, the branch or issue, what done looks like, and anything you already ruled out. " +
+      "It opens a NEW thread; it does not move this conversation. Tell the person where it went, and that the session's own replies land in that thread. " +
+      "Its first turn starts immediately and can take several minutes, so this returns as soon as the thread exists — do not wait for a result here, and do not open a second session for the same task. " +
+      "A session's filesystem does not survive the container sleeping, so its state lives on a pushed branch; expect it to say so when it re-clones.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: {
+          type: "string",
+          description:
+            "The standalone brief for the session: the repo, the task, what done looks like. This is both the thread's opening post and the session's first turn.",
+        },
+        profile: {
+          type: "string",
+          description:
+            "The profile to pin the thread to. Defaults to 'coding'. Must be declared in agent.json — an undeclared name is refused rather than silently running the base configuration.",
+        },
+        channel: {
+          type: "string",
+          description:
+            "Slack channel ID to open the thread in. Defaults to the channel of the conversation you're handling, and then to the configured default channel. In a channel (not a DM) the person must mention the bot for their replies to reach the session; the opening post says so.",
+        },
+        title: {
+          type: "string",
+          description: "Title for the session's conversation in the portal. Defaults to a summary of the task.",
+        },
+      },
+      required: ["task"],
+    },
+  },
+  {
     name: "schedule_reminder",
     description:
       "Schedule a one-shot notification (reminder) to be sent at a specific time. " +
@@ -629,9 +664,58 @@ async function handleDeleteSchedule(args) {
   return formatControlResponse(result, `Deleted job ${args.jobId}.`);
 }
 
+/**
+ * Open a coding session in its own Slack thread.
+ *
+ * The channel defaults to the one this run is already talking in, read from
+ * CADDIE_REPLY_TARGET — injected by the harness, never agent-supplied — so a
+ * session opens next to the conversation that asked for it without the model
+ * having to know, or be able to choose, where that is.
+ */
+function currentSlackChannel() {
+  try {
+    const target = JSON.parse(process.env.CADDIE_REPLY_TARGET || "{}");
+    return target?.slack?.channel;
+  } catch {
+    return undefined;
+  }
+}
+
+async function handleOpenSession(args) {
+  const channel = args.channel || currentSlackChannel();
+  const result = await callControl({
+    action: "open_session",
+    task: args.task,
+    profile: args.profile || "coding",
+    ...(channel && { slackChannel: channel }),
+    ...(args.title && { title: args.title }),
+  });
+  if (!result.success) {
+    return {
+      content: [{ type: "text", text: `Could not open the session: ${result.error ?? "unknown error"}` }],
+      isError: true,
+    };
+  }
+  const mention = result.requiresMention
+    ? " Replies there must mention the bot, since it's a channel rather than a DM."
+    : "";
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          `Session opened on profile "${result.profile}" (${result.executor}) in channel ${result.channel}, ` +
+          `thread ${result.threadTs}. Its first turn is running now and will post its own result in that thread.${mention}\n` +
+          JSON.stringify(result, null, 2),
+      },
+    ],
+  };
+}
+
 const handlers = {
   post_to_slack: handlePostToSlack,
   list_slack_channels: handleListSlackChannels,
+  open_session: handleOpenSession,
   schedule_reminder: handleScheduleReminder,
   schedule_recurring: handleScheduleRecurring,
   schedule_oneshot_run: handleScheduleOneshotRun,

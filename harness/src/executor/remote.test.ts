@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile, readFile } from "fs/promises";
 import { tmpdir } from "os";
 import { resolve } from "path";
-import { createRemoteDispatcher } from "./remote.js";
+import { createRemoteDispatcher, describeExecutorRefusal } from "./remote.js";
 import { createRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
 import { projectDirFor, transcriptPath } from "./transcript.js";
@@ -215,6 +215,23 @@ describe("createRemoteDispatcher", () => {
     expect(result.error).toContain("401");
   });
 
+  it("does not inline a CDN error page into the failure", async () => {
+    // The commonest misconfiguration: EXECUTOR_ENDPOINT points somewhere with
+    // no Worker behind it, so an HTML error page answers instead of the
+    // protocol. Reporting it verbatim buried the status in kilobytes of markup.
+    const page = `<!DOCTYPE html>\n<html><head><style>${"a{}".repeat(2000)}</style></head></html>`;
+    const fetchImpl = (async () =>
+      new Response(page, { status: 404 })) as unknown as typeof fetch;
+
+    const result = await dispatcher(fetchImpl).launch(input);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("404");
+    expect(result.error).toContain("HTML error page");
+    expect(result.error).toContain("EXECUTOR_ENDPOINT");
+    expect(result.error).not.toContain("DOCTYPE");
+    expect(result.error!.length).toBeLessThan(300);
+  });
+
   it("gives up when the executor forgets the run", async () => {
     // A container that slept takes its in-flight runs with it. Better a clear
     // failure than polling a 404 for half an hour.
@@ -260,6 +277,50 @@ describe("createRemoteDispatcher", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("did not finish");
+  });
+});
+
+describe("describeExecutorRefusal", () => {
+  const endpoint = "https://runner.test";
+
+  it("uses the runner's own error field when it answered in the protocol", () => {
+    const message = describeExecutorRefusal(400, '{"error":"a run needs input.prompt"}', endpoint);
+    expect(message).toContain("400");
+    expect(message).toContain("a run needs input.prompt");
+    expect(message).not.toContain("{");
+  });
+
+  it("falls back to `message` when that is what the body carries", () => {
+    expect(describeExecutorRefusal(500, '{"message":"boom"}', endpoint)).toContain("boom");
+  });
+
+  it("names the token when the executor rejects the bearer", () => {
+    const message = describeExecutorRefusal(401, '{"error":"unauthorized"}', endpoint);
+    expect(message).toContain("unauthorized");
+    expect(message).toContain("EXECUTOR_TOKEN");
+  });
+
+  it("points at the endpoint when nothing is deployed behind it", () => {
+    expect(describeExecutorRefusal(404, "", endpoint)).toContain(endpoint);
+  });
+
+  it("truncates an unrecognized body rather than carrying all of it", () => {
+    const body = "x".repeat(5000);
+    const message = describeExecutorRefusal(502, body, endpoint);
+    expect(message.length).toBeLessThan(300);
+    expect(message).toContain("\u2026");
+  });
+
+  it("says only the status when there is no body at all", () => {
+    expect(describeExecutorRefusal(503, "   ", endpoint)).toBe("Executor refused the run: 503.");
+  });
+
+  it("keeps a short plain-text body as it is", () => {
+    expect(describeExecutorRefusal(418, "teapot", endpoint)).toContain("teapot");
+  });
+
+  it("treats malformed JSON as text instead of throwing", () => {
+    expect(describeExecutorRefusal(500, '{"error":', endpoint)).toContain('{"error":');
   });
 });
 

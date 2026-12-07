@@ -37,6 +37,11 @@ import {
   type SlackMessageEvent,
 } from "./slack-inbound";
 import type { SlackInteractionPayload } from "./slack-interactions";
+import {
+  attachmentFiles,
+  messageText,
+  type SlackAttachment,
+} from "./slack-forwards";
 
 
 // --- Web API (sending) ---
@@ -365,7 +370,7 @@ let socketStarted = false;
 let botUserId: string | null = null;
 
 /** The bot's own Slack user id, looked up once. A failed lookup is retried on the next event. */
-async function getBotUserId(): Promise<string> {
+export async function getBotUserId(): Promise<string> {
   if (!botUserId) {
     const { user_id } = await getWebClient().auth.test();
     if (!user_id) throw new Error("Slack auth.test returned no user_id");
@@ -409,8 +414,18 @@ export function startSocketMode(
       return;
     }
 
-    const text = (event.text as string ?? "").replace(/<@[A-Z0-9]+>/g, "").trim();
-    const files = (event.files as SlackFile[] | undefined) ?? [];
+    const attachments = event.attachments as SlackAttachment[] | undefined;
+    // A forward puts its content in `attachments` rather than `text`, so it is
+    // folded in here too — @mentioning the bot on a forward is the channel
+    // equivalent of forwarding into the DM. See ./slack-forwards.
+    const text = messageText(
+      (event.text as string ?? "").replace(/<@[A-Z0-9]+>/g, ""),
+      attachments,
+    );
+    const files = [
+      ...((event.files as SlackFile[] | undefined) ?? []),
+      ...attachmentFiles(attachments),
+    ];
     // A file dropped in with a bare @mention ("@buri" + a screenshot) is a real
     // message, so files alone are enough to dispatch on.
     if (!text && files.length === 0) {
