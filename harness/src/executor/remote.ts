@@ -18,6 +18,12 @@
  *    back into the orchestrator's `~/.claude/projects`, which is what makes a
  *    cloud run visible to `introspect`, to the portal's transcript view, and to
  *    the next turn of the same conversation.
+ * 4. **The state the container can't keep travels both ways.** `input.branch`
+ *    goes out, telling the turn which branch its work is on; `result.branch`
+ *    comes back, read off the work tree by the runner. The caller persists it
+ *    on the conversation, so recovering a session whose disk is gone doesn't
+ *    depend on the agent recalling a branch name. See ./protocol.ts and
+ *    MAT-164.
  *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a

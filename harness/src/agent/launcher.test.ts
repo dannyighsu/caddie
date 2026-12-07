@@ -255,6 +255,48 @@ describe("createLauncher", () => {
       expect(prompt).toContain("Run record path:");
     });
 
+    it("tells a coding run which branch its session's work is on", async () => {
+      // The out half of MAT-164. A resumed turn's working tree may be gone, and
+      // the agent's memory of the branch name is the thing that cannot be
+      // trusted — so the name has to arrive in the run context.
+      mockAgent({ systemPrompt: "CODING.md" }, { "CODING.md": "You are a coding agent." });
+      mockFs.readdir.mockResolvedValue([] as any);
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+        team: () => [],
+      });
+
+      await launcher.launch({
+        identity: ID,
+        profile: "sub",
+        prompt: "carry on",
+        branch: "mat-164-the-task",
+      });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).toContain("Session branch: mat-164-the-task");
+    });
+
+    it("says nothing about a branch on a session's first turn", async () => {
+      // No branch exists yet; the agent names it. A placeholder line here would
+      // be an instruction to check out something that isn't there.
+      mockAgent({ systemPrompt: "CODING.md" }, { "CODING.md": "You are a coding agent." });
+      mockFs.readdir.mockResolvedValue([] as any);
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+        team: () => [],
+      });
+
+      await launcher.launch({ identity: ID, profile: "sub", prompt: "start" });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).not.toContain("Session branch:");
+    });
+
     it("keeps the team directory for a run that is the agent", async () => {
       // The same launcher, same identity, no systemPrompt — the control case,
       // so the test above can't pass for the wrong reason.

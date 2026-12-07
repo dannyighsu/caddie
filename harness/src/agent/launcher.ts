@@ -650,6 +650,20 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     contextLines.push(`Run record path: ${runDir}/run-record-${ts}.jsonl`);
     contextLines.push(`Artifacts directory: ${runDir}/artifacts/`);
 
+    // The branch this session's work lives on, when the caller has a record of
+    // one. A container's disk dies with the instance and its transcript does
+    // not, so a resumed coding turn has to be *told* which branch to recover
+    // from rather than remembering it — see `AgentInput.branch` and MAT-164.
+    // Placed in the run context, with the other volatile per-run values, for
+    // the same reason they are: it changes between turns of one conversation.
+    if (input.branch) {
+      contextLines.push(
+        `Session branch: ${input.branch} — this session's work is on this ` +
+          `branch. Check it out rather than guessing a name; if the workspace ` +
+          `is empty, the container slept and this branch is where your work is.`
+      );
+    }
+
     // Universal config: preferences. Part of the agent's own standing context,
     // so a sub-agent run (one that replaced the system prompt) doesn't get it.
     if (isPersonaRun) {

@@ -58,6 +58,24 @@ export interface Conversation {
    * conversations that predate the split.
    */
   executor: string | null;
+  /**
+   * The git branch a coding session's work lives on, as reported by the run
+   * that last touched it.
+   *
+   * A cloud coding turn runs in a container whose disk does not survive a
+   * sleep, while its transcript does — so a resumed turn has an agent that
+   * remembers a working tree that is gone, and the recovery is to re-clone and
+   * check this branch out. The transcript already "holds" the name in the sense
+   * that it was typed there once; this column is the record that doesn't depend
+   * on the agent reading its own history correctly. Written from the run result
+   * (observed from the work tree, not from what the agent said), and handed
+   * back to every later turn. See MAT-164 and
+   * `harness/src/executor/worktree.ts`.
+   *
+   * Null for conversations that aren't coding sessions, and for a session whose
+   * first turn hasn't landed yet.
+   */
+  branch: string | null;
   title: string | null;
   external_id: string | null;
   messages: Message[];
@@ -156,6 +174,15 @@ DO $$ BEGIN
     WHERE table_name = 'conversations' AND column_name = 'executor'
   ) THEN
     ALTER TABLE conversations ADD COLUMN executor TEXT;
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'conversations' AND column_name = 'branch'
+  ) THEN
+    ALTER TABLE conversations ADD COLUMN branch TEXT;
   END IF;
 END $$;
 
@@ -521,6 +548,31 @@ export async function updateConversationExecutor(
   );
 }
 
+/**
+ * Record the branch a coding session's work is on.
+ *
+ * Deliberately **not** write-once, which is where this differs from the
+ * executor pin above. The pin is a placement decision that must never move,
+ * because a conversation whose transcript is on one machine cannot be served
+ * from another. A branch is the opposite: it is a fact about a disk that the
+ * next turn is free to change — a session that starts on `main`, names its
+ * branch on turn one, and later works on a follow-up branch should leave the
+ * record pointing at where the code actually is. So the last run wins.
+ *
+ * Called with what the run observed in its work tree, so this stores fact
+ * rather than intent. See `AgentResult.branch`.
+ */
+export async function updateConversationBranch(
+  conversationId: string,
+  branch: string
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE conversations SET branch = $1, updated_at = now() WHERE id = $2`,
+    [branch, conversationId]
+  );
+}
+
 export async function updateSessionId(
   conversationId: string,
   sessionId: string
@@ -628,6 +680,7 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
     profile: (row.profile as string | null) ?? null,
     session_id: row.session_id as string | null,
     executor: (row.executor as string | null) ?? null,
+    branch: (row.branch as string | null) ?? null,
     title: row.title as string | null,
     external_id: (row.external_id as string | null) ?? null,
     messages: (typeof row.messages === "string"

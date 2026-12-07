@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { execFileSync } from "child_process";
 import { mkdtemp, mkdir, rm, writeFile, readFile } from "fs/promises";
 import { tmpdir } from "os";
 import { resolve } from "path";
@@ -122,6 +123,39 @@ describe("createRemoteDispatcher", () => {
 
     await dispatcher(svc.fetchImpl).launch({ ...input, sessionId: "sess-1" });
     expect(svc.sent[0].transcript?.sessionId).toBe("sess-1");
+  });
+
+  it("carries the session's branch out to the container", async () => {
+    // The container's disk may be gone; the branch name is how a resumed turn
+    // finds its work again, so it has to be sent rather than recalled.
+    const svc = service(() => ({ status: "done", result: okResult }));
+
+    await dispatcher(svc.fetchImpl).launch({ ...input, branch: "mat-164-the-task" });
+    expect(svc.sent[0].input.branch).toBe("mat-164-the-task");
+  });
+
+  it("brings the branch the run ended on home", async () => {
+    const svc = service(() => ({
+      status: "done",
+      result: { ...okResult, branch: "mat-164-the-task" },
+    }));
+
+    const result = await dispatcher(svc.fetchImpl).launch({ ...input });
+    // The caller persists this on the conversation, which is what makes the
+    // next turn independent of the agent's memory.
+    expect(result.branch).toBe("mat-164-the-task");
+  });
+
+  it("reports no branch when the run never reached a container", async () => {
+    // A failed dispatch must not look like "this session has no branch": the
+    // caller would clear a record it still needs. See portal/lib/session-branch.
+    const fetchImpl = (async () => {
+      throw new Error("connect ECONNREFUSED");
+    }) as unknown as typeof fetch;
+
+    const result = await dispatcher(fetchImpl).launch({ ...input, branch: "mat-164-the-task" });
+    expect(result.success).toBe(false);
+    expect(result.branch).toBeUndefined();
   });
 
   it("still runs when there is no local transcript to resume from", async () => {
@@ -498,5 +532,136 @@ describe("dispatcher and runner together", () => {
     expect(await readFile(resolve(containerAgentDir, ".env"), "utf-8")).toBe(
       'ANTHROPIC_API_KEY="sk-x"\n'
     );
+  });
+});
+
+/**
+ * The branch round trip, end to end: a real dispatcher, a real runner, a real
+ * git remote, and two turns of one conversation. Nothing here mocks git,
+ * because the claim being tested is that the second turn can recover work it
+ * has no memory of — and a mock of `execFile` would only assert the shape of
+ * the commands, not that the branch exists on the remote afterwards.
+ */
+describe("the session branch across turns", () => {
+  let root: string;
+  let remote: string;
+  let ws: string;
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync("git", args, {
+      cwd,
+      encoding: "utf-8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+        GIT_CONFIG_GLOBAL: resolve(root, "gitconfig"),
+        GIT_CONFIG_SYSTEM: "/dev/null",
+      },
+    }).trim();
+  }
+
+  beforeEach(async () => {
+    root = await mkdtemp(resolve(tmpdir(), "caddie-branch-rt-"));
+    await writeFile(resolve(root, "gitconfig"), "");
+    remote = resolve(root, "remote.git");
+    ws = resolve(root, "workspace");
+    await mkdir(remote, { recursive: true });
+    git(root, "init", "--bare", "-q", "-b", "main", remote);
+
+    const seed = resolve(root, "seed");
+    await mkdir(seed, { recursive: true });
+    git(seed, "init", "-q", "-b", "main");
+    git(seed, "remote", "add", "origin", remote);
+    await writeFile(resolve(seed, "README"), "hello");
+    git(seed, "add", "README");
+    git(seed, "commit", "-q", "-m", "first");
+    git(seed, "push", "-q", "origin", "main");
+
+    git(root, "clone", "-q", remote, ws);
+    git(ws, "remote", "set-head", "origin", "-a");
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("round-trips the branch out, home, and out again after the disk is gone", async () => {
+    // What the agent was handed on each turn. This is the assertion that
+    // matters: on turn two it must be the branch, not undefined.
+    const handed: (string | undefined)[] = [];
+
+    const runner = createRunner({
+      agentDir: resolve(root, "container-agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        async launch(received: AgentInput): Promise<AgentResult> {
+          handed.push(received.branch);
+          if (received.branch === undefined) {
+            // Turn one: name the branch and do the work, as a coding session
+            // does. Deliberately left unpushed — the runner's job.
+            git(ws, "checkout", "-q", "-b", "mat-164-the-task");
+            await writeFile(resolve(ws, "work.txt"), "turn one");
+          } else {
+            // Turn two, after a sleep: the disk is a fresh clone with no
+            // memory of turn one. Recovery is exactly what the skill
+            // prescribes, and it works only because `received.branch` is set.
+            git(ws, "fetch", "-q", "origin", received.branch);
+            git(ws, "checkout", "-q", received.branch);
+            await writeFile(resolve(ws, "work.txt"), "turn one\nturn two");
+          }
+          return { ...okResult, rawText: "did the work" };
+        },
+      },
+    });
+
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const path = String(url).replace("https://runner.test", "");
+      if (path === "/run" && init?.method === "POST") {
+        const runId = runner.start(JSON.parse(String(init.body)) as RunRequest);
+        return new Response(JSON.stringify({ runId }), { status: 200 });
+      }
+      const status = runner.status(path.slice("/run/".length));
+      return status
+        ? new Response(JSON.stringify(status), { status: 200 })
+        : new Response("gone", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // The conversation's record, which is the only thing that persists between
+    // the two turns here — as it is the only thing that persists in production.
+    const conversation: { branch: string | undefined } = { branch: undefined };
+
+    const turnOne = await dispatcher(fetchImpl).launch({
+      ...input,
+      branch: conversation.branch,
+    });
+    expect(turnOne.success).toBe(true);
+    // The runner read the branch off the work tree and sent it home.
+    expect(turnOne.branch).toBe("mat-164-the-task");
+    conversation.branch = turnOne.branch;
+    // And the work is on the remote, which is the state turn two recovers.
+    expect(git(remote, "show", "mat-164-the-task:work.txt")).toBe("turn one");
+
+    // The container slept: its disk is gone and the next turn starts from a
+    // fresh clone. The transcript would still "remember" the work tree.
+    await rm(ws, { recursive: true, force: true });
+    git(root, "clone", "-q", remote, ws);
+    git(ws, "remote", "set-head", "origin", "-a");
+
+    const turnTwo = await dispatcher(fetchImpl).launch({
+      ...input,
+      branch: conversation.branch,
+    });
+    expect(turnTwo.success).toBe(true);
+
+    // Turn one had nothing to go on; turn two was told the branch.
+    expect(handed).toEqual([undefined, "mat-164-the-task"]);
+    // Turn two's work built on turn one's rather than starting over, and the
+    // branch still points at one line of history.
+    expect(git(remote, "show", "mat-164-the-task:work.txt")).toBe("turn one\nturn two");
+    expect(turnTwo.branch).toBe("mat-164-the-task");
   });
 });

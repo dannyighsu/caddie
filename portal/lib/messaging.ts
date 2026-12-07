@@ -16,8 +16,10 @@ import {
   getConversationByExternalId,
   appendMessages,
   updateConversationExecutor,
+  updateConversationBranch,
   type Message,
 } from "./db";
+import { branchForTurn, branchAfterRun } from "./session-branch";
 import { currentTimePST } from "./helpers";
 import { assembleInboundPrompt, type Attachment } from "./inbound-prompt";
 import {
@@ -330,6 +332,13 @@ export async function handleInboundMessage(
       // its turns reach the same workspace, and two conversations never share
       // one. Ignored on the persistent executor.
       lane: conversation.id,
+      // The branch this session's work is on, from the conversation's own
+      // record rather than from the agent's memory of naming it. A container
+      // that slept has lost the checkout but not the transcript, so a resumed
+      // turn needs to be told where to recover from — see MAT-164 and
+      // `AgentInput.branch`. Undefined on a session's first turn, and on every
+      // conversation that isn't a coding session.
+      branch: branchForTurn(conversation),
       identity: toRunIdentity(identity),
       prompt: fullPrompt,
       context: {
@@ -421,6 +430,16 @@ export async function handleInboundMessage(
     // run that was refused placement and failed never pins the conversation.
     if (result.executor) {
       await updateConversationExecutor(conversation.id, result.executor);
+    }
+
+    // And where the work is, which the run read off its work tree. Written
+    // per turn rather than pinned once: a turn that created or switched the
+    // branch is the turn whose record has to change. The rule — including why
+    // a run that reported nothing must not erase what is there — is
+    // ./session-branch.
+    const nextBranch = branchAfterRun(conversation, result);
+    if (nextBranch) {
+      await updateConversationBranch(conversation.id, nextBranch);
     }
 
     // In "tool" mode a run that delivered no reply leaves the sender with

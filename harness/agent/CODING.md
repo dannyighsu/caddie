@@ -27,7 +27,10 @@ Two consequences that matter more than they look:
 ## State lives on a branch, never only on disk
 
 - Work on a branch named for the task. Create it at the start if it doesn't
-  exist; check it out if it does.
+  exist; check it out if it does. If your run context carries a `Session
+  branch:` line, that is the name — it is the conversation's record of this
+  session, not your recollection of it, so prefer it over the name you
+  remember and don't coin a variant because it looks unfamiliar.
 - **Commit and push before you finish a turn.** Every turn, even mid-task,
   even when the work is ugly — a WIP commit that exists beats clean work that
   evaporated. The turn is not done until the branch is pushed.

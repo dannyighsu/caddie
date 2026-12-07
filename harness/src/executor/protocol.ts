@@ -10,6 +10,14 @@
  *   POST /run          -> { runId }         accepted, work started
  *   GET  /run/{runId}  -> RunStatus         until status is "done"
  *
+ * Three things travel, not one. The run itself (`input`), the environment it
+ * may have (`env`), and the state the container cannot reconstruct: the session
+ * transcript, and — for a coding session — the branch its work is on. The last
+ * two are a **round trip**. They go out on every turn and come home in the
+ * result, because the container is the thing that changes them and the
+ * orchestrator is the only thing that keeps them. See `SerializedAgentInput`
+ * (`branch` out) and `RunStatus.result.branch` (back).
+ *
  * A single long-held request would be simpler, and wrong: a run can last half
  * an hour, and anything between here and the container — a Worker, a proxy, a
  * laptop lid — will drop a connection held that long. Polling means a dropped
@@ -26,6 +34,12 @@ import type { SessionTranscript } from "./transcript.js";
  * `AgentInput` over the wire. `now` is a `Date` in process and an ISO string in
  * JSON; making that explicit keeps the revive step honest instead of leaving a
  * string masquerading as a Date on the far side.
+ *
+ * Everything else travels as-is, which is how `lane` and `branch` reach the
+ * container: the one picks the instance, the other tells the turn which branch
+ * its work is on. Neither is derivable inside the container — the lane is the
+ * orchestrator's key and the branch is on a disk that may have died — so both
+ * have to be sent rather than discovered.
  */
 export type SerializedAgentInput = Omit<AgentInput, "now"> & { now?: string };
 
@@ -76,3 +90,12 @@ export interface RunStatus {
    */
   transcript?: SessionTranscript;
 }
+
+/**
+ * The other half of the round trip is on the result, not here: `result.branch`
+ * is the branch the run's work ended on, observed from the work tree by the
+ * runner (./worktree.ts) rather than reported by the agent. The dispatcher
+ * passes the whole `AgentResult` back to its caller unchanged, so the
+ * orchestrator persists a fact about the container's disk without needing a
+ * second call to ask for it.
+ */
