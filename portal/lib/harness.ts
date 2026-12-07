@@ -113,6 +113,11 @@ function ephemeralExecutor(): RunDispatcher | null {
     endpoint,
     token,
     workspace,
+    // Where a brokered `reply` or `email_team` from the container is executed:
+    // this process's own control API, on loopback. The container never reaches
+    // it — it queues the call and the dispatcher's poll brings it here, which is
+    // the whole of MAT-161. Same default as the agent's tools use locally.
+    controlUrl: `${process.env.PORTAL_URL ?? "http://localhost:3000"}/api/control`,
     // The install's own secrets, filtered by harness/secrets.json. The portal's
     // settings-held capability values (artifacts, Linear) are deliberately not
     // included: they are host-only, and the capabilities that need them refuse

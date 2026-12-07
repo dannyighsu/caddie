@@ -65,6 +65,24 @@ export type CapabilityRequirement =
    */
   | "control-api"
   /**
+   * A route to the control API — direct on the orchestrator, or brokered over
+   * the dispatcher's own polling channel in a container.
+   *
+   * The weaker sibling of `control-api`, and the distinction is not about the
+   * need but about what we are willing to let a container make the
+   * orchestrator do. A capability declaring this one is saying "I post to the
+   * control API, and every action I post is on the broker's allowlist"
+   * (`BROKERED_ACTIONS` in ./control-broker.ts) — today `reply` and
+   * `email_team`, the two whose destination the agent cannot name. A
+   * capability that needs `run`, `schedule`, `purge` or `introspect` keeps
+   * declaring `control-api` and stays refused in a container, because those
+   * are content deletion and arbitrary agent execution.
+   *
+   * Moving a capability onto this requirement means widening the allowlist to
+   * match. See MAT-161.
+   */
+  | "brokered-control"
+  /**
    * Values the install keeps on the orchestrator — any `${VAR}` a capability
    * references that `harness/secrets.json` does not mark exportable. Not
    * declared by hand: placement derives it from the declaration's own `${VAR}`
@@ -79,5 +97,6 @@ export const REQUIREMENT_DESCRIPTIONS: Record<CapabilityRequirement, string> = {
   "stable-egress-ip": "a stable outbound IP address",
   "host-browser": "the host machine's own Chrome",
   "control-api": "the Caddie control API, which is reachable from the orchestrator only",
+  "brokered-control": "a route to the Caddie control API, direct or brokered",
   "host-secrets": "credentials the install keeps on the orchestrator",
 };

@@ -299,3 +299,34 @@ describe("describePlacementRefusal", () => {
     expect(reason).toContain("gpu");
   });
 });
+
+describe("brokered control", () => {
+  it("is provided on ephemeral, while direct control-api access is not", async () => {
+    // The two halves of MAT-161's placement change, which is the whole
+    // placement-side change: a capability that posts only brokered actions is
+    // placeable on a container; one that needs the loopback API itself is not.
+    expect(provides("ephemeral", "brokered-control")).toBe(true);
+    expect(provides("ephemeral", "control-api")).toBe(false);
+    expect(provides("persistent", "control-api")).toBe(true);
+
+    capabilities({
+      reply: { name: "reply", requirements: ["brokered-control"] },
+      purge: { name: "purge", requirements: ["control-api"] },
+    });
+
+    const brokered = await checkPlacement({
+      capabilities: ["reply"],
+      executor: "ephemeral",
+      capabilitiesDir: "/caps",
+    });
+    expect(brokered.placeable).toBe(true);
+
+    const direct = await checkPlacement({
+      capabilities: ["purge"],
+      executor: "ephemeral",
+      capabilitiesDir: "/caps",
+    });
+    expect(direct.placeable).toBe(false);
+    expect(describePlacementRefusal(direct)).toContain("reachable from the orchestrator only");
+  });
+});

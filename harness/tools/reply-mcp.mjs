@@ -20,6 +20,8 @@
  *
  * Env:
  *   PORTAL_URL          — Base URL for the portal control API (default: http://localhost:3000)
+ *   CADDIE_CONTROL_URL  — Full control endpoint, overriding the above. Set by the
+ *                         ephemeral runner to the in-container broker.
  *   CADDIE_REPLY_TARGET — JSON reply target injected by the harness for this run
  */
 
@@ -28,6 +30,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const PORTAL_URL = process.env.PORTAL_URL || "http://localhost:3000";
+/**
+ * Where this tool posts. The portal's control API on the orchestrator; the
+ * container's loopback broker on a cloud run, which queues the call for the
+ * orchestrator's own poll to collect and execute — the control API is not
+ * reachable from a container and deliberately stays that way. Either way the
+ * answer is the control API's own, so there is nothing here to branch on. See
+ * harness/src/executor/control-broker.ts.
+ */
+const CONTROL_URL =
+  process.env.CADDIE_CONTROL_URL || `${PORTAL_URL}/api/control`;
 
 const server = new Server(
   { name: "reply", version: "0.1.0" },
@@ -101,7 +113,7 @@ async function handleReply(args) {
     };
   }
 
-  const res = await fetch(`${PORTAL_URL}/api/control`, {
+  const res = await fetch(CONTROL_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action: "reply", replyTarget, message, replyAll }),

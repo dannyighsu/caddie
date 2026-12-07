@@ -87,10 +87,31 @@ describe("shipped agent.json: profiles placed on ephemeral", () => {
     expect(coding?.skills).toContain("cloud-coding-session");
   });
 
+  it("the cloud-broker profile keeps exactly the brokered pair", async () => {
+    // The broker's end-to-end test profile (containers/README.md): `cloud`
+    // plus the two capabilities the broker carries, and nothing else. It is
+    // placeable only *because* the broker exists — before MAT-161 the same
+    // profile would have been refused — so this doubles as the assertion that
+    // `brokered-control` is provided on ephemeral.
+    const agent = await shippedAgent();
+    const profile = agent.profiles?.["cloud-broker"];
+    expect(profile, "no `cloud-broker` profile in agent.json").toBeDefined();
+    expect(profile?.executor).toBe("ephemeral");
+
+    const effective = resolveProfileCapabilities(agent.capabilities ?? [], profile);
+    expect(effective).toContain("reply");
+    expect(effective).toContain("email-team");
+    for (const name of ["egress", "email", "purge", "introspect"]) {
+      expect(effective, `${name} needs more than the broker's allowlist`).not.toContain(name);
+    }
+  });
+
   it("the cloud profile exists and keeps nothing that needs the control API", async () => {
-    // It is the smoke-test profile for the ephemeral lane (containers/README.md).
-    // Dropping `reply` is not an oversight: a cloud run's result comes home
-    // through the dispatcher, and brokering the control API is MAT-161.
+    // It is the smoke-test profile for the ephemeral lane (containers/README.md),
+    // and stays the minimal one: it proves a container runs the agent, with
+    // nothing else in the way. `reply` is now brokerable (MAT-161) but belongs
+    // to `cloud-broker`, which exists so that this profile keeps testing one
+    // thing.
     const agent = await shippedAgent();
     const cloud = agent.profiles?.cloud;
     expect(cloud, "no `cloud` profile in agent.json").toBeDefined();

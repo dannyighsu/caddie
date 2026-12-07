@@ -58,6 +58,8 @@ A capability declares what it needs from its host in its own declaration file:
 | `persistent-profile` | a browser profile directory that survives between runs |
 | `stable-egress-ip` | the same outbound IP, run after run |
 | `host-browser` | the host machine's own Chrome, with real logins |
+| `control-api` | direct access to the loopback control API — `run`, `schedule`, `purge`, `introspect` |
+| `brokered-control` | *a route* to the control API, direct or brokered (below) |
 
 Omit the field for a capability that runs anywhere, which is nearly all of
 them. The declarations and the requirement vocabulary are
@@ -82,9 +84,10 @@ Two properties worth keeping:
 
 - **`persistent` satisfies every requirement, including one the table has never
   heard of.** It is a real machine; a requirement invented later is still
-  something it has. `ephemeral` provides none, so an unrecognized requirement
-  fails closed in the direction that matters — the work stays on the machine
-  that definitely has what it needs.
+  something it has. `ephemeral` provides only what something has been built to
+  provide for it — today that is `brokered-control` and nothing else — so an
+  unrecognized requirement fails closed in the direction that matters: the work
+  stays on the machine that definitely has what it needs.
 - **An unreadable declaration never refuses a run.** A missing or malformed
   capability file already leaves that capability unmounted with a warning from
   the resolver, and the run proceeds without it. Placement must not be the
@@ -351,9 +354,102 @@ tells the agent which of the two regimes it is in — so a cloud run is told its
 final text is the response rather than being handed a `reply` tool it hasn't
 got.
 
-What the relay doesn't give you is an *unprompted* interim message from a cloud
-run ("still going, found something odd"); that needs the brokered control
-channel (MAT-161). Everything else about the back-and-forth works without it.
+The relay is still how a cloud *conversation* is answered. What the broker adds
+(next section) is the ability for a run to speak **before it finishes** — an
+interim "still going, found something odd" — and to reach the team at all.
+
+## Brokered control: how a container reaches an API it cannot reach
+
+`/api/control` — the endpoint behind `reply`, `email_team`, `egress`, `purge`
+and `introspect` — is **unauthenticated**. Its entire security model is "you are
+on this machine or on the tailnet", and its actions include `run`, `schedule`
+and `purge`. So the obvious move, putting it on the internet behind a bearer
+token, is the one thing this does not do: a leaked credential there is not
+"someone can send a reply", it is arbitrary agent execution and content
+deletion.
+
+**The direction is inverted instead. The container never dials home.** The
+orchestrator already holds the connection — it posts a run and polls it — so the
+control channel rides inside that poll:
+
+```
+ container                                   orchestrator
+ ─────────                                   ────────────
+ agent calls `reply` (MCP tool)
+   └─► POST 127.0.0.1:8081/control   ──┐
+         { action, ...payload }        │  queued in the runner
+                                       │
+                                       │  GET /run/{id}?awaitControl=1  ◄── long poll
+                                       │    → { status, pending: [...] }
+                                       │
+                                       │  authorized and executed against the
+                                       │  LOCAL control API, per run
+                                       │
+                                       └─ POST /run/{id}/control-results
+   ◄── the tool's call returns
+```
+
+The code is `harness/src/executor/control-broker.ts` (both halves — the queue
+and the authorization), the queue's wiring in `harness/src/executor/runner.ts`,
+the loopback listener in `containers/runner/server.mjs`, and the poll loop in
+`harness/src/executor/remote.ts`.
+
+### What may be brokered, and why so little
+
+| Action | Brokered | Why |
+|---|---|---|
+| `reply` | yes | answers the conversation the run is handling; the destination is supplied by the orchestrator, not the caller |
+| `email_team` | yes | reaches the team roster, which the portal resolves |
+| `purge` | no | content deletion |
+| `run`, `schedule`, `trigger` | no | arbitrary agent execution |
+| `introspect` | no | one run reading another run's transcript, and no use case yet |
+
+`BROKERED_ACTIONS` is the list. The two that are on it are the two whose
+destination the agent cannot name — which is what makes them safe to expose to
+a container that may be running a repository nobody has read.
+
+Capabilities say which side they are on in their own declaration:
+`reply.json` and `email-team.json` require `brokered-control` and are therefore
+placeable on `ephemeral`; `egress`, `email`, `purge` and `introspect` keep
+requiring `control-api` and stay refused there. Moving a capability across
+means widening the allowlist to match, and
+`control-broker.shipped.test.ts` fails if the two drift apart.
+
+### Three properties an authenticated public API would not have
+
+1. **The control API stays loopback-only.** No new internet-reachable surface.
+2. **Authorization is server-side and per-run.** The orchestrator knows the
+   run's identity, conversation and trust tier, so it refuses anything outside
+   that scope. With a public API the token *is* the authorization: anything the
+   token can present, the token can do.
+3. **The reply target never leaves the machine.** A local run gets
+   `CADDIE_REPLY_TARGET`; a cloud run gets the placeholder `{"brokered":true}`,
+   and the broker supplies the real destination when it executes the call —
+   overwriting whatever came back from the container. A cloud run that cloned a
+   hostile repository cannot be talked into answering someone new.
+
+### Costs, honestly
+
+- **Latency.** A 5-second poll tick is too slow for a `reply`, so
+  `?awaitControl=1` holds the request open for up to 25 seconds and answers the
+  moment a call is queued or the run ends.
+- **It is RPC, not fire-and-forget.** `email_team` returns which members it
+  reached, so every call carries a `callId` and the answer travels back into
+  the container. A call the run ends without an answer to is failed rather than
+  left hanging.
+- **The broker is not a loopback for everything.** It is an allowlist of two
+  actions, and widening it is a decision about what a container may make this
+  machine do.
+- **It does not by itself make inbound cloud runs work.** That also needs
+  session continuity to survive a container sleeping (MAT-155). Inbound runs
+  stay on the orchestrator until both are real.
+
+### Trying it
+
+`cloud-broker` is the profile for it: the `cloud` smoke profile plus `reply`
+and `email-team`, and nothing else. It is placeable *because* the broker exists
+— the same profile would have been refused at placement before. See
+`containers/README.md` § Smoke test.
 
 ## Opening a session from a channel
 
@@ -438,13 +534,14 @@ still open:
   the seam rots.
 - **`docs/SETUP.md` is macOS/Homebrew-only throughout**, which is fine for the
   orchestrator; the container image carries its own Debian equivalents.
-- **Unprompted egress from a cloud run.** The control API is loopback/tailnet-
-  only, so `reply` and friends declare `control-api` and are refused on
-  `ephemeral`. An inbound conversation can still run there — the orchestrator
-  relays (above) — but a cloud run cannot speak except by finishing.
+- **Inbound conversations on `ephemeral`.** `reply` and `email_team` are
+  brokered now (above), so the capability side is done; what is still missing is
+  session continuity across a container sleep (MAT-155). Until that is real,
+  inbound runs stay on the orchestrator.
 - **Starting a cloud conversation from a channel.** Inbound threads are created
   on the default profile by design ("profiles are an explicit choice, never
   inferred from message text"), so today only the portal console can open a
   conversation that pins to `ephemeral`.
-- **Nothing has run on Cloudflare yet.** The worker and image are unexercised
-  against a real deploy.
+- **The broker has not carried a real `reply` yet.** The loop is tested on both
+  sides and end to end against a fake control API; what it has not done is send
+  a message a person received, which is what the `cloud-broker` profile is for.

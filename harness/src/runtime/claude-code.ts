@@ -42,6 +42,13 @@ const AGENT_ENV_NAMES = new Set([
   "NODE_EXTRA_CA_CERTS",
   // Read by the agent's own tools, hooks and skills
   "PORTAL_URL",   // the control API, called by every egress tool and the trace hooks
+  // Where `reply` and `email_team` post when the control API is not reachable
+  // from here: the broker inside the container, on loopback. Set by the
+  // ephemeral runner, absent on the orchestrator, and an address rather than a
+  // secret — which is why it travels here and not in the agent's `.env`, where
+  // the run context would list it as a credential the run holds. See
+  // executor/control-broker.ts.
+  "CADDIE_CONTROL_URL",
   "GOG_ACCOUNT",  // the google-workspace skill's default account
 ]);
 const AGENT_ENV_PREFIXES = ["LC_", "XDG_", "ANTHROPIC_", "CLAUDE_"];

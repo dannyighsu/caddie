@@ -229,3 +229,111 @@ describe("the runner's branch discipline", () => {
     }
   });
 });
+
+/**
+ * The control broker's wiring inside the runner (MAT-161). The queue's own
+ * behaviour is control-broker.test.ts; what matters here is that a call made
+ * by a tool in this container reaches the orchestrator's poll, that the answer
+ * finds the tool, and that nothing is left blocked when the run ends.
+ */
+describe("the runner's control broker", () => {
+  /** A runner whose run blocks until `release` is called. */
+  function blockingRunner() {
+    let release!: () => void;
+    const started = new Promise<void>((r) => (release = r));
+    let launched!: () => void;
+    const inFlight = new Promise<void>((r) => (launched = r));
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      controlUrl: "http://127.0.0.1:8081/control",
+      launcher: {
+        launch: async () => {
+          launched();
+          await started;
+          return ok("done");
+        },
+      },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest)!;
+    return { runner, runId, release, inFlight };
+  }
+
+  async function settled(runner: ReturnType<typeof createRunner>, runId: string) {
+    for (let i = 0; i < 200 && runner.status(runId)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  it("carries a call to the poll, and the answer back to the caller", async () => {
+    const { runner, runId, release, inFlight } = blockingRunner();
+    await inFlight;
+
+    const pendingCall = runner.submitControl("reply", { message: "on it" });
+
+    // The long poll is what collects it — immediately, not on a timer.
+    const status = await runner.statusAwait(runId, 5_000);
+    expect(status?.status).toBe("running");
+    expect(status?.pending).toHaveLength(1);
+    expect(status?.pending?.[0].action).toBe("reply");
+    expect(status?.pending?.[0].payload).toEqual({ message: "on it" });
+
+    runner.settleControl([
+      { callId: status!.pending![0].callId, status: 200, body: { success: true } },
+    ]);
+    await expect(pendingCall).resolves.toMatchObject({ status: 200 });
+
+    release();
+    await settled(runner, runId);
+  });
+
+  it("refuses a call when no run is in flight", async () => {
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: { launch: async () => ok("done") },
+    });
+    // Nothing has been started, so there is no run identity to authorize
+    // against — and the orchestrator would have nothing to scope it to.
+    const result = await runner.submitControl("reply", { message: "hello?" });
+    expect(result.status).toBe(409);
+  });
+
+  it("answers a parked poll as soon as the run finishes", async () => {
+    // Without waking the poll on completion, every cloud turn ends with up to
+    // a full hold of dead air.
+    const { runner, runId, release, inFlight } = blockingRunner();
+    await inFlight;
+
+    const parked = runner.statusAwait(runId, 30_000);
+    release();
+    const status = await parked;
+    expect(status?.status).toBe("done");
+  });
+
+  it("fails a call the run ended without answering", async () => {
+    const { runner, runId, release, inFlight } = blockingRunner();
+    await inFlight;
+    const abandoned = runner.submitControl("reply", { message: "never answered" });
+    release();
+    await settled(runner, runId);
+
+    const result = await abandoned;
+    expect(result.status).toBe(503);
+    expect((result.body as { error: string }).error).toContain("not performed");
+  });
+
+  it("tells the run where to post control calls", async () => {
+    // The tools read CADDIE_CONTROL_URL; without it they post to a portal that
+    // is not reachable from a container.
+    delete process.env.CADDIE_CONTROL_URL;
+    const { runner, runId, release, inFlight } = blockingRunner();
+    await inFlight;
+    expect(process.env.CADDIE_CONTROL_URL).toBe("http://127.0.0.1:8081/control");
+    release();
+    await settled(runner, runId);
+    delete process.env.CADDIE_CONTROL_URL;
+  });
+});

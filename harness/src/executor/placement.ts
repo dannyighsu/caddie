@@ -32,11 +32,20 @@ import { DENY_ALL_POLICY, hostOnlyRefs, type SecretPolicy } from "./secrets.js";
  * `persistent` is the orchestrator machine itself, so it satisfies every
  * requirement by construction — including one this table has never heard of,
  * which is why it isn't enumerated here. `ephemeral` is a fresh container with
- * no stable identity, and provides none of them. Shipping browser profile state
- * to containers and dedicated egress IPs are both out of scope by decision, so
- * this list is empty on purpose rather than pending.
+ * no stable identity, so it provides only what something has been built to
+ * provide for it.
+ *
+ * `brokered-control` is the one such thing: a container reaches the control API
+ * over the dispatcher's own poll, so a capability that posts only brokered
+ * actions is placeable there (./control-broker.ts, MAT-161). `control-api`
+ * itself is deliberately *not* here — the unauthenticated loopback API is still
+ * reachable from the orchestrator and nowhere else, and the capabilities that
+ * need more than the broker's allowlist stay refused.
+ *
+ * Shipping browser profile state to containers and dedicated egress IPs remain
+ * out of scope by decision rather than pending.
  */
-const EPHEMERAL_PROVIDES: readonly CapabilityRequirement[] = [];
+const EPHEMERAL_PROVIDES: readonly CapabilityRequirement[] = ["brokered-control"];
 
 /** Whether an executor class satisfies one requirement. */
 export function provides(executor: ExecutorClass, requirement: string): boolean {
