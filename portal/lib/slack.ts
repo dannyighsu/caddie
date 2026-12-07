@@ -20,6 +20,7 @@ import {
 } from "./db";
 import type { ThreadContext } from "./thread-context";
 import type { SlackBlock } from "./slack-blocks";
+import { toMrkdwn } from "./slack-mrkdwn";
 import {
   collectChannels,
   type ConversationsListPage,
@@ -63,6 +64,12 @@ function getWebClient(): WebClient {
  * Post a message to a channel. With `blocks`, `text` becomes the notification /
  * fallback text Slack shows where blocks can't render (push notifications,
  * notification previews, older clients) — which is what Slack's API expects.
+ *
+ * Text is translated from Markdown to `mrkdwn` on the way out. Every sender
+ * here writes Markdown — agents because that is what a model writes, the
+ * portal because the same strings are shown in the UI and mailed — and Slack
+ * renders Markdown as its own source. See ./slack-mrkdwn, which leaves
+ * hand-written `mrkdwn` alone, so this is the one place that has to know.
  */
 export async function sendMessage(
   channel: string,
@@ -71,7 +78,7 @@ export async function sendMessage(
 ): Promise<string | undefined> {
   const result = await getWebClient().chat.postMessage({
     channel,
-    text,
+    text: toMrkdwn(text),
     ...(options?.blocks && { blocks: options.blocks as unknown as KnownBlock[] }),
   });
   return result.ts;
@@ -85,7 +92,7 @@ export async function replyInThread(
 ): Promise<void> {
   await getWebClient().chat.postMessage({
     channel,
-    text,
+    text: toMrkdwn(text),
     thread_ts: threadTs,
     ...(options?.blocks && { blocks: options.blocks as unknown as KnownBlock[] }),
   });
@@ -101,7 +108,7 @@ export async function updateMessage(
   await getWebClient().chat.update({
     channel,
     ts,
-    text,
+    text: toMrkdwn(text),
     blocks: blocks as unknown as KnownBlock[],
   });
 }
@@ -136,7 +143,7 @@ export async function uploadFile(
     file: file.data,
     filename: file.filename,
     title: file.title ?? file.filename,
-    initial_comment: text,
+    initial_comment: toMrkdwn(text),
   };
   const send = () =>
     client.filesUploadV2(threadTs ? { ...upload, thread_ts: threadTs } : upload);

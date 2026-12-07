@@ -78,6 +78,26 @@ run's final text. Two reasons, either sufficient:
   ([EXECUTORS.md](EXECUTORS.md)).
 - `reply` threads by design, and a code channel wants top-level posts.
 
+### Formatting: Markdown in, `mrkdwn` out
+
+The agent writes Markdown. Slack's `text` field is not Markdown — it is
+`mrkdwn`, where bold is one asterisk, links are `<url|label>` and headings do
+not exist — so an answer posted verbatim arrives with `## What I built`,
+`**bold**` and `[PR](url)` printed as their own source.
+
+`portal/lib/slack-mrkdwn.ts` translates on the way out, called from the
+transport functions in `portal/lib/slack.ts` so every outbound post gets it
+rather than each of the callers remembering to. It is idempotent and never
+reinterprets text that is already `mrkdwn`, which is what makes one call site
+per transport function safe: the same strings also carry hand-built `mrkdwn`
+like the `*[from]*` attribution and the `<url|View trace>` link.
+
+Headings become bold lines, bullets become `•`, and a pipe table becomes a
+fenced block of padded columns, because Slack has no table and a pipe table
+wraps into rubble. Fenced code and inline code pass through untouched. Block
+Kit `blocks` are left alone — a caller that supplies them built the layout
+deliberately, and its `text` is only the notification fallback.
+
 ### Which profile a new channel runs
 
 A new code-channel conversation starts on `SLACK_CODE_CHANNEL_PROFILE`, set in
