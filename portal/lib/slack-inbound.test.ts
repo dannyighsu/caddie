@@ -102,9 +102,59 @@ test("a file upload is answered, with or without words", () => {
   );
 });
 
+test("a forwarded message with no comment is answered, not skipped as empty", () => {
+  // The regression: Slack puts a forward's content in `attachments`, so the
+  // event's `text` is empty and the message was dropped before this.
+  const attachments = [
+    {
+      is_msg_unfurl: true,
+      is_share: true,
+      author_name: "Jane Doe",
+      channel_name: "general",
+      text: "Friday at 12 works.",
+    },
+  ];
+  const decision = decideDirectMessage(im({ text: "", attachments }), BOT);
+  assert.equal(decision.action, "handle");
+  assert.equal(
+    decision.action === "handle" && decision.text,
+    "[forwarded Slack message from Jane Doe in #general]\nFriday at 12 works.",
+  );
+});
+
+test("a comment typed with a forward is kept, ahead of the forward", () => {
+  const attachments = [{ is_msg_unfurl: true, author_name: "Jane", text: "Friday at 12 works." }];
+  const decision = decideDirectMessage(im({ text: "book it", attachments }), BOT);
+  assert.equal(decision.action === "handle" && decision.text.startsWith("book it\n\n["), true);
+});
+
+test("a forward into a group DM still needs a mention", () => {
+  const attachments = [{ is_msg_unfurl: true, author_name: "Jane", text: "Friday works." }];
+  assert.equal(decideDirectMessage(mpim({ text: "", attachments }), BOT).action, "skip");
+  assert.equal(
+    decideDirectMessage(mpim({ text: `<@${BOT}>`, attachments }), BOT).action,
+    "handle",
+  );
+});
+
+test("files on a forwarded message are handed over with the message's own", () => {
+  const own = { name: "mine.png" };
+  const forwarded = { name: "theirs.pdf" };
+  const event = im({
+    subtype: "file_share",
+    text: "",
+    files: [own],
+    attachments: [{ is_msg_unfurl: true, author_name: "Jane", files: [forwarded] }],
+  });
+  const decision = decideDirectMessage(event, BOT);
+  assert.deepEqual(decision.action === "handle" && decision.files, [own, forwarded]);
+});
+
 test("an empty message is ignored", () => {
   assert.equal(decideDirectMessage(im({ text: "" }), BOT).action, "skip");
   assert.equal(decideDirectMessage(mpim({ text: `<@${BOT}>` }), BOT).action, "skip");
+  // An attachment Slack sent with nothing in it is not content either.
+  assert.equal(decideDirectMessage(im({ text: "", attachments: [{}] }), BOT).action, "skip");
 });
 
 test("messages outside DMs are ignored", () => {
