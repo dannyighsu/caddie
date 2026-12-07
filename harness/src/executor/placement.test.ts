@@ -262,6 +262,7 @@ describe("describePlacementRefusal", () => {
       executor: "ephemeral",
       placeable: false,
       blocked: [{ capability: "browser", unmet: ["persistent-profile", "stable-egress-ip"] }],
+      unproxyable: [],
       unreadable: [],
     });
 
@@ -283,6 +284,7 @@ describe("describePlacementRefusal", () => {
           hostSecrets: ["NOTION_INTERNAL_TOKEN"],
         },
       ],
+      unproxyable: [],
       unreadable: [],
     });
     expect(reason).toContain("credentials the install keeps on the orchestrator");
@@ -294,6 +296,7 @@ describe("describePlacementRefusal", () => {
       executor: "ephemeral",
       placeable: false,
       blocked: [{ capability: "odd", unmet: ["gpu"] }],
+      unproxyable: [],
       unreadable: [],
     });
     expect(reason).toContain("gpu");

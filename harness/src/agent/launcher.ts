@@ -31,6 +31,7 @@ import {
 import { commandPolicyFor } from "../policy/command-policy.js";
 import { runResolvers } from "../resolver/runner.js";
 import { checkPlacement, describePlacementRefusal } from "../executor/placement.js";
+import { resolveProxyCapabilities, withProxyStub } from "../executor/mcp-proxy.js";
 import { DEFAULT_EXECUTOR } from "../executor/types.js";
 import { loadAgentSecrets, loadSecretPolicy } from "../executor/secrets.js";
 import type { TeamMember } from "../team/roster.js";
@@ -512,9 +513,19 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
           `${Object.keys(baseAgent.profiles ?? {}).join(", ") || "(none)"}`
       );
     }
+    // What this profile may reach back to the orchestrator's own MCP servers
+    // for, which is nothing unless it says otherwise (MAT-170). Resolved before
+    // the capability set because it decides whether the forwarding stub is part
+    // of it: declaring nothing mounts no proxy tool at all, so default deny is
+    // the absence of a capability rather than a check inside one.
+    const proxyCapabilities = resolveProxyCapabilities(profile);
     const agent = {
       ...baseAgent,
-      capabilities: resolveProfileCapabilities(baseAgent.capabilities, profile),
+      capabilities: withProxyStub(
+        resolveProfileCapabilities(baseAgent.capabilities, profile),
+        proxyCapabilities
+      ),
+      proxyCapabilities,
       resolvers: profile?.resolvers ?? baseAgent.resolvers,
       maxTurns: profile?.maxTurns ?? baseAgent.maxTurns,
       timeoutMs: profile?.timeoutMs ?? baseAgent.timeoutMs,
@@ -545,6 +556,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // mount with a blank credential. See ../executor/secrets.ts.
     const placement = await checkPlacement({
       capabilities: agent.capabilities,
+      proxyCapabilities: agent.proxyCapabilities,
       enableChrome: agent.enableChrome,
       executor: agent.executor,
       capabilitiesDir,
@@ -554,6 +566,15 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       const reason = describePlacementRefusal(placement);
       console.error(`[Launcher] ${reason}`);
       return { ok: false, refusal: reason };
+    }
+    if (proxyCapabilities.length > 0) {
+      // Worth a line in the log of every run that has it: a proxied server is
+      // a real credential being used on this machine on a container's behalf,
+      // and "which run reached Linear?" should not need a guess.
+      console.log(
+        `[Launcher] Profile "${input.profile ?? "(base)"}" proxies MCP servers: ` +
+          `${proxyCapabilities.join(", ")}`
+      );
     }
 
     // The runtime for this run: the one the profile (or agent) names, if the

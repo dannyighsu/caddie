@@ -24,7 +24,19 @@ const input: AgentInput = {
 };
 
 const ORCHESTRATOR = "/home/agent/.caddie";
-const CONTAINER = "/workspace";
+/**
+ * The container's workspace, as a *path label*: it only has to be the same
+ * string on both sides for the derived transcript path to match, and these
+ * tests never put a repo there.
+ *
+ * Deliberately not the literal `/workspace`. The runner secures the work tree
+ * it is handed (./worktree.ts), and inside this project's own coding container
+ * `/workspace` is a real checkout — so a plain `pnpm test` there would commit
+ * and push the developer's tree under the runner's name. A path that exists
+ * nowhere makes `secureWorkTree` report `no-repo`, which is what these tests
+ * assume.
+ */
+const CONTAINER = resolve(tmpdir(), "caddie-test-container-workspace");
 
 let home: string;
 beforeEach(async () => {
