@@ -59,8 +59,18 @@ export interface RemoteDispatcherConfig {
   token: string;
   /** The install's secrets, as the policy's input. */
   secrets: () => Promise<Record<string, string>>;
-  /** Which of them may travel (`harness/secrets.json`). */
-  policy: SecretPolicy;
+  /**
+   * Which of them may travel (`harness/secrets.json`), read per run.
+   *
+   * A function rather than a value on purpose. A snapshot taken at
+   * construction has to be filled in by a separate boot step, and when that
+   * step is missing the dispatcher silently holds a deny-all policy: every
+   * secret is withheld, the container starts with no model credential, and the
+   * run dies inside the agent with "Not logged in". Resolving it here, beside
+   * `secrets`, means the policy is read on the run that needs it and there is
+   * no initialization order to get wrong.
+   */
+  policy: () => Promise<SecretPolicy>;
   /**
    * Per-run values minted by the caller rather than read from the install — a
    * short-lived scoped git token, for instance. Called once per run.
@@ -115,6 +125,46 @@ function describeErrorBody(body: string): string | null {
   return text.length > MAX_ERROR_BODY_CHARS
     ? `${text.slice(0, MAX_ERROR_BODY_CHARS)}\u2026`
     : text;
+}
+
+/**
+ * The names Claude Code will authenticate with, in its own order of
+ * precedence. A container has no interactive login and no keychain, so one of
+ * these has to travel with the run or the agent cannot talk to the model at
+ * all.
+ */
+const MODEL_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
+
+/**
+ * Why this run cannot authenticate to the model, or null if it can.
+ *
+ * Checked before dispatch because the failure is otherwise expensive and
+ * opaque: the container starts, the launcher assembles the run, and `claude`
+ * exits with "Not logged in · Please run /login" — which reads like a broken
+ * image rather than a missing environment value. The two causes are distinct
+ * and the message says which one it is: the install never set a credential, or
+ * the export policy withheld the one it has.
+ */
+export function describeMissingModelCredential(
+  env: Record<string, string>,
+  withheld: string[]
+): string | null {
+  if (MODEL_CREDENTIALS.some((name) => env[name])) return null;
+  const blocked = MODEL_CREDENTIALS.filter((name) => withheld.includes(name));
+  if (blocked.length > 0) {
+    return (
+      `No model credential reached the container: ${blocked.join(" and ")} ` +
+      `${blocked.length > 1 ? "are" : "is"} set on this install but withheld by the ` +
+      `export policy. Add ${blocked.length > 1 ? "one of them" : "it"} to ` +
+      `harness/secrets.json § exportable, with the reason it may leave the machine.`
+    );
+  }
+  return (
+    `No model credential to send to the container. A container has no Claude ` +
+    `login, so set CLAUDE_CODE_OAUTH_TOKEN (from \`claude setup-token\`) or ` +
+    `ANTHROPIC_API_KEY where the orchestrator reads it — see ` +
+    `docs/EXECUTORS.md § Model credentials.`
+  );
 }
 
 /**
@@ -203,9 +253,11 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     const { env, withheld } = provisionRunEnv({
       executor: "ephemeral",
       secrets: await secrets(),
-      policy,
+      policy: await policy(),
       perRun: perRunEnv ? await perRunEnv(input) : {},
     });
+    const missingCredential = describeMissingModelCredential(env, withheld);
+    if (missingCredential) return failed(input, missingCredential);
     if (withheld.length > 0) {
       // Not a warning: this is the policy working. It's logged because "the
       // cloud run didn't have X" needs an answer that isn't guesswork.

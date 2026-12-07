@@ -168,6 +168,14 @@ Three properties of that worth knowing, because each one has a sharp edge:
   (MAT-161) eventually handing out a short-lived credential per run instead of
   a long-lived one in the container's environment.
 
+**A cloud run without one is refused before dispatch.** The dispatcher checks
+the provisioned environment for a model credential and fails the run with the
+reason — the install has none, or the export policy withheld the one it has.
+Without that check the failure happens inside the container, where it reads as
+`Not logged in · Please run /login` after a cold start: a message about an
+interactive login, for a run whose actual problem is an environment value on
+the orchestrator.
+
 ## Getting results home
 
 A cloud run's result and its transcript come back in the dispatcher's own poll
