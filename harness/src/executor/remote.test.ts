@@ -24,14 +24,26 @@ const input: AgentInput = {
 };
 
 const ORCHESTRATOR = "/home/agent/.caddie";
-const CONTAINER = "/workspace";
+
+/**
+ * Stands in for `/workspace`, the container's workspace path — and deliberately
+ * a real temp directory rather than that literal. `createRunner` secures the
+ * work tree it is given at the end of every run (worktree.ts), so a hardcoded
+ * `/workspace` means these tests commit and push whatever is in it. That is
+ * nothing on a developer's laptop and the live checkout when the suite runs
+ * inside the image, which is exactly where someone runs it to debug a cloud
+ * run. A temp dir is not a repo, so securing it is the no-op it should be.
+ */
+let CONTAINER: string;
 
 let home: string;
 beforeEach(async () => {
   home = await mkdtemp(resolve(tmpdir(), "caddie-remote-"));
+  CONTAINER = await mkdtemp(resolve(tmpdir(), "caddie-container-"));
 });
 afterEach(async () => {
   await rm(home, { recursive: true, force: true });
+  await rm(CONTAINER, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
 
