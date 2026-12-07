@@ -27,6 +27,11 @@
  *      exactly what must not be depended on.
  *   7. Export the transcript so the result can carry it home.
  *
+ * It also holds the **control broker** — the queue a run's `reply` or
+ * `email_team` lands in, drained by the orchestrator's own poll and answered
+ * from there. The container never reaches the control API itself; see
+ * ./control-broker.ts and MAT-161.
+ *
  * Runs are tracked in memory by `runId` because the container is the thing that
  * holds them: it stays awake between turns (its inactivity timeout), and if it
  * sleeps, its runs are gone — which is exactly what the dispatcher's 404 branch
@@ -40,7 +45,13 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import type { AgentResult } from "../agent/types.js";
 import type { RunDispatcher } from "./dispatch.js";
-import { reviveInput, type RunRequest, type RunStatus } from "./protocol.js";
+import {
+  reviveInput,
+  type ControlResult,
+  type RunRequest,
+  type RunStatus,
+} from "./protocol.js";
+import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
@@ -54,6 +65,15 @@ export interface RunnerConfig {
   workspace: string;
   /** Home directory holding `.claude/projects`. Defaults to the real one. */
   home?: string;
+  /**
+   * Where inside the container the agent's tools post control calls, e.g.
+   * `http://127.0.0.1:8081/control`. Written into the run's environment as
+   * `CADDIE_CONTROL_URL`, which is what makes `reply` and `email_team` post to
+   * the broker instead of to a portal that isn't reachable from here. Omit on
+   * a runner with no broker in front of it and those tools fail as they would
+   * with no portal — which is the honest outcome, not a silent no-op.
+   */
+  controlUrl?: string;
   /**
    * How long a finished run's result is kept for collection. The dispatcher
    * polls every few seconds, so this only has to outlive a brief network
@@ -137,10 +157,29 @@ export function createRunner(config: RunnerConfig) {
     agentDir,
     workspace,
     home,
+    controlUrl,
     resultTtlMs = DEFAULT_RESULT_TTL_MS,
   } = config;
 
   const runs = new Map<string, TrackedRun>();
+  const control = createControlBroker();
+
+  /**
+   * Polls parked on `statusAwait`, woken when a run finishes.
+   *
+   * A long poll waits on two things — a queued control call, or the run ending
+   * — and only the broker can signal the first. Without this the poll that
+   * happens to be parked when a run completes waits out its full hold before
+   * reporting a result that was ready immediately, which lands as seconds of
+   * dead air at the end of every cloud turn.
+   */
+  let finishWatchers: Array<() => void> = [];
+
+  function announceFinished(): void {
+    const waiting = finishWatchers;
+    finishWatchers = [];
+    for (const wake of waiting) wake();
+  }
 
   function sweep(): void {
     const cutoff = Date.now() - resultTtlMs;
@@ -163,6 +202,11 @@ export function createRunner(config: RunnerConfig) {
     let result: AgentResult;
     try {
       await materializeEnv(request.env, agentDir);
+      // Deliberately `process.env` and not the agent's `.env`: it is a local
+      // address, not a secret, and everything in that file is listed to the run
+      // as a secret it holds. The runtime's environment allowlist carries it
+      // through to the agent's process (see runtime/claude-code.ts).
+      if (controlUrl) process.env.CADDIE_CONTROL_URL = controlUrl;
       // After materializeEnv, which is what puts GH_TOKEN in `process.env`.
       await setupGitCredential();
       if (request.transcript) {
@@ -214,6 +258,14 @@ export function createRunner(config: RunnerConfig) {
       status: { status: "done", result, ...(transcript ? { transcript } : {}) },
       finishedAt: Date.now(),
     });
+    // Anything the agent queued and never got an answer to is dead now: the
+    // run that would have authorized it has ended, so no poll will collect it.
+    // Failing it is kinder than leaving a tool blocked until the container
+    // sleeps, and it is the orchestrator's refusal message in miniature.
+    control.abortAll(
+      "The run ended before the orchestrator answered this call, so it was not performed."
+    );
+    announceFinished();
     sweep();
   }
 
@@ -244,7 +296,59 @@ export function createRunner(config: RunnerConfig) {
 
     /** The run's status, or null if this container never had it (or forgot it). */
     status(runId: string): RunStatus | null {
-      return runs.get(runId)?.status ?? null;
+      const tracked = runs.get(runId);
+      if (!tracked) return null;
+      const pending = control.drain();
+      return pending.length > 0 ? { ...tracked.status, pending } : tracked.status;
+    },
+
+    /**
+     * The run's status, held until there is something to say: a queued control
+     * call, the run finishing, or `timeoutMs`.
+     *
+     * This is what makes a brokered `reply` feel like a local one. The
+     * dispatcher's plain poll runs on a multi-second timer, and a person
+     * waiting on an answer notices that; holding the request open instead means
+     * the call is collected as soon as the tool makes it.
+     */
+    async statusAwait(runId: string, timeoutMs: number): Promise<RunStatus | null> {
+      const tracked = runs.get(runId);
+      if (!tracked) return null;
+      if (tracked.status.status === "running" && control.queued() === 0) {
+        await Promise.race([
+          control.waitForWork(timeoutMs),
+          new Promise<void>((resolve) => finishWatchers.push(resolve)),
+        ]);
+      }
+      const current = runs.get(runId);
+      if (!current) return null;
+      const pending = control.drain();
+      return pending.length > 0 ? { ...current.status, pending } : current.status;
+    },
+
+    /**
+     * Queue a control call from inside the container and wait for the
+     * orchestrator's answer. Refused when nothing is running: a call with no
+     * run behind it has no identity to authorize it against.
+     */
+    submitControl(action: string, payload: Record<string, unknown>) {
+      if (!busyNow()) {
+        return Promise.resolve({
+          callId: "",
+          status: 409,
+          body: {
+            error:
+              "No run is in flight in this container, so there is nothing to " +
+              "authorize this call against.",
+          },
+        } satisfies ControlResult);
+      }
+      return control.submit(action, payload);
+    },
+
+    /** Deliver the orchestrator's answers to the calls it collected. */
+    settleControl(results: ControlResult[]): void {
+      control.settle(results);
     },
 
     /** Whether any run is still in flight — the container's "don't sleep" signal. */

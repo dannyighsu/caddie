@@ -24,6 +24,8 @@
  *
  * Env:
  *   PORTAL_URL        — Base URL for the portal control API (default: http://localhost:3000)
+ *   CADDIE_CONTROL_URL — Full control endpoint, overriding the above. Set by the
+ *                        ephemeral runner to the in-container broker.
  *   CADDIE_TEAM       — JSON [{ id, name }] of the roster, set by the launcher
  */
 
@@ -32,6 +34,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const PORTAL_URL = process.env.PORTAL_URL || "http://localhost:3000";
+/**
+ * Where this tool posts. The portal's control API on the orchestrator; the
+ * container's loopback broker on a cloud run, which queues the call for the
+ * orchestrator's own poll to collect and execute — the control API is not
+ * reachable from a container and deliberately stays that way. Either way the
+ * answer is the control API's own, so there is nothing here to branch on. See
+ * harness/src/executor/control-broker.ts.
+ */
+const CONTROL_URL =
+  process.env.CADDIE_CONTROL_URL || `${PORTAL_URL}/api/control`;
 
 /** The roster's ids and names, as the launcher passed them. No addresses. */
 function roster() {
@@ -120,7 +132,7 @@ async function handleEmailTeam(args) {
 
   let result;
   try {
-    const res = await fetch(`${PORTAL_URL}/api/control`, {
+    const res = await fetch(CONTROL_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

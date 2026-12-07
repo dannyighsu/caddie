@@ -12,6 +12,14 @@
       "grant": "user",
       "executor": "ephemeral"
     },
+    "cloud-broker": {
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "addCapabilities": ["web-search"],
+      "skills": [],
+      "enableChrome": false,
+      "grant": "user",
+      "executor": "ephemeral"
+    },
     "coding": {
       "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
       "addCapabilities": ["web-search"],

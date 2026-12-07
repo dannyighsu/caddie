@@ -13,6 +13,8 @@ portal ──createDispatcher()──► persistent: in-process launcher
                                              │              input.branch ──┐
                                              │ GET  /run/{id} → result + transcript
                                              │              result.branch ─┘
+                                             │       ?awaitControl=1 → + pending
+                                             │ POST /run/{id}/control-results
                                              ▼
                                  Worker (routes by lane)
                                              ▼
@@ -24,6 +26,13 @@ portal ──createDispatcher()──► persistent: in-process launcher
 The container runs the **same launcher** as the orchestrator: same agent
 definition, skills, placement check and permission policy. Only the machine
 differs.
+
+The poll is also the **control channel**. A run's `reply` or `email_team` posts
+to a loopback-only listener inside the container (`127.0.0.1:8081/control`, not
+the port the Worker fronts); the orchestrator's own poll collects the call,
+authorizes it against the run it holds, executes it against the local control
+API and posts the answer back. The control API itself stays unreachable from the
+container, which is the point — see docs/EXECUTORS.md § Brokered control.
 
 ## Build and deploy
 
@@ -105,6 +114,32 @@ home, and the response carries the run's output. A cloud run on this profile
 cannot `reply` or send mail — those capabilities need the control API, which is
 MAT-161 — so the control-API response and the portal's trace view are how you
 read it.
+
+### The broker
+
+`cloud-broker` is `cloud` plus `reply` and `email-team` — the two capabilities
+the control broker carries, and the only ones. The profile is placeable on a
+container *because* the broker exists; before it, placement refused the same
+capability set outright.
+
+```bash
+# `email_team` needs no conversation: it reaches the roster, which the portal
+# resolves. So this proves the whole loop on a single control-API run.
+curl -s -X POST localhost:3000/api/control \
+  -H 'content-type: application/json' \
+  -d '{"action":"run","profile":"cloud-broker","prompt":"Use email_team to send the team a one-line message saying the control broker works, and include the hostname you are running on. Then stop."}'
+```
+
+What that proves, in order: the tool found `CADDIE_CONTROL_URL` and posted to
+the in-container broker; the long poll collected the call; the orchestrator
+authorized it and executed it against its own control API; and the answer
+travelled back, so the tool reported a real result rather than timing out. The
+portal log shows `[RemoteExecutor] Brokering "email_team" for run …`.
+
+`reply` needs a conversation, since the destination is supplied by the
+orchestrator from the conversation's own record — so exercise it by starting a
+conversation on the profile (`/api/agent/run`) rather than from a one-off
+control run, which is refused with exactly that reason.
 
 Worth checking on the first run:
 

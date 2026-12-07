@@ -131,11 +131,28 @@ export {
 export {
   serializeInput,
   reviveInput,
+  BROKERED_REPLY_TARGET,
+  CONTROL_POLL_HOLD_MS,
+  type ControlCall,
+  type ControlResult,
+  type ControlResultsRequest,
   type RunRequest,
   type RunAccepted,
   type RunStatus,
   type SerializedAgentInput,
 } from "./executor/protocol.js";
+// The control broker: how a run in a container reaches an API that is
+// reachable from the orchestrator only. See MAT-161.
+export {
+  createControlBroker,
+  authorizeControlCall,
+  executeControlCall,
+  isBrokeredAction,
+  BROKERED_ACTIONS,
+  type BrokeredAction,
+  type BrokerScope,
+  type ControlBroker,
+} from "./executor/control-broker.js";
 
 // Permission policy (single source of truth: harness/permissions.json)
 export {

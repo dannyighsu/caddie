@@ -235,7 +235,9 @@ the grid total and should stay identical to it).
 The agent's process doesn't inherit the portal's environment wholesale. The
 runtime passes an allowlist (`AGENT_ENV_NAMES` in
 `harness/src/runtime/claude-code.ts`): OS basics, proxies, `PORTAL_URL`,
-`GOG_ACCOUNT`, and `ANTHROPIC_*` and `CLAUDE_*`. A compliant run gets the same
+`CADDIE_CONTROL_URL` (where `reply` and `email_team` post — the portal locally,
+the in-container broker on a cloud run), `GOG_ACCOUNT`, and `ANTHROPIC_*` and
+`CLAUDE_*`. A compliant run gets the same
 list minus those last two prefixes, plus the Bedrock credentials mapped onto
 `AWS_*` (`opencodeBaseEnv` in `harness/src/runtime/opencode.ts`; see
 [RUNTIMES.md](./RUNTIMES.md#credentials)). The Postgres and Redis URLs,

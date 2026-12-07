@@ -7,13 +7,28 @@
  * permission policy are all the same code that runs on the orchestrator. The
  * only thing different about a run here is the machine.
  *
- *   POST /run          -> { runId }      accept a run and start it
- *   GET  /run/{runId}  -> RunStatus      poll until status is "done"
- *   GET  /health       -> { ok, busy }   liveness, and whether a run is in flight
+ *   POST /run                        -> { runId }    accept a run and start it
+ *   GET  /run/{runId}                -> RunStatus    poll until "done"
+ *   GET  /run/{runId}?awaitControl=1 -> RunStatus    the same, held open until
+ *                                                    there is something to say
+ *   POST /run/{runId}/control-results               answers to brokered calls
+ *   GET  /health                     -> { ok, busy } liveness
  *
  * Auth is a bearer token (EXECUTOR_TOKEN) compared in constant time. It is the
  * only thing between this and whoever can reach the port, so the server refuses
  * to start without one rather than coming up open.
+ *
+ * **A second server, on loopback only.** The agent's `reply` and `email_team`
+ * post to `POST /control` on `CONTROL_PORT`, bound to 127.0.0.1 and
+ * deliberately not the port the Worker fronts. Those calls are queued for the
+ * orchestrator's poll to collect, authorize and execute — the container never
+ * reaches the control API itself. Two reasons it is its own listener rather
+ * than another route here: the Worker proxies every path on the public port, so
+ * a route there would be an internet-facing way to inject control calls behind
+ * nothing but the shared executor token; and a socket bound to 127.0.0.1 is a
+ * claim the kernel enforces, where a route that merely skips an auth check is
+ * one line away from being wrong. See harness/src/executor/control-broker.ts
+ * and MAT-161.
  */
 
 import { createServer } from "node:http";
@@ -23,11 +38,14 @@ import {
   createLauncher,
   createRunner,
   createRuntime,
+  CONTROL_POLL_HOLD_MS,
 } from "../../harness/dist/index.js";
 
 const HARNESS_ROOT = process.env.HARNESS_ROOT ?? "/caddie/harness";
 const WORKSPACE = process.env.CADDIE_WORKSPACE ?? "/workspace";
 const PORT = Number(process.env.PORT ?? 8080);
+/** The broker's port. Loopback only — nothing outside this container reaches it. */
+const CONTROL_PORT = Number(process.env.CONTROL_PORT ?? 8081);
 const TOKEN = process.env.EXECUTOR_TOKEN;
 
 if (!TOKEN) {
@@ -65,7 +83,14 @@ const launcher = createLauncher(
   }
 );
 
-const runner = createRunner({ launcher, agentDir, workspace: WORKSPACE });
+const runner = createRunner({
+  launcher,
+  agentDir,
+  workspace: WORKSPACE,
+  // What the run's `reply` and `email_team` post to, injected into the run's
+  // environment as CADDIE_CONTROL_URL.
+  controlUrl: `http://127.0.0.1:${CONTROL_PORT}/control`,
+});
 
 function authorized(req) {
   const header = req.headers.authorization ?? "";
@@ -120,8 +145,28 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { runId });
   }
 
+  // The answers to the control calls an earlier poll collected. Before the GET
+  // branch, which would otherwise match the same prefix.
+  if (req.method === "POST" && url.pathname.endsWith("/control-results")) {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { error: `unparseable request: ${err.message}` });
+    }
+    const results = Array.isArray(body?.results) ? body.results : [];
+    runner.settleControl(results);
+    return json(res, 200, { settled: results.length });
+  }
+
   if (req.method === "GET" && url.pathname.startsWith("/run/")) {
-    const status = runner.status(url.pathname.slice("/run/".length));
+    const runId = url.pathname.slice("/run/".length);
+    // `awaitControl` is the long-poll variant: the request is held until the run
+    // queues a control call or finishes, so a `reply` is picked up immediately
+    // instead of on the next tick of the dispatcher's timer.
+    const status = url.searchParams.get("awaitControl")
+      ? await runner.statusAwait(runId, CONTROL_POLL_HOLD_MS)
+      : runner.status(runId);
     // A 404 tells the dispatcher this container never had the run, or forgot
     // it — which is what a container that slept mid-run looks like from outside.
     return status ? json(res, 200, status) : json(res, 404, { error: "unknown run" });
@@ -130,6 +175,40 @@ const server = createServer(async (req, res) => {
   return json(res, 404, { error: "not found" });
 });
 
+/**
+ * The broker's listener: loopback only, no bearer token.
+ *
+ * No token because there is nothing for one to distinguish — every process in
+ * this container is this run — and because handing the agent's tools the
+ * executor token would put the orchestrator's own credential in reach of the
+ * code a coding session just cloned. The boundary is the bind address, and the
+ * authorization is on the orchestrator, per run, where the run's identity
+ * actually lives.
+ */
+const controlServer = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://control.local");
+  if (req.method !== "POST" || url.pathname !== "/control") {
+    return json(res, 404, { error: "not found" });
+  }
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (err) {
+    return json(res, 400, { error: `unparseable request: ${err.message}` });
+  }
+  const { action, ...payload } = body ?? {};
+  if (!action) return json(res, 400, { error: "a control call needs an action" });
+  // Blocks until the orchestrator's poll collects this call and answers it, or
+  // until the run ends without one. The tool on the other end is waiting on the
+  // same thing the person is.
+  const result = await runner.submitControl(action, payload);
+  return json(res, result.status, result.body ?? {});
+});
+
 server.listen(PORT, () => {
   console.log(`[Runner] Listening on :${PORT} — workspace ${WORKSPACE}`);
+});
+
+controlServer.listen(CONTROL_PORT, "127.0.0.1", () => {
+  console.log(`[Runner] Control broker on 127.0.0.1:${CONTROL_PORT}`);
 });

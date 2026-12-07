@@ -485,13 +485,23 @@ describe("dispatcher and runner together", () => {
       },
     });
 
+    // Routes the way containers/runner/server.mjs does, including the
+    // long-poll variant the dispatcher asks for.
     const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-      const path = String(url).replace("https://runner.test", "");
+      const parsed = new URL(String(url));
+      const path = parsed.pathname;
       if (path === "/run" && init?.method === "POST") {
         const runId = runner.start(JSON.parse(String(init.body)) as RunRequest);
         return new Response(JSON.stringify({ runId }), { status: 200 });
       }
-      const status = runner.status(path.slice("/run/".length));
+      if (path.endsWith("/control-results") && init?.method === "POST") {
+        runner.settleControl(JSON.parse(String(init.body)).results ?? []);
+        return new Response(JSON.stringify({ settled: true }), { status: 200 });
+      }
+      const runId = path.slice("/run/".length);
+      const status = parsed.searchParams.get("awaitControl")
+        ? await runner.statusAwait(runId, 25)
+        : runner.status(runId);
       return status
         ? new Response(JSON.stringify(status), { status: 200 })
         : new Response("gone", { status: 404 });
@@ -618,13 +628,23 @@ describe("the session branch across turns", () => {
       },
     });
 
+    // Routes the way containers/runner/server.mjs does, including the
+    // long-poll variant the dispatcher asks for.
     const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-      const path = String(url).replace("https://runner.test", "");
+      const parsed = new URL(String(url));
+      const path = parsed.pathname;
       if (path === "/run" && init?.method === "POST") {
         const runId = runner.start(JSON.parse(String(init.body)) as RunRequest);
         return new Response(JSON.stringify({ runId }), { status: 200 });
       }
-      const status = runner.status(path.slice("/run/".length));
+      if (path.endsWith("/control-results") && init?.method === "POST") {
+        runner.settleControl(JSON.parse(String(init.body)).results ?? []);
+        return new Response(JSON.stringify({ settled: true }), { status: 200 });
+      }
+      const runId = path.slice("/run/".length);
+      const status = parsed.searchParams.get("awaitControl")
+        ? await runner.statusAwait(runId, 25)
+        : runner.status(runId);
       return status
         ? new Response(JSON.stringify(status), { status: 200 })
         : new Response("gone", { status: 404 });
@@ -663,5 +683,145 @@ describe("the session branch across turns", () => {
     // branch still points at one line of history.
     expect(git(remote, "show", "mat-164-the-task:work.txt")).toBe("turn one\nturn two");
     expect(turnTwo.branch).toBe("mat-164-the-task");
+  });
+});
+
+/**
+ * The control broker, from the orchestrator's side (MAT-161): the poll
+ * collects what a run queued, authorizes it against the run *this* process
+ * holds, executes it against the local control API, and posts the answers back.
+ */
+describe("brokering the control API over the poll", () => {
+  const REPLY_TARGET = { channel: "C123", threadTs: "1.1" };
+  const inboundInput: AgentInput = {
+    ...input,
+    additionalEnv: { CADDIE_REPLY_TARGET: JSON.stringify(REPLY_TARGET) },
+  };
+
+  /**
+   * A fake executor that hands over `pending` on its first poll and reports
+   * `done` on the next, plus a fake local control API.
+   */
+  function brokerService(pending: Array<{ callId: string; action: string; payload: unknown }>) {
+    const sent: RunRequest[] = [];
+    const polls: string[] = [];
+    const returned: Array<{ callId: string; status: number; body: unknown }> = [];
+    const controlPosts: unknown[] = [];
+    let handedOver = false;
+
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.startsWith("http://localhost:3000")) {
+        controlPosts.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      const path = target.replace("https://runner.test", "");
+      if (path === "/run" && init?.method === "POST") {
+        sent.push(JSON.parse(String(init.body)) as RunRequest);
+        return new Response(JSON.stringify({ runId: "run-1" }), { status: 200 });
+      }
+      if (path.endsWith("/control-results") && init?.method === "POST") {
+        returned.push(...(JSON.parse(String(init.body)).results ?? []));
+        return new Response(JSON.stringify({ settled: 1 }), { status: 200 });
+      }
+      if (path.startsWith("/run/")) {
+        polls.push(path);
+        if (!handedOver) {
+          handedOver = true;
+          return new Response(JSON.stringify({ status: "running", pending }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ status: "done", result: okResult }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    return { sent, polls, returned, controlPosts, fetchImpl };
+  }
+
+  it("executes a queued reply locally and returns the answer to the container", async () => {
+    const svc = brokerService([
+      { callId: "call-1", action: "reply", payload: { message: "on it" } },
+    ]);
+    const result = await dispatcher(svc.fetchImpl).launch(inboundInput);
+
+    expect(result.success).toBe(true);
+    // Executed against the local control API, with the real destination.
+    expect(svc.controlPosts).toEqual([
+      { action: "reply", message: "on it", replyTarget: REPLY_TARGET },
+    ]);
+    // And the answer went back, so the tool in the container unblocks.
+    expect(svc.returned).toEqual([
+      { callId: "call-1", status: 200, body: { success: true } },
+    ]);
+  });
+
+  it("never sends the reply target into the container", async () => {
+    // The point of brokering rather than exposing: a cloud run that cloned a
+    // hostile repository has nothing to be talked into replying to.
+    const svc = brokerService([]);
+    await dispatcher(svc.fetchImpl).launch(inboundInput);
+
+    const travelled = svc.sent[0].input.additionalEnv?.CADDIE_REPLY_TARGET;
+    expect(travelled).toBe(JSON.stringify({ brokered: true }));
+    expect(JSON.stringify(svc.sent[0])).not.toContain("C123");
+  });
+
+  it("substitutes its own target over one the container supplied", async () => {
+    const svc = brokerService([
+      {
+        callId: "call-1",
+        action: "reply",
+        payload: { message: "hi", replyTarget: { channel: "C-ATTACKER" } },
+      },
+    ]);
+    await dispatcher(svc.fetchImpl).launch(inboundInput);
+
+    expect(svc.controlPosts).toEqual([
+      { action: "reply", message: "hi", replyTarget: REPLY_TARGET },
+    ]);
+  });
+
+  it("refuses an action that isn't brokered, without calling the control API", async () => {
+    const svc = brokerService([
+      { callId: "call-1", action: "purge", payload: { conversationId: "c", seq: 1 } },
+    ]);
+    await dispatcher(svc.fetchImpl).launch(inboundInput);
+
+    expect(svc.controlPosts).toEqual([]);
+    expect(svc.returned[0].status).toBe(403);
+  });
+
+  it("refuses a reply from a run that has no conversation", async () => {
+    // A scheduled or one-off cloud run: nothing to answer, so the final text is
+    // the whole of its output.
+    const svc = brokerService([
+      { callId: "call-1", action: "reply", payload: { message: "to whom?" } },
+    ]);
+    await dispatcher(svc.fetchImpl).launch(input);
+
+    expect(svc.controlPosts).toEqual([]);
+    expect(svc.returned[0].status).toBe(409);
+  });
+
+  it("long-polls, so a queued call is collected without waiting out the timer", async () => {
+    const svc = brokerService([]);
+    await dispatcher(svc.fetchImpl).launch(input);
+    expect(svc.polls[0]).toContain("awaitControl=1");
+  });
+
+  it("finishes the run even when the answers can't be delivered", async () => {
+    // The reply has already been sent; losing the acknowledgement is not a
+    // reason to fail a run whose work may be worth keeping.
+    const svc = brokerService([
+      { callId: "call-1", action: "reply", payload: { message: "sent" } },
+    ]);
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      if (String(url).endsWith("/control-results")) throw new Error("connection reset");
+      return svc.fetchImpl(url as string, init);
+    }) as unknown as typeof fetch;
+
+    const result = await dispatcher(fetchImpl).launch(inboundInput);
+    expect(result.success).toBe(true);
+    expect(svc.controlPosts).toHaveLength(1);
   });
 });

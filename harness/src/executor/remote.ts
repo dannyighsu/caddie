@@ -25,6 +25,15 @@
  *    depend on the agent recalling a branch name. See ./protocol.ts and
  *    MAT-164.
  *
+ * 5. **It brokers the control API.** A container cannot reach `/api/control`,
+ *    and that API must not become reachable — it is unauthenticated and its
+ *    actions include `run`, `schedule` and `purge`. So the poll carries the
+ *    control channel: the run queues a `reply` or an `email_team` inside the
+ *    container, this loop collects it, authorizes it against the run it holds,
+ *    executes it locally, and posts the answer back. The destination of a
+ *    `reply` is supplied *here*, from the orchestrator's own record, and never
+ *    travels into the container. See ./control-broker.ts and MAT-161.
+ *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
  * thrown error: a cloud outage should fail one run the way any other run fails,
@@ -35,10 +44,14 @@ import type { AgentInput, AgentResult } from "../agent/types.js";
 import type { RunDispatcher } from "./dispatch.js";
 import {
   serializeInput,
+  BROKERED_REPLY_TARGET,
+  type ControlCall,
+  type ControlResult,
   type RunAccepted,
   type RunRequest,
   type RunStatus,
 } from "./protocol.js";
+import { executeControlCall, type BrokerScope } from "./control-broker.js";
 import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 
@@ -82,6 +95,12 @@ export interface RemoteDispatcherConfig {
    * short-lived scoped git token, for instance. Called once per run.
    */
   perRunEnv?: (input: AgentInput) => Promise<Record<string, string>>;
+  /**
+   * The local control API, which brokered calls are executed against. Loopback
+   * by definition: if this were reachable from anywhere else there would be no
+   * need for a broker. Defaults to the portal on this machine.
+   */
+  controlUrl?: string;
   /** The orchestrator's workspace, where transcripts are read and written. */
   workspace: string;
   /** Home directory holding `.claude/projects`. Defaults to the real one. */
@@ -202,6 +221,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     secrets,
     policy,
     perRunEnv,
+    controlUrl = `${process.env.PORTAL_URL ?? "http://localhost:3000"}/api/control`,
     workspace,
     home,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
@@ -255,6 +275,91 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     return raw.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 128) || DEFAULT_LANE;
   }
 
+  /**
+   * Take the reply target off the run and keep it here.
+   *
+   * `CADDIE_REPLY_TARGET` is how the `reply` tool learns the destination on the
+   * orchestrator, and the tool refuses to run without it — on a local run an
+   * absent one means a scheduled or portal run with nowhere to answer. A
+   * container gets the placeholder instead: enough for the tool to know a reply
+   * is possible, and nothing about who it reaches. Nothing depends on the
+   * container respecting it; `authorizeControlCall` overwrites whatever comes
+   * back.
+   */
+  function withheldReplyTarget(input: AgentInput): {
+    scope: BrokerScope;
+    input: AgentInput;
+  } {
+    const injected = input.additionalEnv?.CADDIE_REPLY_TARGET;
+    if (!injected) return { scope: {}, input };
+    let replyTarget: unknown;
+    try {
+      replyTarget = JSON.parse(injected);
+    } catch {
+      // A malformed target is one `reply` would have refused locally too.
+      console.warn("[RemoteExecutor] CADDIE_REPLY_TARGET is not JSON; not brokering replies.");
+      return { scope: {}, input };
+    }
+    return {
+      scope: { replyTarget },
+      input: {
+        ...input,
+        additionalEnv: {
+          ...input.additionalEnv,
+          CADDIE_REPLY_TARGET: JSON.stringify(BROKERED_REPLY_TARGET),
+        },
+      },
+    };
+  }
+
+  /**
+   * Execute the control calls one poll collected, and post the answers back.
+   *
+   * Sequentially, in the order the container queued them: two `reply` calls
+   * from one turn are two messages in a thread, and a thread has an order.
+   *
+   * A failure to deliver the answers is logged and nothing more. The calls
+   * themselves have already happened — the reply was sent — so the run should
+   * not be failed over it; the tool inside the container will hang until the
+   * run ends and then be told the call went unanswered, which is the honest
+   * report of exactly this situation.
+   */
+  async function brokerCalls(
+    runId: string,
+    lane: string,
+    pending: ControlCall[],
+    scope: BrokerScope
+  ): Promise<void> {
+    const results: ControlResult[] = [];
+    for (const pendingCall of pending) {
+      console.log(
+        `[RemoteExecutor] Brokering "${pendingCall.action}" for run ${runId} ` +
+          `(call ${pendingCall.callId})`
+      );
+      results.push(
+        await executeControlCall(pendingCall, scope, { controlUrl, fetchImpl })
+      );
+    }
+    try {
+      const res = await call(`/run/${runId}/control-results`, lane, {
+        method: "POST",
+        body: JSON.stringify({ results }),
+      });
+      if (!res.ok) {
+        console.warn(
+          `[RemoteExecutor] Couldn't return ${results.length} control result(s) ` +
+            `for run ${runId}: ${res.status}`
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `[RemoteExecutor] Couldn't return control results for run ${runId}: ${
+          err instanceof Error ? err.message : err
+        }`
+      );
+    }
+  }
+
   async function launch(input: AgentInput): Promise<AgentResult> {
     const { env, withheld } = provisionRunEnv({
       executor: "ephemeral",
@@ -272,8 +377,16 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       );
     }
 
+    // The reply target stays here. The container is told only that a reply is
+    // possible — see `BROKERED_REPLY_TARGET` — and the broker supplies the real
+    // destination when it executes the call. So a cloud run that has read a
+    // hostile repository cannot be talked into answering someone new, which
+    // matters most on the one lane whose purpose is running other people's
+    // code.
+    const { scope, input: dispatchInput } = withheldReplyTarget(input);
+
     const request: RunRequest = {
-      input: serializeInput(input),
+      input: serializeInput(dispatchInput),
       env,
       ...(input.sessionId
         ? {
@@ -331,7 +444,10 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       await sleep(pollIntervalMs);
       let status: RunStatus;
       try {
-        const res = await call(`/run/${runId}`, lane);
+        // `awaitControl` holds the request open until there is something to
+        // say, so a queued `reply` is collected in milliseconds instead of on
+        // the next tick of this loop's timer.
+        const res = await call(`/run/${runId}?awaitControl=1`, lane);
         if (res.status === 404) {
           return failed(input, `Executor lost run ${runId} (404). It may have been evicted.`);
         }
@@ -350,6 +466,10 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
         );
         continue;
       }
+
+      // Before the done check: a run can queue a call and then finish, and the
+      // tool waiting on it should get an answer either way.
+      if (status.pending?.length) await brokerCalls(runId, lane, status.pending, scope);
 
       if (status.status !== "done") continue;
 
