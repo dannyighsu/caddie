@@ -31,6 +31,7 @@ import { teamRoster } from "./team";
 import { getSetting } from "./db";
 import { ARTIFACTS_SETTING_KEY, capabilityVarsOf, type ArtifactsSettings } from "./artifacts-settings";
 import { linearAccessToken } from "./linear";
+import { releaseLaneHead } from "./lane-gate";
 
 // The harness package lives alongside the portal in the monorepo
 const repoRoot = resolve(process.cwd(), "..");
@@ -140,6 +141,11 @@ function ephemeralExecutor(): RunDispatcher | null {
         : {}),
     }),
     policy: secretPolicy,
+    // Release this lane's place in the message queue the moment the run has
+    // claimed the lane (or finally failed to), so the next message gets far
+    // enough to be steered into this turn rather than racing it there. See
+    // ./lane-gate and MAT-177.
+    onDispatched: releaseLaneHead,
     // The orchestrator's own MCP servers, for a profile that declares
     // `proxyCapabilities` (MAT-170). It is handed the same `${VAR}`
     // substitutions the launcher uses — including `capabilityVars`, which is
