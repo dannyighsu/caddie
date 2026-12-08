@@ -52,6 +52,13 @@ case.yaml ──▶ driver ──▶ sandbox (temp harness root + workspace) ─
     install.
   - Uses the real `permissions.json`, so guest and team tiers behave as they
     do in production.
+  - Supplies its own persona (`core/fixtures/PERSONA.md`) in place of the
+    install's `PERSONA.md`, and uses it even on a machine that has one. Two
+    reasons: `PERSONA.md` is untracked, so a fresh clone has none and the
+    launcher refuses to run; and the cases are written against a fixed
+    identity, so the same case would otherwise grade differently per install.
+    What the suites test is the shared half — `SYSTEM.md`, the core skills,
+    the standing instructions. Keep the fixture in step with `core/team.ts`.
   - Leaves out Notion, the browser and the `.agent-venv` tools, because they
     reach real services. It also blocks WebFetch and WebSearch, and shadows
     `gog`, `gcloud` and `gh` on the PATH.

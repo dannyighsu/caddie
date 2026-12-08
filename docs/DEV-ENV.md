@@ -54,7 +54,7 @@ for a database.
 
 | Field | Means |
 |---|---|
-| `services.postgres` | Started by the base image's own entrypoint, so the extension bootstrap is the one compose and CI get. `image` is **required** and must equal the image the runner was built from, digest and all. `password` omitted means trust auth on loopback. ParadeDB's memory auto-tuning is off, because the same machine runs the install and the test workers. Port 5432. |
+| `services.postgres` | Started by the base image's own entrypoint, so the extension bootstrap is the one compose and CI get. `image` is **required** and must equal the image the runner was built from, digest and all. `password` omitted means trust auth on loopback. The data directory is `/var/lib/dev-env/postgres` — the entrypoint reads it from `$PGDATA`, which `dev-env` sets, because the runner image's environment is the runner's and not the Postgres image's. ParadeDB's memory auto-tuning is off, because the same machine runs the install and the test workers. Port 5432. |
 | `services.redis` | No persistence. Port 6379. |
 | `services.minio` | S3-compatible. The listed buckets are created. Port 9000. |
 | `env` | Written to `/var/lib/dev-env/env.sh`. `BASH_ENV` and `/etc/profile.d` source it into every shell, so the agent's Bash tool calls see it without being told to. |
