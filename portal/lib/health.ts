@@ -11,15 +11,23 @@ import { readdir, readFile, access } from "fs/promises";
 import { capabilityVars, workspace } from "./harness";
 import { indexStatus } from "./workspace-index";
 import { inboundHealth } from "./gmail/poller";
+import { checkHttpServer, type HttpServerDef } from "./mcp-http-probe";
 
 interface CapabilityDef {
   name: string;
   description?: string;
-  server?: {
-    command: string;
-    args: string[];
-    env?: Record<string, string>;
-  };
+  server?: StdioServerDef | HttpServerDef;
+}
+
+interface StdioServerDef {
+  transport?: "stdio";
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+function isHttpServerDef(server: StdioServerDef | HttpServerDef): server is HttpServerDef {
+  return server.transport === "http";
 }
 
 export interface HealthCheckResult {
@@ -76,17 +84,27 @@ async function checkMcpServer(def: CapabilityDef): Promise<HealthCheckResult> {
     return { name: def.name, type: "flag", status: "ok", message: "Flag-only" };
   }
 
+  if (isHttpServerDef(def.server)) {
+    // A hosted server has no process to start; what can fail is the
+    // authenticated handshake, so that is what gets checked.
+    return checkHttpServer(def.name, def.server, {
+      resolveVar: (name) => runtimeVars[name] ?? process.env[name],
+      managedVarHints: PORTAL_MANAGED_VARS,
+    });
+  }
+  const serverDef = def.server;
+
   // Mirror the launcher: a capability with unset variables isn't mounted, so
   // don't start it with blanks either (it may treat "" as a path).
   const missing = new Set<string>();
-  for (const v of [def.server.command, ...def.server.args, ...Object.values(def.server.env ?? {})]) {
+  for (const v of [serverDef.command, ...serverDef.args, ...Object.values(serverDef.env ?? {})]) {
     resolveEnvVars(v, missing);
   }
   if (missing.size > 0) {
     return { name: def.name, type: "mcp", status: "skipped", message: `Not configured — ${notConfiguredHint(missing)}` };
   }
 
-  const command = resolveEnvVars(def.server.command);
+  const command = resolveEnvVars(serverDef.command);
 
   // For absolute paths, verify the file exists
   if (command.startsWith("/")) {
@@ -101,7 +119,7 @@ async function checkMcpServer(def: CapabilityDef): Promise<HealthCheckResult> {
   // If it's still alive after 500ms, it's healthy enough.
   const repoRoot = resolve(process.cwd(), "..");
   const capabilitiesDir = resolve(repoRoot, "harness", "capabilities");
-  const args = def.server.args.map((a) => {
+  const args = serverDef.args.map((a) => {
     const resolved = resolveEnvVars(a);
     if (resolved.startsWith("./") || resolved.startsWith("../")) {
       return resolve(capabilitiesDir, resolved);
@@ -109,8 +127,8 @@ async function checkMcpServer(def: CapabilityDef): Promise<HealthCheckResult> {
     return resolved;
   });
   const env: Record<string, string> = { ...process.env as Record<string, string> };
-  if (def.server.env) {
-    for (const [key, value] of Object.entries(def.server.env)) {
+  if (serverDef.env) {
+    for (const [key, value] of Object.entries(serverDef.env)) {
       env[key] = resolveEnvVars(value);
     }
   }

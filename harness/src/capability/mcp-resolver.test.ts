@@ -214,6 +214,64 @@ describe("resolveCapabilities", () => {
     expect(result.skipped).toEqual([]);
   });
 
+  it("resolves a hosted server's url and headers, with nothing to spawn", async () => {
+    process.env.TEST_API_KEY = "secret123";
+
+    mockReadFile.mockResolvedValueOnce(
+      JSON.stringify({
+        name: "hosted",
+        server: {
+          transport: "http",
+          url: "https://mcp.example.com/mcp",
+          headers: { Authorization: "Bearer ${TEST_API_KEY}" },
+        },
+      })
+    );
+
+    const result = await resolveCapabilities(["hosted"], "/caps");
+    expect(result.servers["hosted"]).toEqual({
+      transport: "http",
+      url: "https://mcp.example.com/mcp",
+      headers: { Authorization: "Bearer secret123" },
+    });
+    expect(result.skipped).toEqual([]);
+  });
+
+  it("skips a hosted server whose credential is unset rather than sending an empty bearer", async () => {
+    mockReadFile.mockResolvedValueOnce(
+      JSON.stringify({
+        name: "hosted",
+        server: {
+          transport: "http",
+          url: "https://mcp.example.com/mcp",
+          headers: { Authorization: "Bearer ${TEST_API_KEY}" },
+        },
+      })
+    );
+
+    const result = await resolveCapabilities(["hosted"], "/caps");
+    expect(result.servers["hosted"]).toBeUndefined();
+    expect(result.skipped).toEqual([{ name: "hosted", missingVars: ["TEST_API_KEY"] }]);
+  });
+
+  it("does not resolve a hosted server's url as a capabilities-relative path", async () => {
+    // The stdio branch rewrites ./ and ../ args into absolute paths. A url is
+    // not a path, and a scheme-relative one must survive untouched.
+    mockReadFile.mockResolvedValueOnce(
+      JSON.stringify({
+        name: "hosted",
+        server: { transport: "http", url: "https://mcp.example.com/../mcp" },
+      })
+    );
+
+    const result = await resolveCapabilities(["hosted"], "/caps");
+    expect(result.servers["hosted"]).toEqual({
+      transport: "http",
+      url: "https://mcp.example.com/../mcp",
+      headers: undefined,
+    });
+  });
+
   it("returns empty result for empty input", async () => {
     const result = await resolveCapabilities([], "/caps");
     expect(result.servers).toEqual({});

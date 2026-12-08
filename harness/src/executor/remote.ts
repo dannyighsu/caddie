@@ -507,8 +507,9 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     );
 
     // Opened for the life of the run and closed in `finally`, because the
-    // servers it holds are child processes on this machine: a run that ends
-    // without closing them leaks a `bunx mcp-remote` per cloud turn.
+    // servers it holds are this machine's: a stdio capability is a child
+    // process and a hosted one an open HTTP session, and a run that ends
+    // without closing them leaks one of each per cloud turn.
     const proxy = await openProxy(input);
     try {
       return await poll(input, runId, lane, scope, proxy);

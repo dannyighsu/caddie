@@ -124,6 +124,28 @@ export function codeChannelRoute(
   };
 }
 
+/** How much of a thread's parent message is quoted to the agent. */
+const THREAD_PARENT_QUOTE_LIMIT = 280;
+
+/**
+ * The line that tells the agent a code-channel message was a thread reply, and
+ * to what. The channel is one conversation, so a thread reply reaches the agent
+ * as the next turn like any other; without this, "also cover that case" written
+ * under a message from three turns ago arrives with nothing saying which
+ * message it answers.
+ *
+ * `parent` is undefined when the parent couldn't be fetched: the agent is still
+ * told the message was threaded, which is better than nothing.
+ */
+export function threadContextLine(parent: { text: string; fromAgent: boolean } | undefined): string {
+  if (!parent) return "[In a thread, replying to an earlier message that couldn't be retrieved]";
+  const flat = parent.text.replace(/\s+/g, " ").trim();
+  const quote =
+    flat.length > THREAD_PARENT_QUOTE_LIMIT ? `${flat.slice(0, THREAD_PARENT_QUOTE_LIMIT).trimEnd()}…` : flat;
+  const whose = parent.fromAgent ? "your earlier message" : "an earlier message from someone else";
+  return quote ? `[In a thread, replying to ${whose}: "${quote}"]` : `[In a thread, replying to ${whose}]`;
+}
+
 /** The part of a `conversations.info` channel this module reads. */
 export interface ChannelInfo {
   properties?: { record_channel?: { record_type?: string } };

@@ -388,6 +388,26 @@ export async function archiveCodeChannel(
   }
 }
 
+/**
+ * One message by its `ts`, or undefined when it can't be read. Used to quote a
+ * thread's parent to the agent, so it's best-effort: a failure is logged and
+ * the message is handled without the quote.
+ */
+export async function fetchMessage(
+  channel: string,
+  ts: string,
+): Promise<{ text: string; user?: string } | undefined> {
+  try {
+    const result = await getWebClient().conversations.history({ channel, latest: ts, inclusive: true, limit: 1 });
+    const message = result.messages?.[0];
+    if (!message || message.ts !== ts) return undefined;
+    return { text: message.text ?? "", user: message.user };
+  } catch (err) {
+    console.warn(`[Slack] Could not fetch message ${ts} in ${channel}:`, slackError(err)?.error ?? err);
+    return undefined;
+  }
+}
+
 /** A team member's Slack id, for inviting them to a channel opened on their behalf. */
 export function slackIdForMember(userId: UserId): string | undefined {
   return teamMember(teamRoster(), userId)?.slackId;

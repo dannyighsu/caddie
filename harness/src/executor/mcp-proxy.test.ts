@@ -28,6 +28,7 @@ import {
   type ProxyClientFactory,
 } from "./mcp-proxy.js";
 import type { ControlCall } from "./protocol.js";
+import { isHttpServer, type MCPServerConfig } from "../runtime/types.js";
 
 let root: string;
 let agentDir: string;
@@ -251,6 +252,56 @@ describe("listing the proxied tools", () => {
     const tools = await proxy.open(["linear"]).listTools();
     expect(tools.map((t) => t.name)).toEqual(["linear__create_issue"]);
     expect(seen[0]).toContain("lin_oauth_xyz");
+  });
+
+  /**
+   * Since MAT-171 a capability's server is either transport, and `linear` — the
+   * one this feature exists for — is the hosted kind. The proxy host has to
+   * reach it without the container learning anything about how: the credential
+   * is substituted here, into the headers this process dials with.
+   */
+  it("proxies a hosted capability, resolving its credential on this machine", async () => {
+    await capability("linear", {
+      server: {
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        headers: { Authorization: "Bearer ${LINEAR_ACCESS_TOKEN}" },
+      },
+    });
+    const seen: MCPServerConfig[] = [];
+    const proxy = host(
+      async (_capability, server) => {
+        seen.push(server);
+        return fakeClient(["create_issue"]);
+      },
+      { provided: { LINEAR_ACCESS_TOKEN: "lin_oauth_xyz" } }
+    );
+
+    const session = proxy.open(["linear"]);
+    expect((await session.listTools()).map((t) => t.name)).toEqual(["linear__create_issue"]);
+    await session.callTool("linear__create_issue", { title: "a bug" });
+
+    const server = seen[0];
+    expect(isHttpServer(server)).toBe(true);
+    if (!isHttpServer(server)) throw new Error("unreachable");
+    expect(server.url).toBe("https://mcp.linear.app/mcp");
+    expect(server.headers?.Authorization).toBe("Bearer lin_oauth_xyz");
+  });
+
+  it("names a hosted capability whose credential is unset here", async () => {
+    await capability("linear", {
+      server: {
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        headers: { Authorization: "Bearer ${LINEAR_ACCESS_TOKEN}" },
+      },
+    });
+    const proxy = host(async () => fakeClient(["create_issue"]));
+
+    const tools = await proxy.open(["linear"]).listTools();
+    expect(tools).toHaveLength(1);
+    expect(tools[0].name).toBe(`linear__${UNAVAILABLE_TOOL}`);
+    expect(tools[0].description).toContain("LINEAR_ACCESS_TOKEN");
   });
 
   it("names a capability with no declaration at all", async () => {

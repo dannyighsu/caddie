@@ -61,7 +61,12 @@
 import { readFile } from "fs/promises";
 import { resolve } from "path";
 import type { AgentConfig, AgentInput, AgentProfile } from "../agent/types.js";
-import type { MCPServerConfig } from "../runtime/types.js";
+import {
+  isHttpServer,
+  type MCPHttpServerConfig,
+  type MCPServerConfig,
+  type MCPStdioServerConfig,
+} from "../runtime/types.js";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
 import { refusal } from "./control-broker.js";
 import type { ControlCall, ControlResult } from "./protocol.js";
@@ -193,10 +198,10 @@ export interface McpProxyHostConfig {
   /**
    * How long a server gets to start and answer `initialize`.
    *
-   * It inherits whatever it proxies: `linear` is `mcp-remote` against a hosted
-   * endpoint, so a cloud run can lose Linear exactly the way the orchestrator
-   * can. The timeout is what turns that into a named failure instead of a
-   * turn that hangs.
+   * It inherits whatever it proxies: `linear` is a hosted server dialed over
+   * HTTP, so a cloud run can lose Linear exactly the way the orchestrator can.
+   * The timeout is what turns that into a named failure instead of a turn that
+   * hangs.
    */
   connectTimeoutMs?: number;
   /** How long one `tools/call` gets. */
@@ -258,23 +263,21 @@ function messageOf(err: unknown): string {
 }
 
 /**
- * A real stdio MCP client, built lazily so nothing imports the SDK's client
- * half on an install that proxies nothing.
+ * A real MCP client, built lazily so nothing imports the SDK's client half on
+ * an install that proxies nothing.
+ *
+ * Either transport, because a proxied capability is just one of the
+ * orchestrator's own mounted servers and since MAT-171 those come in two kinds
+ * (../runtime/types.ts). The container never learns which: the stub forwards
+ * `tools/list` and `tools/call` and this side decides how to reach the server,
+ * so a capability can move between transports without touching the container.
  */
-const stdioClientFactory: ProxyClientFactory = async (capability, server, timeoutMs) => {
-  const [{ Client }, { StdioClientTransport, getDefaultEnvironment }] = await Promise.all([
-    import("@modelcontextprotocol/sdk/client/index.js"),
-    import("@modelcontextprotocol/sdk/client/stdio.js"),
-  ]);
+const sdkClientFactory: ProxyClientFactory = async (capability, server, timeoutMs) => {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const client = new Client({ name: `caddie-mcp-proxy/${capability}`, version: "0.1.0" });
-  const transport = new StdioClientTransport({
-    command: server.command,
-    args: server.args,
-    // The default inherited set (PATH, HOME, …) plus the declaration's own
-    // values. Not the whole of `process.env`: a proxied server has no business
-    // seeing credentials its declaration didn't ask for.
-    env: { ...getDefaultEnvironment(), ...(server.env ?? {}) },
-  });
+  const transport = isHttpServer(server)
+    ? await httpTransport(server)
+    : await stdioTransport(server);
   await client.connect(transport, { timeout: timeoutMs });
   return {
     listTools: () => client.listTools(undefined, { timeout: timeoutMs }),
@@ -284,6 +287,35 @@ const stdioClientFactory: ProxyClientFactory = async (capability, server, timeou
   };
 };
 
+async function stdioTransport(server: MCPStdioServerConfig) {
+  const { StdioClientTransport, getDefaultEnvironment } = await import(
+    "@modelcontextprotocol/sdk/client/stdio.js"
+  );
+  return new StdioClientTransport({
+    command: server.command,
+    args: server.args,
+    // The default inherited set (PATH, HOME, …) plus the declaration's own
+    // values. Not the whole of `process.env`: a proxied server has no business
+    // seeing credentials its declaration didn't ask for.
+    env: { ...getDefaultEnvironment(), ...(server.env ?? {}) },
+  });
+}
+
+/**
+ * A hosted server, dialed directly. `headers` already carries the resolved
+ * credential — `resolveCapabilities` substituted it on this machine, which is
+ * the whole point: it is in this process's memory and in the outbound request,
+ * and never in the container.
+ */
+async function httpTransport(server: MCPHttpServerConfig) {
+  const { StreamableHTTPClientTransport } = await import(
+    "@modelcontextprotocol/sdk/client/streamableHttp.js"
+  );
+  return new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: server.headers ? { headers: server.headers } : undefined,
+  });
+}
+
 export function createMcpProxyHost(config: McpProxyHostConfig): McpProxyHost {
   const {
     agentDir,
@@ -291,7 +323,7 @@ export function createMcpProxyHost(config: McpProxyHostConfig): McpProxyHost {
     provided,
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     callTimeoutMs = DEFAULT_CALL_TIMEOUT_MS,
-    clientFactory = stdioClientFactory,
+    clientFactory = sdkClientFactory,
   } = config;
 
   async function grantedFor(input: Pick<AgentInput, "profile">): Promise<string[]> {

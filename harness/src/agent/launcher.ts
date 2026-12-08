@@ -12,6 +12,7 @@
 
 import { readFile, mkdir, symlink, lstat, readdir, copyFile, unlink, rm, readlink } from "fs/promises";
 import { resolve, dirname, basename } from "path";
+import { isHttpServer } from "../runtime/types.js";
 import type {
   AgentRuntime,
   AgentRuntimeSession,
@@ -848,20 +849,25 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // it files, the run's trust tier, for tools that narrow what they do on a
     // guest run, and who is on the team (ids and names only — guest runs get
     // this too, so never addresses), for `email_team`'s recipient list.
+    // Only a local server has an environment to put them in. A hosted one is
+    // someone else's process on someone else's machine; it is passed through
+    // untouched.
     const teamEnv = JSON.stringify(roster.map(({ id, name }) => ({ id, name })));
     const mcpServers = resolved && Object.keys(resolved.servers).length > 0
       ? Object.fromEntries(
           Object.entries(resolved.servers).map(([name, server]) => [
             name,
-            {
-              ...server,
-              env: {
-                ...server.env,
-                CADDIE_WORKSPACE: workingDirectory,
-                CADDIE_TRUST_TIER: trustTier,
-                CADDIE_TEAM: teamEnv,
-              },
-            },
+            isHttpServer(server)
+              ? server
+              : {
+                  ...server,
+                  env: {
+                    ...server.env,
+                    CADDIE_WORKSPACE: workingDirectory,
+                    CADDIE_TRUST_TIER: trustTier,
+                    CADDIE_TEAM: teamEnv,
+                  },
+                },
           ])
         )
       : undefined;

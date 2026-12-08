@@ -26,26 +26,26 @@ const input: AgentInput = {
 };
 
 const ORCHESTRATOR = "/home/agent/.caddie";
+
 /**
- * The container's workspace, as a *path label*: it only has to be the same
- * string on both sides for the derived transcript path to match, and these
- * tests never put a repo there.
- *
- * Deliberately not the literal `/workspace`. The runner secures the work tree
- * it is handed (./worktree.ts), and inside this project's own coding container
- * `/workspace` is a real checkout — so a plain `pnpm test` there would commit
- * and push the developer's tree under the runner's name. A path that exists
- * nowhere makes `secureWorkTree` report `no-repo`, which is what these tests
- * assume.
+ * Stands in for `/workspace`, the container's workspace path — and deliberately
+ * a real temp directory rather than that literal. `createRunner` secures the
+ * work tree it is given at the end of every run (worktree.ts), so a hardcoded
+ * `/workspace` means these tests commit and push whatever is in it. That is
+ * nothing on a developer's laptop and the live checkout when the suite runs
+ * inside the image, which is exactly where someone runs it to debug a cloud
+ * run. A temp dir is not a repo, so securing it is the no-op it should be.
  */
-const CONTAINER = resolve(tmpdir(), "caddie-test-container-workspace");
+let CONTAINER: string;
 
 let home: string;
 beforeEach(async () => {
   home = await mkdtemp(resolve(tmpdir(), "caddie-remote-"));
+  CONTAINER = await mkdtemp(resolve(tmpdir(), "caddie-container-"));
 });
 afterEach(async () => {
   await rm(home, { recursive: true, force: true });
+  await rm(CONTAINER, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
 

@@ -658,6 +658,48 @@ describe("createLauncher", () => {
     expect(call.disallowedTools).toEqual(["mcp__local-rag__delete_file"]);
   });
 
+  it("passes a hosted capability server through untouched, with no environment to fill", async () => {
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      if (String(path).endsWith("agent.json")) {
+        return JSON.stringify({ ...baseAgentConfig, capabilities: ["linear"] });
+      }
+      if (/(PERSONA|SYSTEM)\.md$/.test(String(path))) return "persona";
+      throw new Error(`Unmocked: ${path}`);
+    });
+    vi.mocked(resolveCapabilities).mockResolvedValueOnce({
+      servers: {
+        linear: {
+          transport: "http",
+          url: "https://mcp.linear.app/mcp",
+          headers: { Authorization: "Bearer tok" },
+        },
+      },
+      flags: [],
+      disallowedTools: [],
+      warnings: [],
+      skipped: [],
+    } as any);
+
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, {
+      agentDir: "/agent",
+      capabilitiesDir: "/caps",
+      workspace: "/ws",
+    });
+    await launcher.launch({ identity: ID, prompt: "go" });
+
+    // The workspace path, trust tier and roster go in a server's environment.
+    // A hosted server is someone else's process on someone else's machine; it
+    // has no environment here, and inventing one would put the roster in a
+    // config field the endpoint never reads.
+    const call = (runtime.execute as any).mock.calls[0][0];
+    expect(call.mcpServers.linear).toEqual({
+      transport: "http",
+      url: "https://mcp.linear.app/mcp",
+      headers: { Authorization: "Bearer tok" },
+    });
+  });
+
   it("resolves capability references from the portal's settings", async () => {
     mockFs.readFile.mockImplementation(async (path: any) => {
       if (String(path).endsWith("agent.json")) {

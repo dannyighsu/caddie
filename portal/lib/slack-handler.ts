@@ -20,7 +20,8 @@
  *   - one conversation per channel, not per thread, so every message in it is a
  *     turn of the same agent session;
  *   - the answer is posted top-level, as Slack's lifecycle guidance asks, and
- *     threaded only when the person threaded first;
+ *     threaded only when the person threaded first — and a thread reply is
+ *     prefixed with a quote of its parent, since the transcript has no threads;
  *   - a new one starts on SLACK_CODE_CHANNEL_PROFILE, since opening a code
  *     channel is itself the request for coding work;
  *   - the session status Slack shows ("Working…") is moved by the turn, and the
@@ -28,6 +29,8 @@
  */
 
 import {
+  fetchMessage,
+  getBotUserId,
   isCodeChannel,
   replyInThread,
   resolveSlackIdentity,
@@ -40,7 +43,12 @@ import { closeSession } from "./live-sessions";
 import type { SlackMessageHandler, SlackSessionStoppedHandler } from "./slack";
 import { selectInboundSlackFiles, unretrievedNotice } from "./slack-files";
 import { collectThreadSlackFiles, downloadSlackFiles } from "./slack-attachments";
-import { codeChannelExternalId, codeChannelRoute, createMessageClaims } from "./slack-inbound";
+import {
+  codeChannelExternalId,
+  codeChannelRoute,
+  createMessageClaims,
+  threadContextLine,
+} from "./slack-inbound";
 import { decideInteraction, type SlackInteractionPayload } from "./slack-interactions";
 
 /**
@@ -75,6 +83,14 @@ function stopGeneration(channel: string): number {
  * finish must not show the channel idle while the other is still working.
  */
 const inFlight = new Map<string, number>();
+
+/** The thread-context line for a code-channel reply under `threadTs`. */
+async function threadParentNote(channel: string, threadTs: string): Promise<string> {
+  const parent = await fetchMessage(channel, threadTs);
+  if (!parent) return threadContextLine(undefined);
+  const botId = await getBotUserId().catch(() => undefined);
+  return threadContextLine({ text: parent.text, fromAgent: !!botId && parent.user === botId });
+}
 
 export const handleSlackMessage: SlackMessageHandler = async ({
   text,
@@ -111,7 +127,12 @@ export const handleSlackMessage: SlackMessageHandler = async ({
   ];
   // A file-only message ("@buri" + a screenshot) still has to say something.
   const bodyText = text || "[Slack message with no text]";
-  const promptText = [bodyText, ...markers, ...notices].join("\n");
+  // In a code channel a thread reply is a turn of the channel's conversation,
+  // so the agent is told which message it answers (see threadContextLine).
+  // Outside one, the thread is the conversation and needs no such note.
+  const threadNote =
+    codeChannel && threadTs && threadTs !== ts ? [await threadParentNote(channel, threadTs)] : [];
+  const promptText = [...threadNote, bodyText, ...markers, ...notices].join("\n");
   // Pass everything saved for the thread, not just this message's — the
   // messaging layer narrows it to what the conversation window references.
   const attachments = await collectThreadSlackFiles(channel, conversationThreadTs);

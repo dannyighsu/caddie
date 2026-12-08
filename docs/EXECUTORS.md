@@ -233,6 +233,50 @@ The runner also runs `gh auth setup-git` before the turn, because `GH_TOKEN` in
 the environment authenticates `gh` but not `git`, and a push with no credential
 helper fails on a prompt nobody can answer.
 
+#### The agent does its own push, and the rescue is the exception
+
+Two defects made that impossible until MAT-164, and both came from the workspace
+root being *two things at once* — the session's checkout and the agent's seeded
+home.
+
+**`harness/scripts/block-git.py` refused the session's own push.** The hook's
+job is to stop the live caddie checkout being pushed, because the files that
+govern a run — `permissions.json`, `SYSTEM.md`, the hooks themselves — are read
+live, so a change there is already in force rather than a proposal anybody
+reviews. It used to enforce that by pattern: a push was allowed only if the
+command string named a path under `mounts/`. A cloud session clones at the
+workspace root, names no such path, and was denied every time — so every cloud
+turn fell through to the rescue above, carrying a runner-authored WIP message
+instead of the agent's own.
+
+It now **identifies the repo** instead of matching the path. It resolves the
+work tree the push would act on (`git -C`, a `cd` in the same command, else the
+payload's cwd) and denies only when that tree is the checkout the harness is
+running from — known by `HARNESS_ROOT` living inside it, with caddie's identity
+(an `origin` naming the repo, or a `harness/` + `portal/` pair) as the signal of
+last resort when `HARNESS_ROOT` is unknown. Everything else is allowed: a
+mounted repo, an unrelated repo, and a session's clone at its workspace root
+*including a clone of caddie itself*, which is how a cloud session gets a pull
+request onto this repo. A push whose repo cannot be resolved is denied — fail
+closed, because the live install is the case that matters.
+
+**And the rescue would have committed the agent's home.** `secureWorkTree` ran a
+bare `git add -A` at the workspace root, which in a container sweeps up
+`config/`, `.claude/`, `mounts/`, `runs/`, `conversations/` and the rest, and
+pushes the install's standing instructions and message history into someone
+else's repository. The seeded paths are now listed once, in
+`harness/src/executor/seeded-paths.ts`, and applied in two places:
+
+| Where | How |
+|---|---|
+| `secureWorkTree`'s staging | `git add -u` for tracked changes, then `git add` with `:(exclude)` pathspecs for new files |
+| the clone | the same paths written into `.git/info/exclude` — by the agent on the turn that clones (`cloud-coding-session`), by the runner before every turn after it |
+
+Both are confined to files git does not already track, so a repo with a
+`config/` or a `.claude/` of its own keeps its edits. And it is `info/exclude`
+rather than a `.gitignore`: a `.gitignore` would be a change to someone else's
+codebase, visible in the diff and in the PR.
+
 ### And the next turn is told which branch that was
 
 A pushed branch is only recoverable if the turn that has to recover it knows the
@@ -578,8 +622,8 @@ the person who added the declaration has no way to tell which happened.
 - **Every call is a round trip over the poll.** Small — `?awaitControl=1` means
   a queued call is collected in milliseconds rather than on the next 5-second
   tick — but not nothing, and it is per call rather than per turn.
-- **It inherits whatever it proxies.** `linear` is `bunx mcp-remote` against a
-  hosted endpoint, so a cloud run can lose Linear exactly the way the
+- **It inherits whatever it proxies.** `linear` is a hosted server dialed over
+  HTTP (MAT-171), so a cloud run can lose Linear exactly the way the
   orchestrator can. That failure is made *visible* rather than papered over: a
   server that won't start within 30 seconds, or a capability whose credential
   is unset here, becomes a single tool in the list named

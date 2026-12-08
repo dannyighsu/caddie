@@ -77,6 +77,13 @@ consequences worth knowing:
 - MCP servers are mounted with `codemode: false`. opencode's default reaches a
   server's tools through a single code-execution tool, which no per-tool rule
   can name; direct tools are what make the ruleset enforceable at all.
+- A **hosted** server is mounted as `type: "remote"` with `oauth: false`.
+  opencode auto-detects OAuth on a 401 and starts a dynamic client
+  registration flow; a headless run can't complete one, so a rejected token
+  would hang rather than fail. Claude Code's counterpart is `type: "http"`,
+  written explicitly because a typeless entry with a `url` is skipped. Both
+  carry the credential already substituted — see
+  [Transports](#mcp-transports) below.
 - The run's **command policy** (`commandPolicyFor`, see
   [PERMISSIONS.md](./PERMISSIONS.md#command-policy)) is appended as `shell`
   rules with a command pattern as the resource, ordered to reproduce Claude
@@ -193,3 +200,36 @@ selects it.
 - [PERMISSIONS.md](./PERMISSIONS.md) — the policy both runtimes enforce
 - [SETUP.md](./SETUP.md) — installing the CLIs
 - `harness/src/runtime/opencode.ts` — the implementation and its reasoning
+
+## MCP transports
+
+A capability's server is one of two kinds, declared in its JSON and carried
+through `MCPServerConfig`:
+
+| Kind | Declared | Claude Code | opencode |
+|---|---|---|---|
+| local | `command`, `args`, `env` | `type: "stdio"` | `type: "local"`, `command` as an array, `environment` |
+| hosted | `transport: "http"`, `url`, `headers` | `type: "http"` | `type: "remote"`, `oauth: false` |
+
+**A hosted server is never wrapped in a local proxy process.** `mcp-remote` and
+its kin exist to give an OAuth-negotiating local endpoint to clients that can't
+speak remote MCP; both runtimes here can. Putting one in front of Linear's
+hosted server is what produced MAT-169: the proxy's OAuth fallback cannot
+complete in a headless run, so it sat in the handshake until the 30s connect
+timeout and the capability went absent — and an absent capability is
+indistinguishable from one that was never configured.
+
+Two consequences worth keeping:
+
+- **`${VAR}` is resolved by the harness, not the runtime.** Claude Code
+  expands a denylisted credential variable to empty inside a remote `url` or
+  `headers`; the resolver substitutes first and *skips* a capability whose
+  credential is unset, so the choice is between a mounted capability and no
+  capability, never a blank bearer token.
+- **The launcher's `CADDIE_*` variables only reach local servers.** A hosted
+  server has no environment on this machine. The workspace path, trust tier
+  and roster are for the tool processes the harness itself ships.
+- **The health check differs too.** A local server is spawned and watched for
+  an immediate crash; a hosted one gets a real JSON-RPC `initialize` with the
+  run's credential (`portal/lib/mcp-http-probe.ts`), because "a process stayed
+  alive" said `ok` for a capability that could not connect.

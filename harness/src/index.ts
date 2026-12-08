@@ -23,8 +23,11 @@ export type {
   AgentRuntimeSession,
   AgentRuntimeSessionInput,
   MCPServerConfig,
+  MCPStdioServerConfig,
+  MCPHttpServerConfig,
   SessionExitReason,
 } from "./runtime/types.js";
+export { isHttpServer } from "./runtime/types.js";
 export { ClaudeCodeStreamSession } from "./runtime/claude-code-session.js";
 export {
   ClaudeCodeRuntime,

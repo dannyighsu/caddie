@@ -126,6 +126,17 @@ Answers are posted top-level, as Slack's code-channel guidance asks. When the
 person replied in a thread, the answer goes back to that thread; the
 conversation is still the channel's.
 
+Because a thread reply joins the channel's one transcript, the agent is told
+what it answers: the prompt opens with a line quoting the start of the thread's
+parent message, and whether it was the agent's own (`threadContextLine` in
+`portal/lib/slack-inbound.ts`). If the parent can't be read, the line still says
+the message was threaded.
+
+Threads are for side discussion of the channel's work, not for a second task.
+Two sessions in one channel would share one container lane and one branch, so a
+separate task gets its own session, which means its own channel or thread
+elsewhere.
+
 ### Delivery: final text is the reply
 
 Code-channel turns run with `deliveryMode: "auto"`: the orchestrator posts the
