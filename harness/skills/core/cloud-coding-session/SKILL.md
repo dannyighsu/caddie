@@ -162,6 +162,101 @@ to `wip/<lane>`, because nothing here pushes to `main`. Do the push yourself: a
 WIP commit you wrote has a message that means something, and a turn that reports
 what it actually did doesn't need correcting.
 
+## Showing a UI change
+
+A reviewer reading a diff of markup and styles cannot see what the screen now
+looks like. When your change alters something visible, **put a picture of it in
+the pull request.** The container has a headless chromium for exactly this.
+
+Not for every change: a refactor, a migration, a backend fix, a test — nothing
+to show, so don't manufacture one. The test is whether a person reviewing this
+would otherwise have to check the branch out and run it to see what you did.
+
+### Taking the shot
+
+Bring the app up the way the repo says — `dev-env up` first if there's a
+manifest, then its own dev-server command — and wait for it to answer before
+you shoot, rather than sleeping a guess:
+
+```bash
+pnpm dev >/tmp/dev.log 2>&1 &
+until curl -sf -o /dev/null http://127.0.0.1:3000/; do sleep 2; done
+```
+
+**Prefer the repo's own Playwright** when its lockfile has one. It can sign in,
+wait for a selector instead of a timer, set a viewport, and reuse the fixtures
+and page objects the e2e suite already has — which is the difference between a
+screenshot of the page you meant and one of a spinner or a sign-in wall. Run it
+from the repo root so bare specifiers resolve, and keep the script out of the
+tree by evaluating it rather than writing a file:
+
+```bash
+pnpm exec playwright install chromium   # the manifest's setup usually did this
+
+node --input-type=module -e '
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+await page.goto("http://127.0.0.1:3000/the/route", { waitUntil: "networkidle" });
+await page.getByRole("heading", { name: "The thing you changed" }).waitFor();
+await page.screenshot({ path: "shots/after-wide.png", fullPage: true });
+await browser.close();
+'
+```
+
+For a page needing no login and no interaction, the system chromium is one
+command and no dependencies:
+
+```bash
+chromium --headless=new --disable-gpu --no-sandbox --hide-scrollbars \
+  --window-size=1280,800 --screenshot=shots/after-wide.png \
+  http://127.0.0.1:3000/the/route
+```
+
+**Shoot before *and* after** when you changed something that already existed:
+stash your work (or check out the base commit), shoot, restore, shoot again. A
+pair answers the reviewer's actual question; a lone "after" asks them to
+remember what it used to look like. Add a narrow viewport (`375x812`) when the
+change could plausibly break small screens.
+
+What you can't do is a logged-in browser *session* — there's no persistent
+profile and no saved cookies here. Sign in programmatically against the seeded
+test database, the way the e2e suite does. If the screen is genuinely
+unreachable without a real account, say so in the pull request instead of
+shipping a photograph of a login form.
+
+### Getting it onto the pull request
+
+`gh` cannot upload an image: GitHub's attachment endpoint belongs to the web UI
+alone. So **commit the PNGs to the task branch in their own commit**, and
+GitHub renders them in the pull request's Files-changed tab:
+
+```bash
+git add shots/ && git commit -m "Screenshots for review (drop before merge)"
+```
+
+Keep them in one directory, name them for what they show (`before-wide.png`,
+`after-wide.png`), and say in the body that the commit is there for review and
+can be dropped before merge — a reviewer who wants them gone then has exactly
+one commit to remove. Then link them, each with a line saying what it shows:
+
+```
+### Screenshots
+- Before: https://github.com/<owner>/<repo>/blob/<branch>/shots/before-wide.png
+- After:  https://github.com/<owner>/<repo>/blob/<branch>/shots/after-wide.png
+```
+
+**Inline `![](…)` embedding only works on a public repo.** GitHub renders
+markdown images through a proxy that fetches anonymously, so a `raw` URL into a
+private repo returns 404 and the reviewer gets a broken image. On a public repo
+embed the `raw.githubusercontent.com` URL and they see it without clicking; on
+a private one link the blob and let the diff do the rendering. Check which you
+are in rather than guessing:
+
+```bash
+gh repo view --json isPrivate --jq .isPrivate
+```
+
 ## Opening the pull request
 
 When the work is ready for review:
@@ -171,7 +266,8 @@ gh pr create --title "<title>" --body "<what, why, how you verified it>"
 ```
 
 Say how you verified it — the commands you ran and their result — or say
-plainly that you couldn't. Never merge it; review is the point. Never
+plainly that you couldn't. If the change is visible on screen, a screenshot is
+part of verifying it (above). Never merge it; review is the point. Never
 force-push, never rewrite pushed history, never push to the default branch.
 
 **Then move the ticket**, if the work has one and you have the tracker's tools
@@ -186,7 +282,9 @@ what to do when a status move fails. Don't close the ticket.
   the reply. The one exception is the tracker, when the profile proxies it: you
   can read and comment on your own ticket and move its status, and nothing
   else.
-- Headless chromium only — no logged-in browser sessions.
+- Headless chromium only — no persistent profile, no logged-in browser
+  sessions. Enough to screenshot a UI change (see above); not enough to drive
+  a site you have to be signed into.
 - No Docker. A suite that needs a real container engine skips or fails here;
   name it in the pull request as unverified rather than leaving the reader to
   assume CI's green covers your run.
