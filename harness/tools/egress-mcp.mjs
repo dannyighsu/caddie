@@ -125,10 +125,10 @@ const tools = [
   {
     name: "open_session",
     description:
-      "Start a CODING SESSION in its own Slack thread — a separate agent session, on a repo, in a cloud container, that the person then talks to directly in that thread. " +
-      "Use this when the work is a coding task on a git repository (fix this bug, add this test, refactor that module) rather than something you do yourself here. " +
+      "Start a CODING SESSION in its own Slack Code channel — a separate agent session, on a repo, in a cloud container, that the person then talks to directly there. " +
+      "THIS IS THE DEFAULT for any coding task that makes actual changes to a git repository (fix this bug, add this test, refactor that module, change your own prompting), not an option to weigh up. The only work you do yourself instead is work that needs a headed browser, or credentials/local state that exist only on this machine. Reading a repo to answer a question is not change-making and stays here (repo-mount). " +
       "The session is a sub-agent: it has no calendar, no email, no Notion and no memory of this conversation — it gets the `task` text and the repo's own conventions, nothing else. So write `task` as a standalone brief: name the repo, the branch or issue, what done looks like, and anything you already ruled out. " +
-      "WHERE IT OPENS: if the work has a ticket, it opens a Slack Code channel of its own named for the ticket (e.g. `MAT-161: Broker the control API`), which needs no @mention and shows the session's status; if it doesn't, it opens a thread next to this conversation. Either way it is a NEW place, not this conversation. Tell the person where it went, and that the session's own replies land there. " +
+      "WHERE IT OPENS: a Slack Code channel of its own, which needs no @mention and shows the session's status — named for the ticket when the work has one (e.g. `MAT-161: Broker the control API`) and for the task when it doesn't. `codeChannel: false` puts it in a thread next to this conversation instead; Slack refusing to create a channel also falls back to a thread, and the tool result says why. Either way it is a NEW place, not this conversation. Tell the person where it went, and that the session's own replies land there. " +
       "Its first turn starts immediately and can take several minutes, so this returns as soon as the thread exists — do not wait for a result here, and do not open a second session for the same task. " +
       "A session's filesystem does not survive the container sleeping, so its state lives on a pushed branch; expect it to say so when it re-clones.",
     inputSchema: {
@@ -156,12 +156,12 @@ const tools = [
         ticket: {
           type: "string",
           description:
-            "The ticket the work belongs to, e.g. 'MAT-161'. Given one, the session gets its own Slack Code channel named for it. Omit it for ad-hoc work and the session opens in a thread instead — don't invent a ticket to get a channel. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
+            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one channel however often a session is opened for it. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
         },
         codeChannel: {
           type: "boolean",
           description:
-            "Override where it opens: true for a code channel even with no ticket, false for a thread even with one. Leave unset unless you have a reason.",
+            "Override where it opens. A code channel is the default, so the useful value is false: a thread next to this conversation instead. Leave unset unless you have a reason.",
         },
       },
       required: ["task"],
@@ -173,7 +173,7 @@ const tools = [
       "Close a finished coding session's Slack Code channel: post a closing report and archive the channel. " +
       "Slack never archives a code channel by itself, so finished ones pile up in everyone's sidebar until this is called. " +
       "Use it when the work is genuinely done and delivered (the PR is merged, or the person says it's finished) — archiving a channel whose work is still going strands it. " +
-      "Only for a code channel (a session opened for a ticket); a session in a thread has nothing to archive. The history survives: an archived channel can be reopened and the session resumes.",
+      "Only for a code channel, which is every session that got one; a session that fell back to a thread has nothing to archive. The history survives: an archived channel can be reopened and the session resumes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -743,9 +743,19 @@ async function handleOpenSession(args) {
   const current = currentSlackTarget();
   const channel = args.channel || current.channel;
   // The message this run is answering becomes the new channel's origin, which is
-  // how the person who asked gets added to it. Only when the session opens next
-  // to that conversation — an explicit `channel` is somewhere else.
-  const originMessageTs = !args.channel && current.channel ? current.threadTs : undefined;
+  // how the person who asked gets added to it, what Slack quotes into the new
+  // channel as its context, and where the eventual closing report is shared
+  // back. Only when the session opens next to that conversation — an explicit
+  // `channel` is somewhere else.
+  //
+  // `messageTs` is the message itself; `threadTs` is the thread it sits in,
+  // which for a session asked for *inside* a thread is some earlier, unrelated
+  // message — so the new channel opened quoting that one as the request and the
+  // session's own brief read as a reply to something it had nothing to do with
+  // (reported 2026-12-08). Fall back to the thread only when Slack sent no
+  // message ts, where the thread's parent is the only handle there is.
+  const originMessageTs =
+    !args.channel && current.channel ? current.messageTs || current.threadTs : undefined;
   const result = await callControl({
     action: "open_session",
     task: args.task,

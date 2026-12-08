@@ -47,10 +47,19 @@ lane* before anyone replies, and only then runs the first turn — so one sessio
 is one conversation is one container lane is one branch. The lane claim is what
 makes the registration sufficient: without it a message said in the new channel
 could reach the container first and the session's own opening brief lost the
-race (MAT-177). Pinned at birth, never migrated. Work that names a
-**ticket** gets its own Slack Code channel titled after it (no @mention needed,
-session status shown, `close_session` archives it when it is done); work that
-doesn't gets a thread. See [docs/SLACK-CODE.md](docs/SLACK-CODE.md).
+race (MAT-177). Pinned at birth, never migrated. **A session gets its own Slack
+Code channel by default** (no @mention needed, session status shown,
+`close_session` archives it when it is done), titled after its ticket when it
+has one and after the task when it doesn't; `codeChannel: false` is how a caller
+asks for a thread instead. A channel Slack refuses still opens the session, in a
+thread, saying why. See [docs/SLACK-CODE.md](docs/SLACK-CODE.md).
+
+Coding work that **makes actual changes** to a repo belongs in such a session
+rather than in an orchestrator turn. Only two kinds of work genuinely need the
+orchestrator — a **headed browser**, and **credentialling or local state that
+only exists on that machine** — and reading a repo to answer a question is not
+change-making and stays inline (`repo-mount`). The agent-facing side of this is
+capability 13 in `harness/agent/SYSTEM.md` and the `self-modification` skill.
 
 A conversation is also **pinned** to the executor its first run landed on, and
 to one container lane when that is `ephemeral`: its turns reach the same
@@ -90,7 +99,7 @@ Two routes, and the agent picks by whether the fix is in this repo:
 
 | Situation | What the agent does |
 |---|---|
-| The fix is in its own code (prompt, skill, harness, portal) | Mounts this repo and opens a pull request — `harness/skills/core/self-modification/SKILL.md`, which points at `repo-mount` for the mechanics |
+| The fix is in its own code (prompt, skill, harness, portal) | Briefs a coding session on this repo, which opens the pull request — `harness/skills/core/self-modification/SKILL.md`. Reading the repo to work out *what* to brief stays inline, with `repo-mount` |
 | It isn't the agent's to fix, or needs a decision first | Raises it with the team in the reply or by `email_team`, and files it in the team's own tracker if the install has one |
 
 Either way the report has to carry the `sessionId` and the error text, because
@@ -113,7 +122,7 @@ revertable, and already the proposal.
 | What the agent is told to do with a defect | the Self-diagnosis capability in `harness/agent/SYSTEM.md` |
 | When a change to the agent's own code becomes a PR, and when it asks first | `harness/skills/core/self-modification/SKILL.md` |
 | What "create a ticket" from a team member means | the Task tracking capability in `harness/agent/SYSTEM.md` |
-| How a PR against this repo is made, and what the agent must not change | `harness/skills/core/repo-mount/SKILL.md` |
+| What a PR against this repo must meet, and what the agent must not change — the read route too | `harness/skills/core/repo-mount/SKILL.md` |
 
 Behavior changes belong in the **skill**, not the persona — the persona only
 points at it. Keep the two in sync when you rename or move anything.

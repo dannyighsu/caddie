@@ -29,24 +29,46 @@ stop button while it is working.
 ## Opening one ourselves
 
 Slack isn't the only thing that can open a code channel: `open_session` opens
-one when the work has a **ticket**, through `agents.conversations.create`.
+one for **every** session, through `agents.conversations.create`.
 
 | The brief | Where the session opens | Why |
 |---|---|---|
 | Names a ticket (`MAT-161`, or a tracker URL) | Its own code channel, named `MAT-161: <what the work is>` | Tracked work deserves a durable, findable home, and the ticket is a name to give it |
-| Names none | A thread, as before | A two-line fix shouldn't mint a channel — and shouldn't mint a ticket to get one |
+| Names none | Its own code channel, named after the task | A session's own place is where its noise belongs; next to the asking conversation it is just a thread of notifications in somebody's main channel |
+| `codeChannel: false` | A thread next to the asking conversation | An explicit ask, for the caller who knows the work wants no channel |
+
+A channel is the default because a thread put the session's traffic wherever the
+work happened to be asked — which, for an unticketed session opened from a DM or
+the install's default channel, is the noisiest possible place for it. A ticket
+decides the channel's *name* and its idempotency key now, not whether there is
+one.
 
 The ticket is detected from the brief (`detectTicket` in
 [portal/lib/session-entry.ts](../portal/lib/session-entry.ts)), or passed
-explicitly as `ticket`; `codeChannel` overrides the decision either way.
+explicitly as `ticket`; `codeChannel` overrides the route either way.
 Ticket-shaped strings that are never tickets (`UTF-8`, `GPT-4`, `CVE-2026-1234`)
-are ignored, because the alternative is a channel named after an encoding.
+are ignored, because the alternative is a channel named after an encoding. The
+rule against **inventing** a ticket survives the change of default: there is
+nothing to gain by it now, and a fabricated key names an issue nobody can open.
+
+An unticketed channel's name comes from the brief's own first line, which is
+prose rather than a title, so it is tidied before Slack sees it — Markdown
+backticks and asterisks and Slack's own `<`, `>`, `|` link syntax removed,
+leading list markers dropped, length capped at 80 — and falls back to
+`Coding session` rather than to an empty name Slack would refuse.
 
 Three properties of the create call are load-bearing:
 
-- **`session_id` is an idempotency key.** It is derived from the ticket, so
-  opening a session for `MAT-161` twice returns the same channel rather than a
-  second one. One ticket is one channel without us tracking it.
+- **`session_id` is an idempotency key.** For ticketed work it is derived from
+  the ticket, so opening a session for `MAT-161` twice returns the same channel
+  rather than a second one: one ticket is one channel without us tracking it.
+  For unticketed work it is a **fresh nonce per open**, which is the opposite
+  property and the right one — two ad-hoc sessions are two pieces of work and
+  must not land in one channel, and a key derived from the brief's text would
+  collide with an identically-worded brief or with a channel `close_session`
+  already archived. It is never simply omitted: the origin-refusal retry below
+  re-creates with the same key, and with no key that retry can leave two
+  channels behind.
 - **`origin_channel_id` + `origin_message_ts` link the channel to the message
   that asked for it.** Slack invites that message's author automatically, and an
   origin link is also what lets the eventual archive share its summary back
@@ -71,7 +93,11 @@ Two things are ours rather than Slack's:
 
 If the channel can't be created, the session still opens, **in a thread**, and
 says why (`codeChannelRefusal` maps Slack's error codes to the thing a person
-would have to change).
+would have to change). This path carries every session's worth of load now
+rather than only the ticketed ones, so the explanations that used to name a
+ticket take one optionally and read correctly without it: telling someone a
+channel "already exists for this ticket" when their session never had a ticket
+sends them looking for something that was never there.
 
 ### Closing one
 
@@ -309,7 +335,7 @@ Two limits on Slack's side:
 
 | Slack capability | API | Status |
 |---|---|---|
-| Caddie opening a code channel itself | `agents.conversations.create` | Built — a session whose brief names a ticket. See [Opening one ourselves](#opening-one-ourselves) |
+| Caddie opening a code channel itself | `agents.conversations.create` | Built — every session opened by `open_session`. See [Opening one ourselves](#opening-one-ourselves) |
 | Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately. Nothing detects a PR merging, so no channel archives itself — `list_sessions` is how the agent finds the ones still open |
 | Context bar, including PR status | `setProperties` | Not built |
 | Tabs | `setView` | Not built |
