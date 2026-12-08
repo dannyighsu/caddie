@@ -101,7 +101,7 @@ harness/agent/
 | `capabilities` | yes | Capability names (references JSON files in `harness/capabilities/`) |
 | `resolvers` | no | Pre-run resolver names (references files in `harness/resolvers/`) |
 | `maxTurns` | no | Max agent loop iterations. Default: 150 |
-| `timeoutMs` | no | Wall-clock ceiling for a run, in ms. Default: 1800000 (30 min), overridable for the install with the `HARNESS_RUN_TIMEOUT_MS` env var |
+| `timeoutMs` | no | Wall-clock ceiling for a run, in ms. Default: 3600000 (60 min), overridable for the install with the `HARNESS_RUN_TIMEOUT_MS` env var |
 | `enableChrome` | no | Enable Chrome browser automation. Can also be set via the `chrome` capability |
 | `outputSchema` | no | JSON Schema for structured output. Omit for free-form mode |
 | `configFiles` | no | Workspace files injected into the run context, as `{ name: path }` |

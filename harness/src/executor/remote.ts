@@ -65,11 +65,13 @@ export const DEFAULT_LANE = "default";
 /** How often to ask whether the run has finished. */
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 /**
- * How long to keep asking. Comfortably past the runtime's own 30-minute
- * ceiling: the container kills the run at its deadline and reports it, and this
- * should only ever fire when the executor itself has stopped answering.
+ * How long to keep asking. Comfortably past the runtime's own 60-minute
+ * ceiling (`DEFAULT_TIMEOUT_MS` in `runtime/claude-code.ts`): the container
+ * kills the run at its deadline and reports it, and this should only ever fire
+ * when the executor itself has stopped answering. Keep the margin when that
+ * ceiling moves — the two crossing turns a reported timeout into a silent one.
  */
-const DEFAULT_RUN_CEILING_MS = 40 * 60 * 1000;
+const DEFAULT_RUN_CEILING_MS = 70 * 60 * 1000;
 
 export interface RemoteDispatcherConfig {
   /** Base URL of the executor service, e.g. `https://caddie-runner.example.workers.dev`. */
