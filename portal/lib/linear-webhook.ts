@@ -74,6 +74,18 @@ export function senderOf(event: AgentSessionEvent): LinearUser | null {
   return event.agentSession.creator ?? null;
 }
 
+/**
+ * A session the app opened on itself: Linear records the delegating or
+ * mentioning user as the session's creator, and when that write came from our
+ * own app actor the creator *is* the app user. Setting `delegate` to ourselves
+ * therefore opens a session, which arrives here as a fresh inbound message —
+ * the app triggering its own run. There is no case where we want that, so it's
+ * dropped at the door rather than relied on being avoided upstream.
+ */
+export function isSelfCreated(event: AgentSessionEvent): boolean {
+  return event.action === "created" && event.agentSession.creator?.id === event.appUserId;
+}
+
 /** A `prompted` event carrying the user's Stop signal. */
 export function isStopSignal(event: AgentSessionEvent): boolean {
   return event.action === "prompted" && event.agentActivity?.signal === "stop";

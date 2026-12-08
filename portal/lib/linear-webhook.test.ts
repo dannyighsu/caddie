@@ -14,6 +14,7 @@ import {
   inboundTextOf,
   isAgentSessionEvent,
   isFresh,
+  isSelfCreated,
   isStopSignal,
   promptContextOf,
   senderOf,
@@ -108,4 +109,18 @@ test("the context names the issue and carries Linear's context when sent", () =>
   assert.match(ctx, /<issue identifier="ENG-1">/);
   assert.match(ctx, /`linear` skill/);
   assert.doesNotMatch(promptContextOf(prompted("x")), /Linear's context/);
+});
+
+test("a session our own app actor created is self-created", () => {
+  assert.equal(isSelfCreated(created({ creator: { id: "app", name: "Caddie", email: "" } })), true);
+});
+
+test("a session a person created is not self-created", () => {
+  assert.equal(isSelfCreated(created()), false);
+  assert.equal(isSelfCreated(created({ creator: null })), false);
+});
+
+test("a prompted event is never self-created, whoever opened the session", () => {
+  const event = { ...prompted("carry on"), agentSession: created({ creator: { id: "app", name: "Caddie", email: "" } }).agentSession };
+  assert.equal(isSelfCreated(event), false);
 });
