@@ -8,6 +8,7 @@ interface Member {
   emails: string[];
   slackId?: string;
   telegramId?: string;
+  githubLogin?: string;
   isOwner: boolean;
 }
 
@@ -17,9 +18,10 @@ interface Draft {
   emails: string;
   slackId: string;
   telegramId: string;
+  githubLogin: string;
 }
 
-const EMPTY: Draft = { id: "", name: "", emails: "", slackId: "", telegramId: "" };
+const EMPTY: Draft = { id: "", name: "", emails: "", slackId: "", telegramId: "", githubLogin: "" };
 
 const INPUT =
   "w-full bg-surface-muted border border-line-strong rounded-lg px-3 py-2 text-sm text-ink placeholder:text-ink-faint focus:outline-none focus:border-primary focus:bg-surface transition-colors";
@@ -37,6 +39,7 @@ function toBody(d: Draft) {
     emails: d.emails.split(",").map((e) => e.trim()).filter(Boolean),
     slackId: d.slackId,
     telegramId: d.telegramId,
+    githubLogin: d.githubLogin,
   };
 }
 
@@ -47,6 +50,7 @@ function toDraft(m: Member): Draft {
     emails: m.emails.join(", "),
     slackId: m.slackId ?? "",
     telegramId: m.telegramId ?? "",
+    githubLogin: m.githubLogin ?? "",
   };
 }
 
@@ -90,6 +94,12 @@ function MemberFields({ draft, onChange, isNew }: { draft: Draft; onChange: (d: 
       <div>
         <label className="block text-xs font-medium text-ink-soft mb-1">Telegram user id (optional)</label>
         <input value={draft.telegramId} onChange={set("telegramId")} placeholder="123456789" className={INPUT} />
+      </div>
+      <div>
+        <label className="block text-xs font-medium text-ink-soft mb-1">
+          GitHub login (optional; a reviewer not listed here is a guest)
+        </label>
+        <input value={draft.githubLogin} onChange={set("githubLogin")} placeholder="alexsmith" className={INPUT} />
       </div>
     </div>
   );
@@ -183,11 +193,15 @@ export function TeamRoster() {
                     <p className="text-sm text-ink-soft break-all">
                       {m.emails.length ? m.emails.join(", ") : "No email"}
                     </p>
-                    {(m.slackId || m.telegramId) && (
+                    {(m.slackId || m.telegramId || m.githubLogin) && (
                       <p className="text-xs text-ink-faint">
-                        {m.slackId && `Slack ${m.slackId}`}
-                        {m.slackId && m.telegramId && " · "}
-                        {m.telegramId && `Telegram ${m.telegramId}`}
+                        {[
+                          m.slackId && `Slack ${m.slackId}`,
+                          m.telegramId && `Telegram ${m.telegramId}`,
+                          m.githubLogin && `GitHub @${m.githubLogin}`,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </p>
                     )}
                   </div>

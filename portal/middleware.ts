@@ -16,6 +16,7 @@ const ALLOWED_PUBLIC_API_PATHS = [
   "/api/chat/plugins/slack/interactions",
   "/api/chat/plugins/linear/webhook",
   "/api/chat/plugins/linear/oauth_redirect",
+  "/api/github/webhook",
   "/api/public/auth",
 ];
 
