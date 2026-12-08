@@ -267,6 +267,46 @@ export async function setCodeChannelStatus(
 }
 
 /**
+ * Put a pull request in a code channel's context bar, where it stays visible
+ * however far the conversation scrolls.
+ *
+ * A link posted in a message is gone as soon as it scrolls, and the one thing
+ * everybody opens a code channel to reach is the pull request. The context bar
+ * is the channel's own furniture, so it survives every later turn.
+ *
+ * `context_bar_items` is replace-the-whole-set rather than merge, which is
+ * safe here only because this is the sole writer of it. Adding a second item
+ * from somewhere else means building the full set in one place first.
+ *
+ * `pr_status` is deliberately not set. It is the channel's open/merged/blocked
+ * rollup, Slack never derives it, and nothing here watches a pull request — so
+ * anything written would be a badge that is right once and then wrong.
+ *
+ * Needs `code_channels:manage`, the same scope that creates the channel.
+ * Best-effort: a context bar that didn't update is a missing convenience,
+ * never a reason to lose the answer it came from.
+ */
+export async function setCodeChannelPullRequest(channel: string, prUrl: string): Promise<void> {
+  const number = prUrl.split("/").pop();
+  try {
+    const result = await getWebClient().apiCall("agents.conversations.setProperties", {
+      channel_id: channel,
+      code_channel: {
+        context_bar_items: [
+          { key: "pr", label: `Pull request #${number}`, icon: "link", url: prUrl },
+        ],
+      },
+    });
+    const warnings = (result.response_metadata as { warnings?: string[] } | undefined)?.warnings;
+    if (warnings?.length) {
+      console.warn(`[Slack] setProperties in ${channel}: ${warnings.join(", ")}`);
+    }
+  } catch (err) {
+    console.error(`[Slack] Failed to put ${prUrl} in ${channel}'s context bar:`, err);
+  }
+}
+
+/**
  * Create a code channel, with this app as its agent.
  *
  * Slack invites the calling bot and attributes it as the channel's agent as

@@ -35,9 +35,11 @@ import {
   replyInThread,
   resolveSlackIdentity,
   sendMessage,
+  setCodeChannelPullRequest,
   setCodeChannelStatus,
   updateMessage,
 } from "./slack";
+import { pullRequestUrl } from "./session-entry";
 import { handleInboundMessage, type InboundMessageParams } from "./messaging";
 import { closeSession } from "./live-sessions";
 import type { SlackMessageHandler, SlackSessionStoppedHandler } from "./slack";
@@ -197,6 +199,13 @@ export const handleSlackMessage: SlackMessageHandler = async ({
         const formatted = formatTraceLink(replyText);
         if (replyThreadTs) await replyInThread(channel, replyThreadTs, formatted);
         else await sendMessage(channel, formatted);
+        // The session opens the pull request inside its container, so this is
+        // the only place the orchestrator ever learns the URL: out of the
+        // answer it is posting. Lifting it into the context bar is what keeps
+        // it reachable once the message has scrolled. After the post, so a
+        // failure here cannot cost the answer.
+        const prUrl = pullRequestUrl(replyText);
+        if (prUrl) await setCodeChannelPullRequest(channel, prUrl);
       },
     });
   } finally {

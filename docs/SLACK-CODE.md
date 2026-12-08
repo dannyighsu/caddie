@@ -214,6 +214,36 @@ is a message that could not be run at all — a held turn whose lane never
 freed — because that is silence rather than progress, and silence is the
 failure MAT-177 is about.
 
+### The pull request in the context bar
+
+A pull request link posted in a message is gone the moment it scrolls, and the
+pull request is the one thing everybody opens a code channel to reach. So when
+a turn's answer carries a github.com PR URL, `slack-handler.ts` lifts it into
+the channel's context bar with `agents.conversations.setProperties`, where it
+stays put however long the conversation runs.
+
+The session opens the pull request inside its container, so the answer it is
+posting is the *only* place the orchestrator ever learns the URL —
+`pullRequestUrl` in `portal/lib/session-entry.ts` reads it out. That is also
+why `harness/agent/CODING.md` requires every answer to repeat the link once a
+pull request exists: an answer that omits it leaves the context bar on the last
+one it saw.
+
+Three constraints worth knowing before changing this:
+
+- **`context_bar_items` replaces the whole set**, it does not merge. One writer
+  is what makes that safe. A second item from anywhere else means building the
+  full set in one place first.
+- **`pr_status` is deliberately left alone.** It is the channel's
+  open/merged/blocked rollup and Slack never derives it. Nothing here watches a
+  pull request, so a value written now is right once and wrong after the merge.
+- **github.com only.** Slack refuses GHES, GitLab and Bitbucket for a code
+  channel's PR link, so the pattern matches github.com and nothing else.
+
+It needs `code_channels:manage`, the same scope that creates the channel, and
+is best-effort: a context bar that didn't update is a missing convenience and
+never a reason to lose the answer it came from.
+
 ## The stop button
 
 Pressing stop sends `agent_session_stopped`. Caddie then:
@@ -275,6 +305,8 @@ Two limits on Slack's side:
 |---|---|---|
 | Caddie opening a code channel itself | `agents.conversations.create` | Built — a session whose brief names a ticket. See [Opening one ourselves](#opening-one-ourselves) |
 | Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately. Nothing detects a PR merging, so no channel archives itself |
-| Context bar, including PR status | `setProperties` | Not built |
+| Context bar | `agents.conversations.setProperties` | Built for the pull request link. See [The pull request in the context bar](#the-pull-request-in-the-context-bar) |
+| PR status rollup (`pr_status`) | `agents.conversations.setProperties` | Not set. Slack never derives it and nothing here watches a pull request, so any value would be right once and then wrong |
+| PR tabs | `agents.conversations.setView` with `type: "pull_request"` | Not built. Slack gates these to Enterprise organizations from mid-December 2026, returning `invalid_view_type` until then |
 | Tabs | `setView` | Not built |
 | `suspended` status (waiting on the person) | `agents.sessions.setStatus` | Not used. Caddie sets only `processing` and `active` |

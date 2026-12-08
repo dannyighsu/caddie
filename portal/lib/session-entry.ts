@@ -323,3 +323,20 @@ export function codeChannelInviteProblem(
     ? `the explicit invite didn't go through (${cause}). Slack invites the origin message's author itself, so whoever asked for this session is most likely in the channel anyway — say it as a thing to check, not as a failure.`
     : `they could not be added to the channel, so they can't see it: ${cause}.`;
 }
+
+/**
+ * The first github.com pull request URL in a block of text, canonicalized to
+ * `https://github.com/<owner>/<repo>/pull/<number>`.
+ *
+ * A coding session opens its pull request inside its container, so the only
+ * place the orchestrator ever learns the URL is the answer it is posting.
+ * Slack accepts github.com alone for a code channel's PR link — GHES, GitLab
+ * and Bitbucket are refused — so the pattern is deliberately narrow rather
+ * than "any PR-looking link".
+ */
+export function pullRequestUrl(text: string): string | undefined {
+  const match = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/i.exec(text);
+  if (!match) return undefined;
+  const [, owner, repo, number] = match;
+  return `https://github.com/${owner}/${repo}/pull/${number}`;
+}

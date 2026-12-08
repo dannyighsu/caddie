@@ -13,6 +13,7 @@ import {
   codeChannelSeedPost,
   codeChannelRefusal,
   codeChannelInviteProblem,
+  pullRequestUrl,
 } from "./session-entry.ts";
 
 const AGENT = {
@@ -268,5 +269,34 @@ describe("codeChannelInviteProblem", () => {
 
   test("an unknown code is quoted rather than swallowed", () => {
     assert.match(codeChannelInviteProblem("some_new_code", undefined, false), /`some_new_code`/);
+  });
+});
+
+describe("pullRequestUrl", () => {
+  test("finds a PR link in the middle of an answer", () => {
+    const answer = "Pushed another commit. PR is https://github.com/acme/billing/pull/42 — tests pass.";
+    assert.equal(pullRequestUrl(answer), "https://github.com/acme/billing/pull/42");
+  });
+
+  test("canonicalizes away anything after the number", () => {
+    assert.equal(
+      pullRequestUrl("https://github.com/acme/billing/pull/42/files#diff-abc"),
+      "https://github.com/acme/billing/pull/42",
+    );
+  });
+
+  test("takes the first when an answer names several", () => {
+    const answer = "Split it: https://github.com/acme/billing/pull/42 and https://github.com/acme/billing/pull/43.";
+    assert.equal(pullRequestUrl(answer), "https://github.com/acme/billing/pull/42");
+  });
+
+  test("is not fooled by a link that isn't a pull request", () => {
+    assert.equal(pullRequestUrl("https://github.com/acme/billing/issues/42"), undefined);
+    assert.equal(pullRequestUrl("https://github.com/acme/billing/tree/some-branch"), undefined);
+    assert.equal(pullRequestUrl("no links here at all"), undefined);
+  });
+
+  test("ignores a host Slack would refuse", () => {
+    assert.equal(pullRequestUrl("https://git.internal.example/acme/billing/pull/42"), undefined);
   });
 });
