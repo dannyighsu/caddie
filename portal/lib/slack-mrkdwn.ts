@@ -3,7 +3,9 @@
  *
  * Slack's `text` field is not Markdown. It is `mrkdwn`, a smaller and partly
  * incompatible syntax: bold is one asterisk and not two, italic is an
- * underscore, links are `<url|label>`, and there are no headings at all. So
+ * underscore, links are `<url|label>` — including a link the author left bare,
+ * because Slack's own autolinker decides where the address ends and takes the
+ * emphasis marker next to it — and there are no headings at all. So
  * Markdown posted verbatim renders as its own source — `## What I built`,
  * `**bold**` and `[PR](https://…)` arrive on screen exactly as typed. Every
  * agent writes Markdown, because that is what a model writes and what the
@@ -147,12 +149,20 @@ function inline(line: string): string {
   text = hide(text, /<[^<>\n]*>/g, protect);
 
   // Links before emphasis: a label can be bold, and a URL can contain anything.
+  // The address is protected as it is built — the label is not, so emphasis
+  // inside it still translates, while `autolink` below leaves the URL alone.
+  const link = (url: string, label: string) => `<${keep(url, protect)}|${label}>`;
   text = text.replace(/!\[([^\]]*)\]\(([^()\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt, url) =>
-    `<${url}|${alt || url}>`,
+    link(url, alt || url),
   );
   text = text.replace(/\[([^\]]*)\]\(([^()\s]+)(?:\s+"[^"]*")?\)/g, (_m, label, url) =>
-    label ? `<${url}|${label}>` : `<${url}>`,
+    label ? link(url, label) : `<${keep(url, protect)}>`,
   );
+
+  // Links the author left bare, wrapped in the angle brackets Slack uses for
+  // one, before emphasis runs. See `autolink` for why a bare URL cannot be
+  // left to Slack to find the end of.
+  text = autolink(text);
 
   // Bold-italic, then bold. Single `*` and single `_` are already `mrkdwn` and
   // are left exactly as they are — that is what keeps a second pass a no-op.
@@ -166,17 +176,84 @@ function inline(line: string): string {
 }
 
 function hide(text: string, pattern: RegExp, protect: Protected[]): string {
-  return text.replace(pattern, (match) => {
-    const token = `${SENTINEL}${protect.length}${SENTINEL}`;
-    protect.push({ token, text: match });
-    return token;
+  return text.replace(pattern, (match) => keep(match, protect));
+}
+
+/** Protect one string outright, including one this pass just built. */
+function keep(text: string, protect: Protected[]): string {
+  const token = `${SENTINEL}${protect.length}${SENTINEL}`;
+  protect.push({ token, text });
+  return token;
+}
+
+/**
+ * Put the protected spans back, newest first: a span hidden later can contain
+ * the placeholder of one hidden earlier (the second pass over `<…>` spans
+ * covers links built from Markdown), and unwinding in reverse resolves the
+ * inner one after its container is back in place.
+ */
+function restore(text: string, protect: Protected[]): string {
+  let out = text;
+  for (let i = protect.length - 1; i >= 0; i--) {
+    const { token, text: original } = protect[i];
+    out = out.split(token).join(original);
+  }
+  return out;
+}
+
+/**
+ * A bare `https://…` URL, wrapped as `<url>`.
+ *
+ * Slack autolinks a bare URL, but it decides where the URL ends by itself and
+ * it is greedy: the `*` closing a bold run that ends on a link gets eaten by
+ * the link, so `*see https://x/y*` arrives as a stray asterisk and a link to
+ * `y*`. The angle brackets are Slack's own form for a link and settle the
+ * question — the emphasis marker is then plainly outside it. It also keeps the
+ * sentence's full stop out of the address, and stops an underscore inside a
+ * path from reading as italics.
+ *
+ * Trailing characters that belong to the prose rather than the address are
+ * handed back: emphasis markers, sentence punctuation, and a closing bracket
+ * with no opener inside the URL (so a Wikipedia `…_(disambiguation)` link
+ * survives intact, but `(see https://x/y)` does not swallow the parenthesis).
+ */
+function autolink(text: string): string {
+  return text.replace(/(?<![<|])\bhttps?:\/\/[^\s<>]+/g, (url) => {
+    const address = withoutTrailingProse(url);
+    // Nothing but a scheme left: not an address, so leave the text alone.
+    if (!/^https?:\/\/\S/.test(address)) return url;
+    return `<${address}>${url.slice(address.length)}`;
   });
 }
 
-function restore(text: string, protect: Protected[]): string {
-  let out = text;
-  for (const { token, text: original } of protect) out = out.split(token).join(original);
-  return out;
+const TRAILING_PROSE = /[*_~.,;:!?'"]/;
+const BRACKETS: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+
+function withoutTrailingProse(url: string): string {
+  let end = url.length;
+  while (end > 0) {
+    const char = url[end - 1];
+    if (TRAILING_PROSE.test(char)) {
+      end--;
+      continue;
+    }
+    const opener = BRACKETS[char];
+    if (opener) {
+      const inside = url.slice(0, end);
+      if (occurrences(inside, char) > occurrences(inside, opener)) {
+        end--;
+        continue;
+      }
+    }
+    break;
+  }
+  return url.slice(0, end);
+}
+
+function occurrences(text: string, char: string): number {
+  let count = 0;
+  for (const c of text) if (c === char) count++;
+  return count;
 }
 
 /**

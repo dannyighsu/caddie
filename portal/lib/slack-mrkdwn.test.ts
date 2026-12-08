@@ -67,8 +67,31 @@ test("an existing Slack link or mention is not touched", () => {
   assert.equal(toMrkdwn("thanks <@U123>"), "thanks <@U123>");
 });
 
-test("a bare URL is left for Slack to autolink", () => {
-  assert.equal(toMrkdwn("https://example.com/a_b_c"), "https://example.com/a_b_c");
+test("a bare URL is wrapped, so Slack's autolinker cannot overreach", () => {
+  assert.equal(toMrkdwn("https://example.com/a_b_c"), "<https://example.com/a_b_c>");
+});
+
+test("bold that ends on a link keeps the marker out of the address", () => {
+  assert.equal(
+    toMrkdwn("**PR is open: https://github.com/o/r/pull/59**"),
+    "*PR is open: <https://github.com/o/r/pull/59>*",
+  );
+  assert.equal(toMrkdwn("_see https://x/y_"), "_see <https://x/y>_");
+});
+
+test("sentence punctuation after a link stays in the sentence", () => {
+  assert.equal(toMrkdwn("see https://x/y."), "see <https://x/y>.");
+  assert.equal(toMrkdwn("(see https://x/y)"), "(see <https://x/y>)");
+  assert.equal(
+    toMrkdwn("https://en.wikipedia.org/wiki/Caddie_(golf)"),
+    "<https://en.wikipedia.org/wiki/Caddie_(golf)>",
+  );
+});
+
+test("a URL in a code span or an existing link is not wrapped again", () => {
+  assert.equal(toMrkdwn("run `curl https://x/y`"), "run `curl https://x/y`");
+  assert.equal(toMrkdwn("[PR](https://x/y)"), "<https://x/y|PR>");
+  assert.equal(toMrkdwn("<https://x/y|View trace>"), "<https://x/y|View trace>");
 });
 
 // --- Headings and lists ---
@@ -185,6 +208,8 @@ test("translating twice changes nothing the second time", () => {
     "```",
     "",
     "*[Caddie]* <https://x/trace|View trace>",
+    "",
+    "**Open: https://github.com/o/r/pull/59**",
   ].join("\n");
 
   const once = toMrkdwn(input);
