@@ -3,11 +3,12 @@
  * pure part.
  *
  * Slack never archives a code channel, and `close_session` is a deliberate call
- * (see ./sessions and docs/SLACK-CODE.md). Nothing observes a PR merging, so
- * finished channels pile up in everybody's sidebar until somebody notices. The
- * gap that a PR-driven trigger would never close is the opposite one: a channel
- * that produced **no** PR at all — an ad-hoc session that stalled, a brief that
- * went nowhere — because there is no event to hang a trigger on.
+ * (see ./sessions and docs/SLACK-CODE.md). A review on a session's PR now does
+ * reach it (./github-handler), but nothing observes a PR *merging*, so finished
+ * channels still pile up in everybody's sidebar until somebody notices. And the
+ * gap no PR-driven trigger will ever close is the opposite one: a channel that
+ * produced **no** PR at all — an ad-hoc session that stalled, a brief that went
+ * nowhere — because there is no event to hang a trigger on.
  *
  * So the plumbing here does not decide anything. It answers "which code-channel
  * sessions are still open, how long since each one was touched, and which branch
@@ -29,6 +30,7 @@ export interface SessionRecord {
   profile: string | null;
   executor: string | null;
   branch: string | null;
+  repo: string | null;
   created_at: string;
   updated_at: string;
   messages: unknown[];
@@ -53,6 +55,15 @@ export interface SessionSummary {
    * no PR-driven trigger will ever close.
    */
   branch: string | null;
+  /**
+   * The `owner/name` the session's work is on, as recorded when it was opened.
+   *
+   * Reported so nothing downstream has to guess it. Without it the sweep job
+   * had to try a hard-coded list of candidate repos to find a branch's PR, and
+   * a branch name that exists in two of them made that a coin toss. Null for a
+   * session whose brief named no repo.
+   */
+  repo: string | null;
   /** Turns recorded in the conversation, the seed post included. */
   turns: number;
   createdAt: string;
@@ -149,6 +160,7 @@ export function summarizeSession(
     profile: row.profile,
     executor: row.executor,
     branch: row.branch,
+    repo: row.repo,
     turns: Array.isArray(row.messages) ? row.messages.length : 0,
     createdAt: row.created_at,
     lastActivityAt: row.updated_at,

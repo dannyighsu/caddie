@@ -177,6 +177,12 @@ interface ControlRequest {
   ticket?: string;
   /** Force a code channel (true) or a thread (false), whatever the brief says. */
   codeChannel?: boolean;
+  /**
+   * The repo the session's work is on, as `owner/name` or a URL naming one.
+   * Recorded on the conversation beside the branch, which is what lets a GitHub
+   * review comment route back to this session. See lib/session-entry.
+   */
+  repo?: string;
   /** The message that asked for the session: linked as the channel's origin. */
   originMessageTs?: string;
 
@@ -588,6 +594,7 @@ async function executeOpenSession(
     title: req.title,
     portalOwner,
     ...(req.ticket && { ticket: req.ticket }),
+    ...(req.repo && { repo: req.repo }),
     ...(req.codeChannel !== undefined && { codeChannel: req.codeChannel }),
     ...(req.slackChannel && req.originMessageTs && {
       origin: { channel: req.slackChannel, messageTs: req.originMessageTs },

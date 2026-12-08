@@ -47,8 +47,6 @@ import {
   channelState,
 } from "./slack";
 import {
-  createConversation,
-  getConversationByExternalId,
   registerSessionConversation,
   appendMessages,
   getSetting,
@@ -58,6 +56,7 @@ import { getAgentConfig } from "./harness";
 import { handleInboundMessage } from "./messaging";
 import { portalIdentity, type UserId } from "./identity";
 import {
+  normalizeRepo,
   resolveSessionProfile,
   sessionExternalId,
   sessionTitle,
@@ -92,6 +91,14 @@ export interface OpenSlackSessionInput {
   /** The team member the session's runs are attributed to. */
   portalOwner: UserId;
   /**
+   * The repo the session's work is on, as `owner/name` or any URL that names
+   * one. Recorded on the conversation next to the branch, which is what lets a
+   * GitHub review comment find this session again — on `(repo, branch)`, since
+   * branch names collide across repos. Normalized by `normalizeRepo`; one that
+   * isn't recognizably a repo is left unrecorded rather than guessed at.
+   */
+  repo?: string;
+  /**
    * The ticket this session is for, e.g. `MAT-161`. Given one, the session gets
    * its own Slack Code channel named for the ticket instead of a thread. Omitted,
    * it is detected from the brief; see `decideSessionRoute`.
@@ -119,6 +126,8 @@ export type OpenSlackSessionResult =
       externalId: string;
       profile: string;
       executor: string;
+      /** The repo recorded on the session, when the brief named one. */
+      repo?: string;
       requiresMention: boolean;
       /** Code channel only: its display name, the ticket it is for, and who was invited. */
       channelName?: string;
@@ -156,6 +165,11 @@ export async function openSlackSession(
   const check = resolveSessionProfile(agent, input.profile);
   if (!check.ok) return { success: false, error: check.error };
 
+  const repo = normalizeRepo(input.repo);
+  if (input.repo && !repo) {
+    console.warn(`[Sessions] "${input.repo}" isn't a repo reference; opening the session without one`);
+  }
+
   // Every session gets a code channel of its own, ticket or not; a thread is
   // what `codeChannel: false` asks for. A code channel that can't be created is
   // a reason to fall back, not to fail: the session still opens, in a thread,
@@ -182,6 +196,7 @@ export async function openSlackSession(
       sessionId: route.sessionId,
       profile: check.profile,
       executor: check.executor,
+      repo,
     });
     if (opened.success) return opened;
     fellBackToThread = opened.error;
@@ -232,10 +247,16 @@ export async function openSlackSession(
   // already carries the profile. A reply that arrives while the first turn is
   // still going finds it too, and is refused by the lane rather than starting a
   // second run in the same container.
+  // Registered as the authority, as the code-channel path is: the seed post
+  // that names this thread was made a line ago, so a row already under this key
+  // is something that raced us rather than a conversation worth preserving.
   const externalId = sessionExternalId(channel, threadTs);
-  const existing = await getConversationByExternalId(externalId);
-  const conversation =
-    existing ?? (await createConversation(sessionTitle(input.task, input.title), externalId, check.profile));
+  const conversation = await registerSessionConversation({
+    externalId,
+    title: sessionTitle(input.task, input.title),
+    profile: check.profile,
+    ...(repo && { repo }),
+  });
 
   // The brief's place in the lane queue, taken synchronously — no `await`
   // between the conversation existing and this — so a reply that arrives while
@@ -289,6 +310,7 @@ export async function openSlackSession(
     externalId,
     profile: check.profile,
     executor: check.executor,
+    ...(repo && { repo }),
     requiresMention: mustMention,
     ...(fellBackToThread && { fellBackToThread }),
   };
@@ -321,8 +343,10 @@ async function openCodeChannelSession(opts: {
   sessionId: string;
   profile: string;
   executor: string;
+  /** Normalized `owner/name`, or undefined when the brief named no repo. */
+  repo?: string;
 }): Promise<OpenSlackSessionResult> {
-  const { input, name, ticket, sessionId, profile, executor } = opts;
+  const { input, name, ticket, sessionId } = opts;
 
   // Slack renders the origin link as a message *in the new channel*, quoting the
   // asking message and attributed to its author — so it is expected here, before
@@ -370,9 +394,10 @@ async function finishCodeChannelSession(opts: {
   ticket?: string;
   profile: string;
   executor: string;
+  repo?: string;
   channel: string;
 }): Promise<OpenSlackSessionResult> {
-  const { input, name, ticket, profile, executor, channel } = opts;
+  const { input, name, ticket, profile, executor, repo, channel } = opts;
 
   // Slack invites the bot as part of creation, and the origin author if there
   // was an origin. Neither covers the person this session is *for*, so invite
@@ -434,6 +459,7 @@ async function finishCodeChannelSession(opts: {
     externalId,
     title: sessionTitle(name, input.title),
     profile,
+    ...(repo && { repo }),
   });
 
   // Synchronously, as in the thread path: this is a channel the person can
@@ -490,6 +516,7 @@ async function finishCodeChannelSession(opts: {
     externalId,
     profile,
     executor,
+    ...(repo && { repo }),
     // Slack delivers every message in a code channel, mention or not.
     requiresMention: false,
     channelName: name,
