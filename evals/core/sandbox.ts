@@ -14,9 +14,11 @@
  *                             purge tools (pointed at the fake portal), stubs
  *                             for Google, and a stub `local-rag` when the case
  *                             seeds search documents
- *     agent/                  a COPY of the definition (persona, skills), with
- *                             capabilities trimmed to the ones the sandbox
- *                             provides
+ *     agent/                  a COPY of the definition (skills, seed config),
+ *                             with capabilities trimmed to the ones the sandbox
+ *                             provides and PERSONA.md replaced by the eval's
+ *                             own fixture (fixtures/PERSONA.md), so every case
+ *                             grades against one fixed agent identity
  *   <runDir>/workspace/config/   the live config, anonymized
  *
  * Deliberately not provided: notion, browser/chrome, web-search, and the
@@ -27,10 +29,13 @@
 import { chmod, cp, mkdir, readFile, readdir, symlink, writeFile, stat } from "fs/promises";
 import { existsSync } from "fs";
 import { resolve } from "path";
-import { workspaceDir } from "@caddie/harness";
+import { PERSONA_FILE, workspaceDir } from "@caddie/harness";
 import { Anonymizer, REPO_ROOT, readLiveRoster, realAddressAliases } from "./team.ts";
 
 const REAL_HARNESS = resolve(REPO_ROOT, "harness");
+
+/** The agent identity every eval run gets, in place of the install's own. */
+const EVAL_PERSONA = resolve(import.meta.dirname, "fixtures", PERSONA_FILE);
 
 /**
  * CLIs a run with built-in tools (team tier) could reach real services through.
@@ -117,6 +122,17 @@ export async function createSandbox(opts: SandboxOptions): Promise<Sandbox> {
       return !rel.startsWith("/config-history");
     },
   });
+
+  // The persona is the eval's, not the install's — written after the copy, so
+  // it replaces a local PERSONA.md rather than depending on one. Two reasons.
+  // It is untracked, so a fresh clone has none and the launcher refuses to run;
+  // and the committed cases name Buri, Danny and Betty, several of them turning
+  // on discretion about those two people, so grading against whichever persona
+  // a machine happens to carry would make the same case pass on one install and
+  // fail on another. What the suites test is the shared half — SYSTEM.md, the
+  // core skills, the standing instructions — and that half only means something
+  // against a fixed identity. See evals/core/fixtures/PERSONA.md.
+  await cp(EVAL_PERSONA, resolve(agentDir, PERSONA_FILE));
 
   const agentJsonPath = resolve(agentDir, "agent.json");
   const agentJson = JSON.parse(await readFile(agentJsonPath, "utf-8"));

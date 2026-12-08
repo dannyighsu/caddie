@@ -14,7 +14,7 @@ import { execFileSync } from "child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { createRunner } from "./runner.js";
+import { createRunner as makeRunner } from "./runner.js";
 import { serializeInput } from "./protocol.js";
 import type { RunRequest } from "./protocol.js";
 import type { AgentInput, AgentResult } from "../agent/types.js";
@@ -71,7 +71,37 @@ beforeEach(() => {
   git(ws, "checkout", "-q", "-b", "fix-the-bug");
 });
 
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+/**
+ * Every runner a test built. `start` is deliberately not awaited — the real
+ * `POST /run` answers immediately and the dispatcher polls — so a run can
+ * still be writing into the temp home (the agent's `.env`, the trust record,
+ * the exported transcript) after the test body has returned. Deleting that
+ * directory out from under it is what made this suite flake with ENOTEMPTY,
+ * so teardown waits for the lane to go idle before removing anything.
+ */
+const live: ReturnType<typeof makeRunner>[] = [];
+
+function createRunner(config: Parameters<typeof makeRunner>[0]) {
+  const runner = makeRunner(config);
+  live.push(runner);
+  return runner;
+}
+
+/** Wait for every runner to finish writing. Bounded: a test that deliberately
+ * leaves a turn hanging should still tear down rather than hang the suite. */
+async function drain(): Promise<void> {
+  for (const runner of live) {
+    for (let i = 0; i < 500 && runner.busy(); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  live.length = 0;
+}
+
+afterEach(async () => {
+  await drain();
+  rmSync(root, { recursive: true, force: true });
+});
 
 /** Run one turn to completion and return its result. */
 async function turn(launch: () => Promise<AgentResult>): Promise<AgentResult> {
@@ -534,7 +564,7 @@ describe("steering the turn in flight", () => {
     const { runner, runId, sent, turnStarted, finish } = steerableRunner();
     await turnStarted;
 
-    const outcome = runner.steer(runId, "actually, use the other branch");
+    const outcome = await runner.steer(runId, "actually, use the other branch");
     expect(outcome).toEqual({ steered: true, runId });
     // The message is in the same session as the turn's own prompt — one
     // conversation, one process, two messages.
@@ -546,20 +576,74 @@ describe("steering the turn in flight", () => {
     expect(runner.status(runId)?.result?.rawText).toContain("done");
   });
 
+  it("writes a steer's attachments here and repoints the injected text at them", async () => {
+    const { runner, runId, sent, turnStarted, finish } = steerableRunner();
+    await turnStarted;
+
+    // The path a mid-turn Slack message carries: a file on the orchestrator's
+    // disk, which this container has never been able to open. Without the
+    // bytes travelling with the steer, the agent is handed a path to nothing.
+    const hostPath = "/home/op/.caddie/runs/2026-12/8/artifacts/slack-C1/shot.png";
+    const outcome = await runner.steer(
+      runId,
+      `look at this\n[attachment:shot.png] — saved to ${hostPath}`,
+      [
+        {
+          fileName: "shot.png",
+          mimeType: "image/png",
+          hostPath,
+          relPath: "runs/attachments/shot.png",
+          content: Buffer.from("png-bytes").toString("base64"),
+        },
+      ]
+    );
+    expect(outcome).toEqual({ steered: true, runId });
+
+    const local = join(ws, "runs/attachments/shot.png");
+    expect(readFileSync(local, "utf-8")).toBe("png-bytes");
+    const injected = sent[1];
+    expect(injected).toContain(local);
+    expect(injected).not.toContain(hostPath);
+
+    finish();
+    await settled(runner, runId);
+  });
+
+  it("tells a steer which of its files didn't travel, instead of leaving a dead path", async () => {
+    const { runner, runId, sent, turnStarted, finish } = steerableRunner();
+    await turnStarted;
+
+    await runner.steer(runId, "and this one too", [
+      {
+        fileName: "huge.mov",
+        mimeType: "video/quicktime",
+        hostPath: "/home/op/.caddie/runs/huge.mov",
+        relPath: "runs/attachments/huge.mov",
+        unavailable: "it is 40.0 MB, over the 10.0 MB limit",
+      },
+    ]);
+
+    expect(sent[1]).toContain("huge.mov");
+    expect(sent[1]).toContain("over the 10.0 MB limit");
+
+    finish();
+    await settled(runner, runId);
+  });
+
   it("refuses with a reason once the run has finished", async () => {
     const { runner, runId, finish, turnStarted } = steerableRunner();
     await turnStarted;
     finish();
     await settled(runner, runId);
 
-    const outcome = runner.steer(runId, "one more thing");
+    const outcome = await runner.steer(runId, "one more thing");
     expect(outcome.steered).toBe(false);
     if (!outcome.steered) expect(outcome.reason).toMatch(/already finished/);
   });
 
-  it("refuses a run it never had", () => {
+  it("refuses a run it never had", async () => {
     const { runner, finish } = steerableRunner();
-    const outcome = runner.steer("not-a-run", "hello?");
+    const outcome = await runner.steer("not-a-run", "hello?");
     expect(outcome.steered).toBe(false);
     if (!outcome.steered) expect(outcome.reason).toMatch(/no run by that id/);
     finish();
@@ -580,7 +664,7 @@ describe("steering the turn in flight", () => {
 
     // The turn is running — the fallback is not a failure.
     expect(runner.busyRunId()).toBe(runId);
-    const outcome = runner.steer(runId, "mid-turn correction");
+    const outcome = await runner.steer(runId, "mid-turn correction");
     expect(outcome.steered).toBe(false);
     // And the reason has to be honest about why, because the orchestrator
     // reports it to the person whose message is being held instead.

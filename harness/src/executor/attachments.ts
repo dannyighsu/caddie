@@ -18,6 +18,11 @@
  * exists, and nothing above the dispatcher has to know which executor the run
  * landed on.
  *
+ * The same cargo travels on `POST /run/{runId}/steer`, because a message that
+ * arrives mid-turn is still a message and can still have a screenshot on it.
+ * Carrying files only on the cold-run path left "look at this" — the commonest
+ * reason to interrupt a working agent — pointing at another machine's disk.
+ *
  * Two things are deliberate:
  *
  * - **Only this turn's files.** The filtering is the prompt's

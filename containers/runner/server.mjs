@@ -11,7 +11,8 @@
  *                                    -> 409 busy     already running a turn,
  *                                                    and which run that is
  *   POST /run/{runId}/steer          -> SteerResult  inject a message into the
- *                                                    turn in flight
+ *                                                    turn in flight, with the
+ *                                                    files it names
  *   GET  /run/{runId}                -> RunStatus    poll until "done"
  *   GET  /run/{runId}?awaitControl=1 -> RunStatus    the same, held open until
  *                                                    there is something to say
@@ -171,7 +172,11 @@ const server = createServer(async (req, res) => {
     if (typeof body?.prompt !== "string" || !body.prompt.trim()) {
       return json(res, 400, { error: "a steer needs a prompt" });
     }
-    const outcome = runner.steer(runId, body.prompt);
+    // A mid-turn message brings its uploads with it, exactly as `POST /run`
+    // does: the paths in it are the orchestrator's, so the runner writes the
+    // bytes here and repoints the text before the engine sees it.
+    const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+    const outcome = await runner.steer(runId, body.prompt, attachments);
     return json(res, outcome.steered ? 200 : 409, outcome);
   }
 

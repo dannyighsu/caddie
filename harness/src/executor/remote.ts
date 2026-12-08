@@ -55,7 +55,8 @@
  *    it genuinely cannot — the turn is finishing, the runner is an older build
  *    — the result says `laneBusy` so the caller can hold the message and run it
  *    next. What must never happen is the message disappearing; see `steer` and
- *    MAT-177.
+ *    MAT-177. A steer carries its own attachments, for the same reason a run
+ *    does: the files it names were downloaded here.
  *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
@@ -516,11 +517,27 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       );
     }
 
+    // A steer is a message, so it has the same cargo a run does: the files it
+    // names were downloaded here and the text points at them here. Carried the
+    // same way, because a screenshot sent while the agent is working is still
+    // a screenshot it has to be able to open — see ./attachments.ts.
+    const attachments = await collectAttachments(input.attachments ?? [], workspace);
+    if (attachments.length > 0) {
+      const carried = attachments.filter((a) => a.content !== undefined).length;
+      console.log(
+        `[RemoteExecutor] Sending ${carried}/${attachments.length} attachment(s) ` +
+          `with a steer for run ${busyRunId}`
+      );
+    }
+
     let outcome: SteerResult;
     try {
       const res = await call(`/run/${busyRunId}/steer`, lane, {
         method: "POST",
-        body: JSON.stringify({ prompt: input.steerPrompt ?? input.prompt }),
+        body: JSON.stringify({
+          prompt: input.steerPrompt ?? input.prompt,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        }),
       });
       if (res.status === 404) {
         // No steer endpoint on this runner: the container is running an image

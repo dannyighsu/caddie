@@ -186,7 +186,16 @@ const SERVICES = {
       const user = config.user ?? "postgres";
       const ready = () => ok("pg_isready", ["-h", "127.0.0.1", "-p", "5432", "-U", user]) !== null;
       if (ready()) return "already running";
+      // The data directory, which the entrypoint takes from $PGDATA and nowhere
+      // else. In a real Postgres container that comes from the image's own ENV,
+      // but here the entrypoint runs as a bare process under the runner image,
+      // whose environment is the runner's — so PGDATA is unset and the
+      // entrypoint's first act is `mkdir -p ""`. Set it explicitly, next to the
+      // rest of the dev environment's state.
+      const pgdata = join(STATE, "postgres");
+      mkdirSync(pgdata, { recursive: true });
       daemon("postgres", "docker-entrypoint.sh", ["postgres", "-c", "listen_addresses=127.0.0.1"], {
+        PGDATA: pgdata,
         POSTGRES_USER: user,
         // Trust on loopback when no password is given, as a compose file does.
         ...(config.password

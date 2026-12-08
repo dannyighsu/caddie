@@ -28,8 +28,15 @@ describe("session cookies", () => {
 
   it("rejects a tampered MAC", async () => {
     const c = await cookieFor("k:a");
-    expect(await hasValidCookie(req(c.slice(0, -1) + "0"), "k:a", SECRET)).toBe(false);
-    expect(await hasValidCookie(req(c.slice(0, -1) + "1"), "k:a", SECRET)).toBe(false);
+    // Substitute the last character for one it *isn't*. Replacing it with a
+    // fixed literal is no tampering at all when the minted MAC already ends in
+    // that character, which is ~11% of cookies — the suite failed at that rate
+    // because an untampered cookie is, correctly, still valid.
+    const last = c.slice(-1);
+    const alts = ["0", "1", "2"].filter((ch) => ch !== last).slice(0, 2);
+    for (const alt of alts) {
+      expect(await hasValidCookie(req(c.slice(0, -1) + alt), "k:a", SECRET)).toBe(false);
+    }
   });
 
   it("rejects a cookie signed with a different secret (rotation logs everyone out)", async () => {
