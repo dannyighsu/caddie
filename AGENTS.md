@@ -21,19 +21,33 @@ place a run on an executor that lacks it rather than mounting a capability that
 degrades silently. Headed-browser work stays on `persistent` permanently; that
 is a decision, not a migration waypoint. See [docs/EXECUTORS.md](docs/EXECUTORS.md).
 
-A **conversation** has at most one agent process, held open between turns. A
-message arriving while it works steers the turn in flight; a message arriving
-between turns is the next turn of the same Claude conversation. One message no
-longer means one run, and two messages for one conversation never run the agent
-twice at once. What may reuse a session — same trust tier, profile, delivery
-mode and executor — is a security boundary, not an optimization. See
+A **conversation** has at most one agent process. A message arriving while it
+works steers the turn in flight; a message arriving between turns is the next
+turn of the same Claude conversation. One message no longer means one run, and
+two messages for one conversation never run the agent twice at once. What may
+reuse a session — same trust tier, profile, delivery mode and executor — is a
+security boundary, not an optimization. See
 [docs/SESSIONS.md](docs/SESSIONS.md).
+
+That holds on both executors, by different means. On `persistent` the process is
+held open *between* turns too. On `ephemeral` it is not — a container may sleep,
+and continuity between turns is the exported transcript — but the container does
+hold the agent process for the length of a run, so a message that arrives
+mid-turn is injected into it. Either way it steers; it never starts a second
+run. **A lane still runs one run at a time**, because two runs in one clone
+corrupt each other, and nothing about steering relaxes that: a steer adds a
+message to the run that already owns the clone. A message that genuinely cannot
+reach the turn in flight is held and runs as that conversation's next turn.
+Dropping it is not an option — doing exactly that, silently, was MAT-177.
 
 A coding session **begins** as its own conversation rather than an existing
 thread being switched onto another executor: `open_session` posts a seed message,
-registers that conversation on the session's profile before anyone replies, and
-only then runs the first turn — so one session is one conversation is one
-container lane is one branch. Pinned at birth, never migrated. Work that names a
+registers that conversation on the session's profile *and claims its container
+lane* before anyone replies, and only then runs the first turn — so one session
+is one conversation is one container lane is one branch. The lane claim is what
+makes the registration sufficient: without it a message said in the new channel
+could reach the container first and the session's own opening brief lost the
+race (MAT-177). Pinned at birth, never migrated. Work that names a
 **ticket** gets its own Slack Code channel titled after it (no @mention needed,
 session status shown, `close_session` archives it when it is done); work that
 doesn't gets a thread. See [docs/SLACK-CODE.md](docs/SLACK-CODE.md).

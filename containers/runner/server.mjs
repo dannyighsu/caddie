@@ -8,6 +8,10 @@
  * only thing different about a run here is the machine.
  *
  *   POST /run                        -> { runId }    accept a run and start it
+ *                                    -> 409 busy     already running a turn,
+ *                                                    and which run that is
+ *   POST /run/{runId}/steer          -> SteerResult  inject a message into the
+ *                                                    turn in flight
  *   GET  /run/{runId}                -> RunStatus    poll until "done"
  *   GET  /run/{runId}?awaitControl=1 -> RunStatus    the same, held open until
  *                                                    there is something to say
@@ -138,11 +142,37 @@ const server = createServer(async (req, res) => {
     if (!runId) {
       // One run at a time per container: this process has one workspace. The
       // lane is where parallelism lives — see harness/src/executor/runner.ts.
-      console.log("[Runner] Refused a run: this container is already busy");
-      return json(res, 409, { error: "busy" });
+      // The busy run's id travels with the refusal so the dispatcher can steer
+      // that turn instead of dropping the message (MAT-177).
+      const busyRunId = runner.busyRunId();
+      console.log(
+        `[Runner] Refused a run: this container is already busy` +
+          (busyRunId ? ` with run ${busyRunId}` : "")
+      );
+      return json(res, 409, { error: "busy", ...(busyRunId ? { runId: busyRunId } : {}) });
     }
     console.log(`[Runner] Accepted run ${runId} (profile ${request.input.profile ?? "(base)"})`);
     return json(res, 200, { runId });
+  }
+
+  // A message for the turn already running here. Before the GET branch, which
+  // would otherwise match the same prefix. Not a second run — one run at a time
+  // still holds — but another message in the run that owns this workspace. A
+  // refusal (`steered: false`) is answered 409 with the reason, which is the
+  // orchestrator's cue to hold the message and run it as the next turn.
+  if (req.method === "POST" && url.pathname.endsWith("/steer")) {
+    const runId = url.pathname.slice("/run/".length, -"/steer".length);
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { error: `unparseable request: ${err.message}` });
+    }
+    if (typeof body?.prompt !== "string" || !body.prompt.trim()) {
+      return json(res, 400, { error: "a steer needs a prompt" });
+    }
+    const outcome = runner.steer(runId, body.prompt);
+    return json(res, outcome.steered ? 200 : 409, outcome);
   }
 
   // The answers to the control calls an earlier poll collected. Before the GET

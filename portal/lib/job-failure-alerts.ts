@@ -29,17 +29,19 @@
  * told about is cleared silently — announcing the recovery of an unreported
  * problem is just noise.
  *
- * The throttle rules and message text live in `job-failure-streak` (pure, unit
- * tested). This module is the stateful shell: Redis for the carried streak,
+ * The throttle rules and message text live in `failure-streak` (pure, unit
+ * tested) and are shared with `inbound-failure-alerts`, which answers the same
+ * question for an inbound run that replied to nobody (MAT-177). This module is
+ * the stateful shell for the scheduled-job half: Redis for the carried streak,
  * channel + email for delivery. Both entry points — `notifyJobFailure` and
  * `noteJobSuccess` — are best-effort and never throw: an alerting failure must
  * not mask the job failure it was describing.
  */
 
 import {
-  getJobFailureStreak,
-  setJobFailureStreak,
-  clearJobFailureStreak,
+  getFailureStreak,
+  setFailureStreak,
+  clearFailureStreak,
   type ScheduledJob,
 } from "./redis";
 import {
@@ -57,9 +59,17 @@ import {
   MAX_ERROR_CHARS,
   type AlertDecision,
   type FailureStreak,
-} from "./job-failure-streak";
+} from "./failure-streak";
 
 export type { FailureStreak, AlertDecision };
+
+/** The noun these alerts are about, as the shared formatters print it. */
+const KIND = "Scheduled job";
+
+/** The streak store's namespace for a scheduled job. See `failureStreakKey`. */
+function scopeOf(job: ScheduledJob): string {
+  return `job:${job.id}`;
+}
 
 /**
  * Deliver one alert: the job's channel first, the owner's email if that fails.
@@ -87,7 +97,14 @@ async function deliver(
     );
     return await emailOwner(
       `⚠️ ${agentName()}: ${subject}`,
-      formatFallbackEmail(label, message, channel, detail)
+      formatFallbackEmail({
+        kind: KIND,
+        label,
+        message,
+        channel,
+        channelError: detail,
+        remedy: "Fix the channel (or set the job's notificationRecipient)",
+      })
     );
   }
 }
@@ -106,11 +123,11 @@ export async function notifyJobFailure(
 ): Promise<void> {
   const label = jobLabel(job);
   try {
-    const prev = await getJobFailureStreak(job.id);
+    const prev = await getFailureStreak(scopeOf(job));
     const decision = recordFailure(prev, error, Date.now());
 
     if (!decision.notify) {
-      await setJobFailureStreak(job.id, decision.streak);
+      await setFailureStreak(scopeOf(job), decision.streak);
       console.log(
         `[JobAlerts] ${job.id} failed again (#${decision.streak.count}, same error) — ` +
           `alert suppressed until the quiet period elapses.`
@@ -118,10 +135,10 @@ export async function notifyJobFailure(
       return;
     }
 
-    const message = formatFailureAlert(label, decision);
+    const message = formatFailureAlert(KIND, label, decision);
     const delivered = await deliver(job, label, message, `Job failed: ${label}`);
-    await setJobFailureStreak(
-      job.id,
+    await setFailureStreak(
+      scopeOf(job),
       delivered ? markNotified(decision.streak) : decision.streak
     );
     if (!delivered) {
@@ -149,16 +166,16 @@ export async function notifyJobFailure(
  */
 export async function noteJobSuccess(job: ScheduledJob): Promise<void> {
   try {
-    const prev = await getJobFailureStreak(job.id);
+    const prev = await getFailureStreak(scopeOf(job));
     if (!prev) return;
-    await clearJobFailureStreak(job.id);
+    await clearFailureStreak(scopeOf(job));
     // A streak nobody was told about needs no all-clear.
     if (prev.notifiedCount === 0) return;
     const label = jobLabel(job);
     await deliver(
       job,
       label,
-      formatRecoveryAlert(label, prev),
+      formatRecoveryAlert(KIND, label, prev),
       `Job recovered: ${label}`
     );
   } catch (err) {

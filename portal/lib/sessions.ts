@@ -8,6 +8,16 @@
  * keeps the profile it was created with (./messaging), lands in that
  * conversation's own container lane, and comes back by relay.
  *
+ * The registration is also where the session's **first turn claims the lane**.
+ * Registering the conversation was never quite enough: a message said in the
+ * channel while this function was still posting, inviting and writing to the
+ * database found that conversation, took a shorter path to the container, and
+ * won — so the brief got the lane's 409 and was discarded, and the session ran
+ * a first turn that had never been told what it was for (2026-12-08, MAT-177).
+ * `claimLane` is synchronous and taken here, before the first turn is kicked
+ * off, so the brief holds the first place in line and a message that arrives
+ * meanwhile queues behind it. See ./lane-gate.
+ *
  * The rules live in ./session-entry, which is pure and tested. This file is the
  * part that talks to Slack, the database and the launcher.
  */
@@ -39,6 +49,7 @@ import {
   codeChannelRefusal,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
+import { claimLane } from "./lane-gate";
 
 export interface OpenSlackSessionInput {
   /** What the session is for. Becomes the seed post and the first turn's prompt. */
@@ -186,6 +197,12 @@ export async function openSlackSession(
   const conversation =
     existing ?? (await createConversation(sessionTitle(input.task, input.title), externalId, check.profile));
 
+  // The brief's place in the lane queue, taken synchronously — no `await`
+  // between the conversation existing and this — so a reply that arrives while
+  // the rest of this function runs queues behind the opening turn instead of
+  // racing it to the container. See ./lane-gate.
+  const laneTicket = claimLane(conversation.id);
+
   await appendMessages(conversation.id, [
     { role: "assistant", content: body, timestamp: new Date().toISOString() },
   ]);
@@ -209,7 +226,7 @@ export async function openSlackSession(
     replyFn: async (text) => {
       await replyInThread(channel!, threadTs, text);
     },
-  }).catch(async (err) => {
+  }, { laneTicket }).catch(async (err) => {
     const error = err instanceof Error ? err.message : String(err);
     console.error(`[Sessions] First turn failed for ${externalId}:`, error);
     try {
@@ -320,6 +337,11 @@ async function openCodeChannelSession(opts: {
   const conversation =
     existing ?? (await createConversation(sessionTitle(name, input.title), externalId, profile));
 
+  // Synchronously, as in the thread path: this is a channel the person can
+  // already see and type in, and everything below here awaits. The brief holds
+  // the lane's first turn from the moment its conversation exists.
+  const laneTicket = claimLane(conversation.id);
+
   await appendMessages(conversation.id, [
     { role: "assistant", content: body, timestamp: new Date().toISOString() },
   ]);
@@ -342,7 +364,7 @@ async function openCodeChannelSession(opts: {
       // Top-level, as Slack's code channel guidance asks.
       await sendMessage(channel, text);
     },
-  })
+  }, { laneTicket })
     .catch(async (err) => {
       const error = err instanceof Error ? err.message : String(err);
       console.error(`[Sessions] First turn failed for ${externalId}:`, error);

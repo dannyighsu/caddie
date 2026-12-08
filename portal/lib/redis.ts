@@ -9,7 +9,7 @@ import Redis from "ioredis";
 import type { NotificationChannel } from "./notification-channels";
 import type { TrustTier } from "./identity";
 import { computeDeferral } from "./defer";
-import type { FailureStreak } from "./job-failure-streak";
+import type { FailureStreak } from "./failure-streak";
 
 let redis: Redis | null = null;
 
@@ -433,25 +433,30 @@ export async function setJobEnabled(id: string, enabled: boolean): Promise<void>
 }
 
 // =============================================================================
-// Job Failure Streaks
+// Failure Streaks
 // =============================================================================
 
 /**
  * How long a failure streak is remembered. Only needs to outlive the alert
- * quiet period by a wide margin — a job that hasn't failed in a month starts
- * its next streak fresh, which is the right behavior anyway.
+ * quiet period by a wide margin — something that hasn't failed in a month
+ * starts its next streak fresh, which is the right behavior anyway.
  */
 const FAILURE_STREAK_TTL_SECONDS = 30 * 24 * 60 * 60;
 
-function failureStreakKey(jobId: string): string {
-  return `caddie:jobfail:${jobId}`;
+/**
+ * `scope` namespaces the thing that is failing: `job:<id>` for a scheduled job,
+ * `inbound:<externalId>` for a conversation whose runs are failing silently.
+ * One store, because the throttle is one throttle — see ./failure-streak.
+ */
+function failureStreakKey(scope: string): string {
+  return `caddie:failstreak:${scope}`;
 }
 
-/** The carried failure streak for a job, or null if it isn't currently failing. */
-export async function getJobFailureStreak(
-  jobId: string
+/** The carried failure streak for a scope, or null if it isn't currently failing. */
+export async function getFailureStreak(
+  scope: string
 ): Promise<FailureStreak | null> {
-  const data = await getRedis().get(failureStreakKey(jobId));
+  const data = await getRedis().get(failureStreakKey(scope));
   if (!data) return null;
   try {
     return JSON.parse(data) as FailureStreak;
@@ -461,18 +466,18 @@ export async function getJobFailureStreak(
   }
 }
 
-export async function setJobFailureStreak(
-  jobId: string,
+export async function setFailureStreak(
+  scope: string,
   streak: FailureStreak
 ): Promise<void> {
   await getRedis().set(
-    failureStreakKey(jobId),
+    failureStreakKey(scope),
     JSON.stringify(streak),
     "EX",
     FAILURE_STREAK_TTL_SECONDS
   );
 }
 
-export async function clearJobFailureStreak(jobId: string): Promise<void> {
-  await getRedis().del(failureStreakKey(jobId));
+export async function clearFailureStreak(scope: string): Promise<void> {
+  await getRedis().del(failureStreakKey(scope));
 }

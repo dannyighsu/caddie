@@ -8,11 +8,22 @@
  * The calls:
  *
  *   POST /run                        -> { runId }   accepted, work started
+ *                                    -> RunBusy     409: the lane is mid-turn,
+ *                                                   and which run holds it
+ *   POST /run/{runId}/steer          -> SteerResult inject a message into the
+ *                                                   turn already running
  *   GET  /run/{runId}                -> RunStatus   until status is "done"
  *   GET  /run/{runId}?awaitControl=1 -> RunStatus   the same, held open until
  *                                                   the run finishes or a
  *                                                   control call is queued
  *   POST /run/{runId}/control-results              the answers to those calls
+ *
+ * `POST /run/{runId}/steer` is MAT-177. A lane runs one run at a time and that
+ * has not changed — two runs in one clone corrupt each other. What changed is
+ * what happens to the *second message*: it used to be refused and dropped, and
+ * it now goes into the run that already owns the clone, as another message in
+ * the turn in flight. The 409 carries the busy run's id so the dispatcher knows
+ * where to send it without a second round trip.
  *
  * The last two are the control broker (MAT-161): a cloud run reaches the
  * orchestrator's control API — `reply`, `email_team` — by queueing a call that
@@ -97,6 +108,38 @@ export interface RunAccepted {
   /** Opaque id to poll. Not the agent's session id. */
   runId: string;
 }
+
+/**
+ * The 409 body of `POST /run`: this container is already running a turn.
+ *
+ * `runId` is that run — the one holding the lane's single workspace — so the
+ * dispatcher can steer it rather than refusing the message. It is optional on
+ * the type and must be treated as optional by the reader: a runner that
+ * answered the 409 between runs has nothing to name, and that case takes the
+ * caller's floor (hold the message, run it next) rather than a steer.
+ */
+export interface RunBusy {
+  error: "busy";
+  runId?: string;
+}
+
+/** The request body of `POST /run/{runId}/steer`. */
+export interface SteerRequest {
+  /** The message to inject into the turn in flight. */
+  prompt: string;
+}
+
+/**
+ * The answer to a steer.
+ *
+ * `steered: false` is a refusal, not an error: the run is between turns, or
+ * finishing, or never had a live session to inject into. The dispatcher turns
+ * it into the floor — hold the message, run it as the conversation's next turn
+ * — so `reason` is written to be read by a person in that notice.
+ */
+export type SteerResult =
+  | { steered: true; runId: string }
+  | { steered: false; reason: string };
 
 /** The response body of `GET /run/{runId}`. */
 export interface RunStatus {

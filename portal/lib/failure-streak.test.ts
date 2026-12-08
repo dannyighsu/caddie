@@ -2,7 +2,7 @@
  * Tests for job failure streaks — the throttle and the message text that decide
  * whether a broken scheduled job is audible without being a firehose.
  *
- * Run: node --test --experimental-strip-types lib/job-failure-streak.test.ts
+ * Run: node --test --experimental-strip-types lib/failure-streak.test.ts
  * (also wired as `pnpm test` in package.json)
  */
 
@@ -17,7 +17,14 @@ import {
   formatFallbackEmail,
   RE_ALERT_MS,
   type FailureStreak,
-} from "./job-failure-streak.ts";
+} from "./failure-streak.ts";
+
+/**
+ * The noun the scheduled-job shell passes in. The formatters take it as a
+ * parameter because the inbound-run shell passes a different one — see
+ * `inbound-failure-alerts` — and the throttle underneath is shared.
+ */
+const KIND = "Scheduled job";
 
 const T0 = Date.UTC(2026, 10, 4, 16, 0, 0); // 2026-11-04 08:00 PT
 const ERR = "Command exited 1: `poll.py`\n```ERROR: GRANOLA_API_KEY environment variable not set```";
@@ -113,7 +120,7 @@ test("markNotified stamps the delivery and counts it", () => {
 // --- message text ---
 
 test("a first alert quotes the error and says nothing about a streak", () => {
-  const msg = formatFailureAlert("post-call-followup", recordFailure(null, ERR, T0));
+  const msg = formatFailureAlert(KIND, "post-call-followup", recordFailure(null, ERR, T0));
   assert.match(msg, /Scheduled job failed:\* post-call-followup/);
   assert.match(msg, /GRANOLA_API_KEY environment variable not set/);
   assert.doesNotMatch(msg, /consecutive/);
@@ -122,36 +129,38 @@ test("a first alert quotes the error and says nothing about a streak", () => {
 test("a reminder says how long and how often", () => {
   const prev = alertedStreak();
   const d = recordFailure({ ...prev, count: 72 }, ERR, T0 + RE_ALERT_MS);
-  const msg = formatFailureAlert("post-call-followup", d);
+  const msg = formatFailureAlert(KIND, "post-call-followup", d);
   assert.match(msg, /73 consecutive failures since/);
   assert.match(msg, /6h 0m/);
 });
 
 test("a changed error is labeled as new rather than a repeat", () => {
   const d = recordFailure(alertedStreak(), "Command failed to start: ENOENT", T0 + 60_000);
-  assert.match(formatFailureAlert("job", d).split("\n")[0], /new error/);
+  assert.match(formatFailureAlert(KIND, "job", d).split("\n")[0], /new error/);
 });
 
 test("the error quote is capped", () => {
   const d = recordFailure(null, "x".repeat(5000), T0);
-  assert.ok(formatFailureAlert("job", d).length < 1200);
+  assert.ok(formatFailureAlert(KIND, "job", d).length < 1200);
 });
 
 test("recovery names the streak it closes", () => {
   const streak = { ...alertedStreak(), count: 131, lastAt: T0 + 11 * 60 * 60_000 };
-  const msg = formatRecoveryAlert("post-call-followup", streak);
+  const msg = formatRecoveryAlert(KIND, "post-call-followup", streak);
   assert.match(msg, /recovered/);
   assert.match(msg, /131 consecutive failures/);
   assert.match(msg, /11h 0m/);
 });
 
 test("the fallback email explains why it isn't in chat", () => {
-  const body = formatFallbackEmail(
-    "post-call-followup",
-    ":warning: *Scheduled job failed:* post-call-followup",
-    "slack",
-    "No Slack channel specified and no default configured"
-  );
+  const body = formatFallbackEmail({
+    kind: KIND,
+    label: "post-call-followup",
+    message: ":warning: *Scheduled job failed:* post-call-followup",
+    channel: "slack",
+    channelError: "No Slack channel specified and no default configured",
+    remedy: "Fix the channel (or set the job's notificationRecipient)",
+  });
   assert.match(body, /could not take it/);
   assert.match(body, /No Slack channel specified and no default configured/);
   assert.match(body, /notificationRecipient/);

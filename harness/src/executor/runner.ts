@@ -34,6 +34,17 @@
  * from there. The container never reaches the control API itself; see
  * ./control-broker.ts and MAT-161.
  *
+ * **And it holds the run's agent process open, so the turn can be steered**
+ * (MAT-177). The run is executed through `launchSession` rather than `launch`:
+ * same placement, same policy, same skills, but the engine is fed on stdin
+ * instead of by argument, which is the only way a message that arrives
+ * mid-turn has anywhere to go. `steer()` injects it into that process as
+ * another message in the turn already running — *not* as a second run. The one
+ * run at a time invariant is untouched: there is still exactly one run, one
+ * clone and one transcript per container. A runtime that cannot hold a session
+ * open falls back to the one-shot `launch`, and `steer()` then refuses, which
+ * is what the dispatcher's floor is for.
+ *
  * Runs are tracked in memory by `runId` because the container is the thing that
  * holds them: it stays awake between turns (its inactivity timeout), and if it
  * sleeps, its runs are gone — which is exactly what the dispatcher's 404 branch
@@ -45,13 +56,15 @@ import { resolve } from "path";
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import type { AgentResult } from "../agent/types.js";
+import type { AgentInput, AgentResult } from "../agent/types.js";
+import type { LaunchedSession } from "../agent/launcher.js";
 import type { RunDispatcher } from "./dispatch.js";
 import {
   reviveInput,
   type ControlResult,
   type RunRequest,
   type RunStatus,
+  type SteerResult,
 } from "./protocol.js";
 import {
   describeMissingAttachments,
@@ -157,6 +170,13 @@ function laneLabel(input: { lane?: string; sessionId?: string }): string {
 interface TrackedRun {
   status: RunStatus;
   finishedAt?: number;
+  /**
+   * The live agent process this run is executing in, while it is running. What
+   * `steer()` injects into, and null for a run executing one-shot because the
+   * runtime cannot hold a session open. Cleared when the run ends, so a steer
+   * can never reach a process that has already answered.
+   */
+  session?: LaunchedSession | null;
 }
 
 export function createRunner(config: RunnerConfig) {
@@ -202,6 +222,64 @@ export function createRunner(config: RunnerConfig) {
       if (run.status.status === "running") return true;
     }
     return false;
+  }
+
+  /**
+   * Run the turn, with the engine process held open so it can be steered.
+   *
+   * `launchSession` is the same run as `launch` — same placement check, same
+   * capabilities, same permission policy, same prompt composition — differing
+   * only in that the engine reads its messages from stdin. That difference is
+   * the entire feature: a message arriving while this turn works has somewhere
+   * to go (`steer`), instead of being refused and dropped.
+   *
+   * The session is registered on the tracked run *before* the first message, so
+   * a steer that arrives in the first seconds of a long turn finds it. It is
+   * closed, and unregistered, in the `finally` — a run that has answered must
+   * not be steerable.
+   *
+   * Falls back to the one-shot `launch` when a session can't be opened at all:
+   * a runtime with no streaming input, an engine that wouldn't start, or a run
+   * the placement check refuses. The turn still runs; it just can't be steered,
+   * and `steer()` says so rather than pretending. The fallback is
+   * unconditional on purpose — a run that was refused placement reaches the
+   * same refusal inside `launch` a moment later, and returns it as a failed
+   * result with its own message, which is better than this guessing which kind
+   * of throw it was holding.
+   */
+  async function runTurn(runId: string, input: AgentInput): Promise<AgentResult> {
+    const { prompt, ...sessionInput } = input;
+    let session: LaunchedSession | null = null;
+    try {
+      // `idleTimeoutMs: 0` disables the idle shutdown: this session's lifetime
+      // is exactly this run's, and it is closed below. An idle timer would
+      // otherwise race the turn's own completion.
+      session = (await launcher.launchSession?.(sessionInput, { idleTimeoutMs: 0 })) ?? null;
+    } catch (err) {
+      console.warn(
+        `[Runner] Run ${runId} could not hold a session open, so this turn ` +
+          `cannot be steered: ${err instanceof Error ? err.message : err}`
+      );
+    }
+    if (!session) return launcher.launch(input);
+
+    const tracked = runs.get(runId);
+    if (tracked) runs.set(runId, { ...tracked, session });
+    try {
+      const turn = await session.send(prompt, {
+        currentTime: input.context?.currentTime,
+      });
+      return turn.result;
+    } finally {
+      const current = runs.get(runId);
+      if (current) runs.set(runId, { ...current, session: null });
+      await session.close().catch((err) => {
+        console.warn(
+          `[Runner] Couldn't close the session for run ${runId}: ` +
+            `${err instanceof Error ? err.message : err}`
+        );
+      });
+    }
   }
 
   /** Execute one run to completion. Never throws: a crash is a failed result. */
@@ -258,7 +336,7 @@ export function createRunner(config: RunnerConfig) {
         const path = await restoreSession(request.transcript, { workspace, home });
         console.log(`[Runner] Restored session ${request.transcript.sessionId} to ${path}`);
       }
-      result = await launcher.launch(input);
+      result = await runTurn(runId, input);
     } catch (err) {
       const message = err instanceof Error ? err.stack || err.message : String(err);
       console.error(`[Runner] Run ${runId} threw: ${message}`);
@@ -327,6 +405,11 @@ export function createRunner(config: RunnerConfig) {
      * answer rather than a limitation — and it has to be the runner's answer,
      * because the Worker that routes by lane cannot see what a container is
      * doing.
+     *
+     * What the refusal must not be is the *end* of the message. The caller
+     * reads `busyRunId()` off the 409 and `steer()`s that run instead, so the
+     * second message joins the turn that already owns the clone. One run at a
+     * time, still; one message per run, no longer. See MAT-177.
      */
     start(request: RunRequest): string | null {
       if (busyNow()) return null;
@@ -337,6 +420,79 @@ export function createRunner(config: RunnerConfig) {
       // unhandle.
       void execute(runId, request);
       return runId;
+    },
+
+    /**
+     * The run holding this container right now, or null when nothing is.
+     *
+     * This is what makes the 409 on `POST /run` actionable rather than a dead
+     * end: the dispatcher is told *which* run owns the lane's one workspace, so
+     * it can send the message there instead of dropping it (MAT-177).
+     */
+    busyRunId(): string | null {
+      for (const [id, run] of runs) {
+        if (run.status.status === "running") return id;
+      }
+      return null;
+    },
+
+    /**
+     * Inject a message into the turn `runId` is running.
+     *
+     * This adds no second run. There is one engine process, one clone and one
+     * transcript, and this is another message in the turn that already owns
+     * them — the same thing `ClaudeCodeStreamSession` does for the persistent
+     * executor (MAT-155), reached over HTTP because the orchestrator is on
+     * another machine. The engine picks it up at its next tool boundary, so a
+     * mid-turn correction lands promptly rather than instantly.
+     *
+     * Refuses, with a reason, when there is nothing to steer: an unknown or
+     * finished run, a turn that is between messages rather than working, or a
+     * run executing one-shot because no session could be opened. A refusal is
+     * the dispatcher's cue to hold the message and run it next, which is why
+     * the reason is written for a person to read.
+     *
+     * The busy check and the injection are deliberately in one synchronous
+     * step. `session.busy` going false is what makes an injection a *new* turn
+     * whose result nobody collects, and only an IO callback can flip it — so
+     * reading it and writing the message without an `await` in between is what
+     * makes "steer, or refuse" an honest choice rather than a race.
+     */
+    steer(runId: string, prompt: string): SteerResult {
+      const tracked = runs.get(runId);
+      if (!tracked) {
+        return { steered: false, reason: "this container has no run by that id" };
+      }
+      if (tracked.status.status !== "running") {
+        return { steered: false, reason: "that run has already finished" };
+      }
+      const session = tracked.session;
+      if (!session) {
+        return {
+          steered: false,
+          reason:
+            "that run is executing one-shot — no agent session could be held " +
+            "open for it, so there is no input to inject into",
+        };
+      }
+      if (session.closed) {
+        return { steered: false, reason: "that run's agent session has ended" };
+      }
+      if (!session.busy) {
+        return {
+          steered: false,
+          reason: "that run has no turn in flight to join right now",
+        };
+      }
+      // Not awaited: this settles when the *turn* ends, and the turn's own
+      // caller in `execute` is what collects that result. Both promises are the
+      // same promise — there is one turn — so awaiting here would hold the HTTP
+      // response open for the rest of the run. The rejection is already
+      // reported through `execute`; swallow it so this doesn't surface as an
+      // unhandled rejection.
+      void session.send(prompt).catch(() => {});
+      console.log(`[Runner] Steered run ${runId} with a message from the orchestrator`);
+      return { steered: true, runId };
     },
 
     /** The run's status, or null if this container never had it (or forgot it). */

@@ -47,6 +47,16 @@
  *    this does nothing at all unless a profile asked for it. See ./mcp-proxy.ts
  *    and MAT-170.
  *
+ * 8. **A message for a turn in flight steers it.** A lane runs one run at a
+ *    time, and the runner's 409 says so — but that is an answer about *runs*,
+ *    not about messages. The 409 names the run holding the lane, and this
+ *    dispatcher adds the message to that turn (`POST /run/{id}/steer`) rather
+ *    than failing it, the way the persistent executor has since MAT-155. When
+ *    it genuinely cannot — the turn is finishing, the runner is an older build
+ *    — the result says `laneBusy` so the caller can hold the message and run it
+ *    next. What must never happen is the message disappearing; see `steer` and
+ *    MAT-177.
+ *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
  * thrown error: a cloud outage should fail one run the way any other run fails,
@@ -61,8 +71,10 @@ import {
   type ControlCall,
   type ControlResult,
   type RunAccepted,
+  type RunBusy,
   type RunRequest,
   type RunStatus,
+  type SteerResult,
 } from "./protocol.js";
 import { executeControlCall, type BrokerScope } from "./control-broker.js";
 import {
@@ -137,6 +149,20 @@ export interface RemoteDispatcherConfig {
   home?: string;
   pollIntervalMs?: number;
   runCeilingMs?: number;
+  /**
+   * Called when a lane has accepted a run, or finally failed to start one on
+   * it. The orchestrator uses it to know when a lane is claimed, which is what
+   * lets two messages that arrive in the same second be *ordered* rather than
+   * raced — the loser of that race used to be discarded, and on 2026-12-08 the
+   * loser was a session's own opening brief. See `portal/lib/lane-gate.ts` and
+   * MAT-177.
+   *
+   * Fired exactly once per `launch`, before the poll loop begins, whatever the
+   * outcome: a hook that only fired on success would wedge the next message
+   * behind a run that never started. Never awaited and never allowed to throw
+   * into the run.
+   */
+  onDispatched?: (lane: string) => void;
   /** Injectable for tests. Defaults to global `fetch`. */
   fetchImpl?: typeof fetch;
   /** Injectable for tests. Defaults to a real sleep. */
@@ -255,6 +281,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     controlUrl = `${process.env.PORTAL_URL ?? "http://localhost:3000"}/api/control`,
     workspace,
     home,
+    onDispatched,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     runCeilingMs = DEFAULT_RUN_CEILING_MS,
     fetchImpl = fetch,
@@ -263,7 +290,11 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
 
   const base = endpoint.replace(/\/+$/, "");
 
-  function failed(input: AgentInput, error: string): AgentResult {
+  function failed(
+    input: AgentInput,
+    error: string,
+    extra: Partial<AgentResult> = {}
+  ): AgentResult {
     console.error(`[RemoteExecutor] ${error}`);
     return {
       success: false,
@@ -272,6 +303,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       sessionId: input.sessionId ?? "",
       error,
       executor: "ephemeral",
+      ...extra,
     };
   }
 
@@ -434,7 +466,133 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     }
   }
 
+  /**
+   * What to do with a message the lane was too busy to take: put it into the
+   * turn that is already running (MAT-177).
+   *
+   * This is the whole of the bug it fixes. The 409 used to end here as a failed
+   * run — `failed()` records the failure and delivers nothing, so the person
+   * who sent the message got total silence while a comment in this file and a
+   * paragraph in docs/EXECUTORS.md both claimed they were told their earlier
+   * turn was still working. Four of one evening's Slack messages went that way,
+   * including one carrying a behaviour request that was therefore never acted
+   * on.
+   *
+   * It does not lift the lane invariant. A lane still runs one run at a time;
+   * there is still one clone, one engine process and one transcript in that
+   * container. The message becomes another message in the run that holds them,
+   * which is exactly what the persistent executor has done since MAT-155.
+   *
+   * Two outcomes, and the second one matters as much as the first:
+   *
+   *   - **Steered.** The result carries `steered: true` and no text. The turn
+   *     it joined settles once, in the handler that started it, and that
+   *     handler delivers the answer — so the caller must not treat this as a
+   *     run of its own.
+   *   - **Not steerable.** The run was finishing, the injection was refused, or
+   *     the runner is an older build with no steer endpoint. The result carries
+   *     `laneBusy: true`, which is the caller's cue to hold the message and run
+   *     it as the conversation's next turn. Dropping it is the one unacceptable
+   *     outcome.
+   */
+  async function steer(input: AgentInput, lane: string, busy: Response): Promise<AgentResult> {
+    const stillRunning =
+      `The "${lane}" lane is still running an earlier turn. A lane runs one run ` +
+      `at a time — its container has one workspace`;
+
+    let busyRunId: string | undefined;
+    try {
+      ({ runId: busyRunId } = (await busy.json()) as RunBusy);
+    } catch {
+      // An older runner, or a proxy's own 409 page. Either way there is no run
+      // id to steer, which the floor below handles.
+    }
+    if (!busyRunId) {
+      return failed(
+        input,
+        `${stillRunning} — and it did not say which run holds the lane, so this ` +
+          `message could not be added to it. It will run as the next turn instead.`,
+        { laneBusy: true }
+      );
+    }
+
+    let outcome: SteerResult;
+    try {
+      const res = await call(`/run/${busyRunId}/steer`, lane, {
+        method: "POST",
+        body: JSON.stringify({ prompt: input.steerPrompt ?? input.prompt }),
+      });
+      if (res.status === 404) {
+        // No steer endpoint on this runner: the container is running an image
+        // from before MAT-177. Not an error to report as one — the floor is the
+        // behaviour that build supports.
+        return failed(
+          input,
+          `${stillRunning} — and its runner has no steer endpoint, so this ` +
+            `message could not be added to that turn. It will run as the next ` +
+            `turn instead.`,
+          { laneBusy: true }
+        );
+      }
+      const body = await res.text();
+      outcome = JSON.parse(body) as SteerResult;
+    } catch (err) {
+      return failed(
+        input,
+        `${stillRunning} — and this message could not be added to that turn ` +
+          `(${err instanceof Error ? err.message : err}). It will run as the ` +
+          `next turn instead.`,
+        { laneBusy: true }
+      );
+    }
+
+    if (!outcome?.steered) {
+      const reason =
+        (outcome && "reason" in outcome && outcome.reason) || "the runner refused it";
+      return failed(
+        input,
+        `${stillRunning} — and this message could not be added to that turn: ` +
+          `${reason}. It will run as the next turn instead.`,
+        { laneBusy: true }
+      );
+    }
+
+    console.log(
+      `[RemoteExecutor] Message folded into run ${busyRunId}, the turn already ` +
+        `in flight on lane "${lane}" — no second run started`
+    );
+    return {
+      success: true,
+      output: null,
+      // Deliberately empty. The turn this joined has one result and one reply,
+      // and the handler that started it owns both; any text here would be
+      // delivered as a second answer to the same turn.
+      rawText: "",
+      sessionId: input.sessionId ?? "",
+      executor: "ephemeral",
+      steered: true,
+    };
+  }
+
   async function launch(input: AgentInput): Promise<AgentResult> {
+    const lane = laneOf(input);
+    // Fired once, as soon as this run has either claimed the lane or finally
+    // failed to — see `onDispatched`. Idempotent so the call sites don't have
+    // to reason about which path they took.
+    let dispatchAnnounced = false;
+    const announceDispatched = () => {
+      if (dispatchAnnounced) return;
+      dispatchAnnounced = true;
+      try {
+        onDispatched?.(lane);
+      } catch (err) {
+        console.warn(
+          `[RemoteExecutor] onDispatched threw for lane "${lane}": ` +
+            `${err instanceof Error ? err.message : err}`
+        );
+      }
+    };
+
     const { env, withheld } = provisionRunEnv({
       executor: "ephemeral",
       secrets: await secrets(),
@@ -442,7 +600,10 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       perRun: perRunEnv ? await perRunEnv(input) : {},
     });
     const missingCredential = describeMissingModelCredential(env, withheld);
-    if (missingCredential) return failed(input, missingCredential);
+    if (missingCredential) {
+      announceDispatched();
+      return failed(input, missingCredential);
+    }
     if (withheld.length > 0) {
       // Not a warning: this is the policy working. It's logged because "the
       // cloud run didn't have X" needs an answer that isn't guesswork.
@@ -499,21 +660,15 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       );
     }
 
-    const lane = laneOf(input);
     let runId: string;
     try {
       const res = await call("/run", lane, { method: "POST", body: JSON.stringify(request) });
       if (res.status === 409) {
         // The lane is one container with one workspace, and it is already
-        // running something. Refusing is the whole point: two coding runs in
-        // one clone corrupt each other, and "your previous turn is still
-        // working" is an answer a person can act on.
-        return failed(
-          input,
-          `The "${lane}" lane is still running an earlier turn. A lane runs one ` +
-            `run at a time — its container has one workspace — so this message ` +
-            `has to wait for that turn to finish.`
-        );
+        // running something. That invariant stands: two coding runs in one
+        // clone corrupt each other. What this message gets is not a second run
+        // but a place in the turn that already owns the clone — see `steer`.
+        return await steer(input, lane, res);
       }
       if (!res.ok) {
         const body = await res.text().catch(() => "");
@@ -528,6 +683,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
           err instanceof Error ? err.message : err
         }`
       );
+    } finally {
+      announceDispatched();
     }
 
     console.log(

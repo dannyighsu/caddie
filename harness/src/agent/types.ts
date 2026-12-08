@@ -239,6 +239,24 @@ export interface AgentInput {
    */
   lane?: string;
   /**
+   * What to inject if this message turns out to arrive while the lane is
+   * already running a turn — i.e. the text that *steers* that turn instead of
+   * starting a second run in the same clone (MAT-177).
+   *
+   * It is a second prompt rather than a reuse of `prompt` because the two are
+   * genuinely different messages. `prompt` is the one a cold run needs: the
+   * system preamble's worth of thread history rendered as text, because a new
+   * engine process knows nothing. A steer lands in a process that already holds
+   * that conversation, so it needs only the new message and its envelope —
+   * sending the rendered history again would replay the whole thread into the
+   * middle of a turn that is already reasoning about it.
+   *
+   * Omitted, a steer falls back to `prompt`, which is noisier but never wrong.
+   * Ignored on `persistent`, where `launchSession` composes the continuing turn
+   * itself. See ./launcher.ts `composePrompt` and portal/lib/messaging.ts.
+   */
+  steerPrompt?: string;
+  /**
    * The git branch this coding session's work lives on, as the conversation's
    * record of it rather than as the agent's recollection.
    *
@@ -366,4 +384,28 @@ export interface AgentResult {
    * cloud runs — and for a run that never reached a container at all.
    */
   branch?: string;
+  /**
+   * True when this message did not run on its own but was folded into a turn
+   * that was already in flight for the same conversation (MAT-177).
+   *
+   * The caller needs it for the same reason `SessionTurn.steered` exists on the
+   * persistent path: the steered message and the message that started the turn
+   * settle on the same reply, so whoever treats a result as "my run finished"
+   * has to know which of them owns it — otherwise one answer is delivered
+   * twice. A steered result carries no text of its own; the owning turn's
+   * handler delivers.
+   */
+  steered?: boolean;
+  /**
+   * Set on a failure that happened *because* the conversation's lane was busy
+   * and the message could not be folded into the running turn either — the run
+   * was finishing, the injection was refused, or the runner is on a build with
+   * no steer endpoint.
+   *
+   * It is the signal for the caller's floor: hold the message and run it as the
+   * next turn of this conversation when the lane frees, rather than letting it
+   * end as a failed run nobody is told about. Dropping it is the one
+   * unacceptable outcome. See `portal/lib/pending-turns.ts` and MAT-177.
+   */
+  laneBusy?: boolean;
 }

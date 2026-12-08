@@ -44,6 +44,9 @@ import {
   getOrOpenSession,
   type SessionKey,
 } from "./live-sessions";
+import { claimLane, awaitLane, releaseLane, type LaneTicket } from "./lane-gate";
+import { holdTurn, drainPendingTurns } from "./pending-turns";
+import { notifyInboundFailure, noteInboundDelivery } from "./inbound-failure-alerts";
 import { recordReplyTarget } from "./reply-targets";
 import {
   REPLY_NUDGE_PROMPT,
@@ -81,6 +84,21 @@ export type { Attachment } from "./inbound-prompt";
  * feed "On it." back into every later prompt as something the session said.
  */
 export const CLOUD_TURN_ACK = "On it — working in the container. This can take a few minutes.";
+
+/**
+ * What a steered message is told. Short on purpose: the answer is coming from
+ * the turn this joined, and this only has to say the message was not lost.
+ *
+ * It exists because the thing it replaces was silence. A message for a busy
+ * lane used to end as a failed run that delivered nothing — see MAT-177 — so
+ * whichever path a message takes now, the conversation is told which one.
+ */
+export const STEERED_NOTICE =
+  "Got it — folding this into the turn I'm already working on. It'll come back in that answer.";
+
+/** What a message that had to wait for the lane is told. Same reason. */
+export const HELD_NOTICE =
+  "Got it — the earlier turn is still finishing, so I'll pick this up as the next turn of this session.";
 
 export interface InboundMessageParams {
   /** The message text (already cleaned of mention markup, etc.) */
@@ -163,10 +181,36 @@ export interface InboundMessageResult {
  *      - no session could be opened: fall back to a one-shot run
  * 4. Persist messages
  * 5. Reply via the provided replyFn
+ *
+ * A conversation on the **ephemeral** executor has no local session to hold
+ * open, and reaches the same three outcomes over the wire instead (MAT-177).
+ * Its container lane is already running a turn, or it isn't:
+ *   - mid-turn: the dispatcher folds this message into that turn and comes back
+ *     `steered`, and — exactly as on the live-session path — this call does not
+ *     own the result
+ *   - mid-turn and not steerable: `laneBusy`, and the message is held to run as
+ *     the conversation's next turn (./pending-turns). It is never dropped
+ *   - free: an ordinary run
+ * Two messages in the same second are *ordered* rather than raced, so the brief
+ * that opens a session can't lose its place to a message in the channel it is
+ * opening (./lane-gate).
  */
 export async function handleInboundMessage(
   params: InboundMessageParams,
-  opts: { replayOf?: string } = {}
+  opts: {
+    replayOf?: string;
+    /**
+     * A place in the conversation's lane queue, already claimed by the caller.
+     *
+     * `open_session` claims one the moment the session's channel exists, before
+     * it posts, registers and kicks off the first turn — so the opening brief
+     * holds the lane's first turn from birth and a message said in that channel
+     * meanwhile queues behind it instead of beating it there. Passed in rather
+     * than claimed here because the ordering is only as honest as the point the
+     * claim is taken from. See ./lane-gate and ./sessions.
+     */
+    laneTicket?: LaneTicket;
+  } = {}
 ): Promise<InboundMessageResult> {
   const {
     text,
@@ -207,6 +251,20 @@ export async function handleInboundMessage(
   // handled by the outer catch's channel reply; it isn't ledgered.
   let runId: string | undefined;
 
+  // This message's place in the conversation's lane queue, and the lane itself,
+  // read by the `finally` that releases the one and drains the other.
+  let laneTicket: LaneTicket | undefined = opts.laneTicket;
+  let laneOf: string | undefined;
+  // Set when this call ended by holding its own message. There is then nothing
+  // of ours that finished, so draining the conversation would only retry the
+  // message we just held against a lane that is still busy.
+  let heldOwnMessage = false;
+  // Whether anything actually reached the person. A failed run that delivered
+  // nothing is the silence MAT-177 is about, and the only case worth telling
+  // the default channel about — a run that failed and said so has already told
+  // them. The cloud-turn acknowledgement deliberately does not count.
+  let delivered = false;
+
   try {
     let conversation = await getConversationByExternalId(externalId);
     let profile: string | undefined;
@@ -242,6 +300,18 @@ export async function handleInboundMessage(
     // would get silence followed by a nudge.
     const effectiveExecutor = pinnedExecutor ?? (await profileExecutor(profile));
 
+    // Take this message's place in the conversation's lane queue, synchronously
+    // and before anything else that awaits: the lane is one container with one
+    // workspace, and two messages that arrive together have to be ordered
+    // somewhere or the loser is discarded. Only `ephemeral` needs it —
+    // `persistent` has one workspace and `./live-sessions` already serializes
+    // its session creation. The caller's ticket wins when it has one, which is
+    // how a session's opening brief keeps the first turn. See ./lane-gate.
+    laneOf = conversation.id;
+    laneTicket =
+      opts.laneTicket ??
+      (effectiveExecutor === "ephemeral" ? claimLane(conversation.id) : undefined);
+
     // How the answer reaches the person. A cloud run cannot call `reply()` —
     // the egress capabilities need the control API and placement refuses them
     // on `ephemeral` — so for a conversation that runs there, the orchestrator
@@ -269,6 +339,20 @@ export async function handleInboundMessage(
       promptContext,
       threadContext: conversation.thread_context,
       attachments,
+    });
+
+    // The same message for an engine that already holds this conversation: no
+    // history, because re-rendering it would replay the thread into a process
+    // that lived through it. Used by a live session's later turns, and sent
+    // with a cloud run as what to inject if it finds the lane mid-turn.
+    const continuingPrompt = assembleInboundPrompt({
+      messages: [],
+      text,
+      identity,
+      deliveryMode,
+      promptContext,
+      attachments,
+      continuing: true,
     });
 
     // Open the ledger row before launching, with the full inbound params (minus
@@ -341,6 +425,12 @@ export async function handleInboundMessage(
       branch: branchForTurn(conversation),
       identity: toRunIdentity(identity),
       prompt: fullPrompt,
+      // What to inject if this message turns out to land on a lane that is
+      // already running a turn: the new message and its envelope, without the
+      // rendered history `fullPrompt` carries for a cold run. The engine in
+      // that container already holds the conversation. See
+      // `AgentInput.steerPrompt` and MAT-177.
+      steerPrompt: continuingPrompt,
       // The files the prompt names, as records. On this machine the paths in
       // the prompt are the files; for a conversation pinned to the ephemeral
       // executor they are paths on a disk the container can't see, so the
@@ -392,17 +482,7 @@ export async function handleInboundMessage(
       // envelope; the engine has the real history, not a render of it. A
       // genuinely new session gets the full inbound prompt, history included.
       const continuing = !opened || resumed;
-      const turnPrompt = !continuing
-        ? fullPrompt
-        : assembleInboundPrompt({
-            messages: [],
-            text,
-            identity,
-            deliveryMode,
-            promptContext,
-            attachments,
-            continuing: true,
-          });
+      const turnPrompt = continuing ? continuingPrompt : fullPrompt;
 
       const turn = await session.send(turnPrompt, { currentTime: currentTimePST() });
 
@@ -427,9 +507,73 @@ export async function handleInboundMessage(
       result = turn.result;
     } else {
       // No live session — a runtime without streaming input, a placement
-      // refusal, or an engine that wouldn't start. The message still gets
-      // handled, just without steering.
+      // refusal, an engine that wouldn't start, or (the usual case here) a
+      // conversation on the ephemeral executor, whose agent process lives in a
+      // container and is reached over the wire instead.
+      //
+      // Wait for this message's place in the lane queue before dispatching, so
+      // two messages that arrived together reach the container in the order
+      // they were said rather than in whatever order the event loop ran their
+      // handlers. Released as soon as the run is dispatched (the dispatcher's
+      // `onDispatched` hook), not when the turn ends — the next message should
+      // get far enough to be steered into this turn.
+      if (laneTicket) await awaitLane(laneTicket);
       result = await launcher.launch(launchInput);
+
+      if (result.steered) {
+        // The lane was mid-turn and this message was folded into that turn
+        // (MAT-177). Same ownership rule as the live-session steer above: the
+        // turn it joined settles once, in the handler that started it, and that
+        // handler records the assistant turn and delivers the reply. Doing
+        // either here would answer one turn twice.
+        const note =
+          `Added to the turn already running in this conversation's container ` +
+          `lane. No separate run was launched.`;
+        console.log(`[Messaging] ${traceName}: ${note}`);
+        await finishSkipped(runId!, false, note);
+        await completeTrace(traceId, { success: true });
+        // Say so in the conversation. The 409 this replaces said nothing at
+        // all, and "it went into the turn that's running" is the difference
+        // between a person waiting and a person knowing they were heard.
+        try {
+          await replyFn(STEERED_NOTICE);
+          delivered = true;
+        } catch (err) {
+          console.error(`[Messaging] ${traceName}: could not post the steer notice:`, err);
+        }
+        return { conversationId: conversation.id, profile, runId };
+      }
+
+      if (result.laneBusy) {
+        // The lane was mid-turn and the message could not be added to it — the
+        // turn was finishing, the injection was refused, the container is on an
+        // older build. The floor: hold it and run it as this conversation's
+        // next turn. Dropping it is the one unacceptable outcome, and dropping
+        // it is exactly what used to happen here. See ./pending-turns.
+        const note = `Held to run as this conversation's next turn: ${result.error}`;
+        console.log(`[Messaging] ${traceName}: ${note}`);
+        await finishSkipped(runId!, false, note);
+        await completeTrace(traceId, { success: true });
+        heldOwnMessage = true;
+        holdTurn(externalId, {
+          label: `${traceName}: ${text.substring(0, 60)}`,
+          run: () => handleInboundMessage(params, { replayOf: opts.replayOf }),
+          expired: async (waitedMs) => {
+            await replyFn(
+              `I couldn't get this message to the turn that was running, and the ` +
+                `lane hasn't freed in ${Math.round(waitedMs / 60_000)} minutes. ` +
+                `Send it again when the session is idle:\n\n> ${text.substring(0, 300)}`
+            );
+          },
+        });
+        try {
+          await replyFn(HELD_NOTICE);
+          delivered = true;
+        } catch (err) {
+          console.error(`[Messaging] ${traceName}: could not post the held notice:`, err);
+        }
+        return { conversationId: conversation.id, profile, runId };
+      }
     }
 
     // Record where it actually ran, not where it was meant to: a no-op after
@@ -514,6 +658,32 @@ export async function handleInboundMessage(
       const traceUrl = isTracingEnabled() ? getTraceUrl(traceId) : null;
       const traceLink = traceUrl ? `\n${traceUrl}` : "";
       await replyFn(rawText + traceLink);
+      delivered = true;
+    }
+
+    // In "tool" mode nothing is sent from here: the agent's `reply()` recorded
+    // what it actually sent, during the run. An unchanged assistant-turn count
+    // therefore means the conversation heard nothing.
+    if (deliveryMode === "tool") {
+      const repliesAfter = countAssistantTurns(
+        (await getConversationByExternalId(externalId))?.messages ?? []
+      );
+      delivered = repliesAfter > countAssistantTurns(conversation.messages);
+    }
+
+    // Make this class of failure audible. A run that failed *and said so* needs
+    // nothing here — the person has the error. A run that failed and delivered
+    // nothing is the silence this ticket is about, and the ledger row was its
+    // only trace. Best-effort and throttled per conversation; see
+    // ./inbound-failure-alerts.
+    if (!result.success && !delivered) {
+      await notifyInboundFailure({
+        externalId,
+        label: `${traceName} (${externalId})`,
+        error: result.error ?? "the run failed without an error message",
+      });
+    } else if (delivered) {
+      await noteInboundDelivery(externalId, `${traceName} (${externalId})`);
     }
 
     // Reflect the run's actual outcome — an API-layer failure returns no
@@ -550,11 +720,35 @@ export async function handleInboundMessage(
 
     try {
       await replyFn(`Sorry, something went wrong: ${error}`);
+      delivered = true;
     } catch {
       // Best effort
     }
 
+    // Nothing reached the conversation, so nothing but a ledger row records
+    // that this message existed. That is the failure mode MAT-177 is about,
+    // and it is louder here than anywhere: the handler threw before it could
+    // even say so.
+    if (!delivered) {
+      await notifyInboundFailure({
+        externalId,
+        label: `${traceName} (${externalId})`,
+        error,
+      }).catch(() => {});
+    }
+
     throw err;
+  } finally {
+    // Give up this message's place in the lane queue, whatever happened. The
+    // dispatcher's hook normally does it the moment the run is accepted; this
+    // is the backstop for a message that never got that far, and is a no-op
+    // when the ticket is already gone.
+    if (laneTicket) releaseLane(laneTicket);
+    // And run whatever was held behind this turn. The common reason a message
+    // is held is that this very run was holding the lane, so this is the
+    // prompt trigger; ./pending-turns also has a timer for the holder that
+    // isn't a run in this process.
+    if (laneOf && !heldOwnMessage) void drainPendingTurns(externalId);
   }
 }
 

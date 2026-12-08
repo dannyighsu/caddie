@@ -1,11 +1,20 @@
 /**
- * Job Failure Streaks — the pure decision and formatting layer behind
- * `job-failure-alerts`.
+ * Failure Streaks — the pure decision and formatting layer behind the failure
+ * alerts.
  *
  * Kept free of imports so the throttle rules are unit-testable without a Redis
- * or a Slack: `recordFailure` folds one failure into the streak carried from the
- * last tick and says whether to alert, and the `format*` functions produce the
- * text. `job-failure-alerts` owns the state and the delivery.
+ * or a Slack: `recordFailure` folds one failure into the streak carried from
+ * the last tick and says whether to alert, and the `format*` functions produce
+ * the text. The stateful shells own the state and the delivery —
+ * `job-failure-alerts` for a scheduled job, `inbound-failure-alerts` for an
+ * inbound run that answered nobody.
+ *
+ * Shared rather than copied on purpose (MAT-177). The two failure modes are the
+ * same failure mode: a thing that is broken and silent looks, from the outside,
+ * exactly like a thing with nothing to say. The throttle that makes the first
+ * one audible without making it a flood is the throttle the second one needs,
+ * and a second implementation of it would drift. What differs between them is
+ * one noun, which is why `kind` is a parameter.
  */
 
 /** How long an unchanged, still-failing job stays quiet between alerts. */
@@ -144,6 +153,7 @@ function durationWords(ms: number): string {
  * duplicate of the first alert.
  */
 export function formatFailureAlert(
+  kind: string,
   label: string,
   decision: AlertDecision,
   reAlertMs: number = RE_ALERT_MS
@@ -151,8 +161,8 @@ export function formatFailureAlert(
   const { streak, reason } = decision;
   const head =
     reason === "changed"
-      ? `:warning: *Scheduled job failing with a new error:* ${label}`
-      : `:warning: *Scheduled job failed:* ${label}`;
+      ? `:warning: *${kind} failing with a new error:* ${label}`
+      : `:warning: *${kind} failed:* ${label}`;
   const body = `\`\`\`${streak.error.substring(0, MAX_ERROR_CHARS)}\`\`\``;
 
   if (streak.count === 1) return `${head}\n${body}`;
@@ -166,32 +176,38 @@ export function formatFailureAlert(
   ].join("\n");
 }
 
-/** The one-line recovery notice for a job that ran clean after alerted failures. */
-export function formatRecoveryAlert(label: string, streak: FailureStreak): string {
+/** The one-line recovery notice for something that ran clean after alerted failures. */
+export function formatRecoveryAlert(
+  kind: string,
+  label: string,
+  streak: FailureStreak
+): string {
   return (
-    `:white_check_mark: *Scheduled job recovered:* ${label} — ran clean after ` +
+    `:white_check_mark: *${kind} recovered:* ${label} — ran clean after ` +
     `${streak.count} consecutive failure${streak.count === 1 ? "" : "s"} ` +
     `(${durationWords(streak.lastAt - streak.firstAt)}, first at ${ptTime(streak.firstAt)} PT).`
   );
 }
 
 /** The owner-email fallback body: the chat text plus why it arrived by email. */
-export function formatFallbackEmail(
-  label: string,
-  message: string,
-  channel: string,
-  channelError: string
-): string {
+export function formatFallbackEmail(opts: {
+  kind: string;
+  label: string;
+  message: string;
+  channel: string;
+  channelError: string;
+  /** What the reader would have to change to get alerts back on the channel. */
+  remedy: string;
+}): string {
   return [
-    message.replace(/[:*]/g, ""),
+    opts.message.replace(/[:*]/g, ""),
     "",
-    `This arrived by email because the job's own notification channel ` +
-      `(${channel}) could not take it:`,
-    `  ${channelError}`,
+    `This arrived by email because the notification channel (${opts.channel}) ` +
+      `could not take it:`,
+    `  ${opts.channelError}`,
     "",
-    `Job: ${label}`,
-    `Fix the channel (or set the job's notificationRecipient) and alerts go ` +
-      `back to ${channel}.`,
+    `${opts.kind}: ${opts.label}`,
+    `${opts.remedy} and alerts go back to ${opts.channel}.`,
   ].join("\n");
 }
 

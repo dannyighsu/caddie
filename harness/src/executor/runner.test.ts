@@ -425,3 +425,169 @@ describe("the runner's handling of this turn's attachments", () => {
     expect(launched.prompt).toContain("/home/d/.caddie/runs/a/shot.png");
   });
 });
+
+/**
+ * Steering a run in flight (MAT-177).
+ *
+ * The bug: a message for a conversation whose lane was mid-turn was refused
+ * with a 409 and then *dropped* — the run was marked failed and nothing
+ * reached the channel. The fix is not to allow a second run (two runs in one
+ * clone corrupt each other, and that invariant is untouched) but to give the
+ * message somewhere to go: the engine process the run is already using.
+ *
+ * So what these prove is the pair of answers the dispatcher needs. Either the
+ * message was injected into the turn in flight, or it was refused *with a
+ * reason* — because a refusal is what triggers the orchestrator's floor, and a
+ * refusal that looked like success would reinstate the dropped message.
+ */
+describe("steering the turn in flight", () => {
+  async function settled(runner: ReturnType<typeof createRunner>, runId: string) {
+    for (let i = 0; i < 200 && runner.status(runId)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  interface Steerable {
+    runner: ReturnType<typeof createRunner>;
+    runId: string;
+    /** Every prompt the session was sent, in order. */
+    sent: string[];
+    /** Let the turn finish. */
+    finish: () => void;
+    /** Resolves once the first message is in the session. */
+    turnStarted: Promise<void>;
+    closed: () => boolean;
+  }
+
+  /**
+   * A runner whose launcher holds a (fake) live session open, the way the real
+   * one does through `launchSession`. The session's own semantics are the
+   * launcher's and are tested in launcher/claude-code-session; what is under
+   * test here is the runner's gate in front of them.
+   */
+  function steerableRunner(opts: { openSession?: boolean } = {}): Steerable {
+    const sent: string[] = [];
+    let finish!: () => void;
+    const turnDone = new Promise<AgentResult>((r) => (finish = () => r(ok("done"))));
+    let started!: () => void;
+    const turnStarted = new Promise<void>((r) => (started = r));
+    let busy = false;
+    let closed = false;
+
+    const session = {
+      sessionId: "sess-1",
+      get busy() {
+        return busy;
+      },
+      get closed() {
+        return closed;
+      },
+      async send(prompt: string) {
+        sent.push(prompt);
+        if (busy) return { steered: true, result: await turnDone };
+        busy = true;
+        started();
+        const result = await turnDone;
+        busy = false;
+        return { steered: false, result };
+      },
+      async close() {
+        closed = true;
+      },
+    };
+
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        launch: async () => {
+          started();
+          return turnDone;
+        },
+        launchSession: async () => {
+          if (opts.openSession === false) throw new Error("no streaming input");
+          return session as never;
+        },
+      },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest)!;
+    return { runner, runId, sent, finish, turnStarted, closed: () => closed };
+  }
+
+  it("names the run holding the lane, so a 409 is not a dead end", async () => {
+    const { runner, runId, turnStarted, finish } = steerableRunner();
+    await turnStarted;
+
+    // This is what the 409 body carries. Without it the dispatcher knows only
+    // "busy" and has nowhere to send the message.
+    expect(runner.busyRunId()).toBe(runId);
+    // And a second `start` is still refused: one run at a time stands.
+    expect(runner.start({ input: serializeInput(input), env: {} } as RunRequest)).toBeNull();
+
+    finish();
+    await settled(runner, runId);
+    expect(runner.busyRunId()).toBeNull();
+  });
+
+  it("injects a message into the turn already running", async () => {
+    const { runner, runId, sent, turnStarted, finish } = steerableRunner();
+    await turnStarted;
+
+    const outcome = runner.steer(runId, "actually, use the other branch");
+    expect(outcome).toEqual({ steered: true, runId });
+    // The message is in the same session as the turn's own prompt — one
+    // conversation, one process, two messages.
+    expect(sent).toEqual(["fix the bug", "actually, use the other branch"]);
+
+    finish();
+    await settled(runner, runId);
+    // One run, one result. A steer adds no second result to collect.
+    expect(runner.status(runId)?.result?.rawText).toContain("done");
+  });
+
+  it("refuses with a reason once the run has finished", async () => {
+    const { runner, runId, finish, turnStarted } = steerableRunner();
+    await turnStarted;
+    finish();
+    await settled(runner, runId);
+
+    const outcome = runner.steer(runId, "one more thing");
+    expect(outcome.steered).toBe(false);
+    if (!outcome.steered) expect(outcome.reason).toMatch(/already finished/);
+  });
+
+  it("refuses a run it never had", () => {
+    const { runner, finish } = steerableRunner();
+    const outcome = runner.steer("not-a-run", "hello?");
+    expect(outcome.steered).toBe(false);
+    if (!outcome.steered) expect(outcome.reason).toMatch(/no run by that id/);
+    finish();
+  });
+
+  it("closes the session when the turn ends, so nothing is steerable after it", async () => {
+    const { runner, runId, turnStarted, finish, closed } = steerableRunner();
+    await turnStarted;
+    expect(closed()).toBe(false);
+    finish();
+    await settled(runner, runId);
+    expect(closed()).toBe(true);
+  });
+
+  it("still runs the turn one-shot when no session can be opened, and says it can't be steered", async () => {
+    const { runner, runId, turnStarted, finish } = steerableRunner({ openSession: false });
+    await turnStarted;
+
+    // The turn is running — the fallback is not a failure.
+    expect(runner.busyRunId()).toBe(runId);
+    const outcome = runner.steer(runId, "mid-turn correction");
+    expect(outcome.steered).toBe(false);
+    // And the reason has to be honest about why, because the orchestrator
+    // reports it to the person whose message is being held instead.
+    if (!outcome.steered) expect(outcome.reason).toMatch(/one-shot/);
+
+    finish();
+    await settled(runner, runId);
+    expect(runner.status(runId)?.result?.success).toBe(true);
+  });
+});

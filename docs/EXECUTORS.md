@@ -357,18 +357,29 @@ run did exactly that. `.dockerignore` now also keeps `config-history/` out of
 the image, since the install's memory has no business travelling to a container
 either way.
 
-### Live sessions are persistent-only
+### Live sessions are persistent-only; steering is not
 
 A live session ([SESSIONS.md](SESSIONS.md)) is an agent process held open
-between turns, so only `persistent` can offer one. `createDispatcher` resolves
+*between turns*, so only `persistent` can offer one. `createDispatcher` resolves
 the executor for a `launchSession()` the same way it does for a `launch()`, and
 **throws** when the run places on `ephemeral` rather than quietly opening a
 local session for work meant for the cloud — the same no-fallback rule that
-governs `launch`. `portal/lib/live-sessions.ts` already treats a throw as
-"no steering available" and falls back to one-shot runs, which is the correct
-behaviour for an ephemeral conversation rather than a missing feature: its
-continuity comes from the exported transcript and `--resume` above, not from a
-process that stays alive.
+governs `launch`. `portal/lib/live-sessions.ts` treats a throw as "no local
+session" and takes the one-shot path, which is correct for an ephemeral
+conversation: its continuity *between* turns comes from the exported transcript
+and `--resume` above, not from a process that stays alive. A container may sleep
+between turns, and nothing is held open across that.
+
+**Within** a turn, though, there is a process: the container holds `claude` for
+the run's whole duration, and since MAT-177 it holds it as a streaming session
+(`launchSession` inside `harness/src/executor/runner.ts`) rather than a one-shot
+`claude -p` with stdin closed. That is the difference that makes a mid-turn
+message possible at all, and it is the same `ClaudeCodeStreamSession` the
+persistent executor steers — so a steered cloud turn reaches exactly as far as
+an unsteered one: same placement check, same capabilities, same command policy,
+same prompt composition. A runtime that cannot stream falls back to the one-shot
+`launch` and the turn simply isn't steerable, which the runner says out loud so
+the orchestrator holds the message instead of pretending.
 
 ## Lanes
 
@@ -391,11 +402,38 @@ conversation id. So:
   shared `default` lane, which is right for work that brings its own state and
   leaves none behind.
 - **A lane runs one run at a time.** The runner refuses a second concurrent run
-  with `409` (`start()` returns null), and the dispatcher turns that into "your
-  earlier turn is still running" rather than an error. This is not a limitation
-  to lift: two runs in one clone corrupt each other, and parallelism belongs to
-  the lane, not to the container. The Worker can't enforce it — it routes, and
-  cannot see what an instance is doing — so the runner has to.
+  with `409` (`start()` returns null). This is not a limitation to lift: two
+  runs in one clone corrupt each other, and parallelism belongs to the lane, not
+  to the container. The Worker can't enforce it — it routes, and cannot see what
+  an instance is doing — so the runner has to.
+- **One run at a time is not one message at a time.** The 409 names the run
+  holding the lane, and the dispatcher adds the message to *that turn* — `POST
+  /run/{runId}/steer`, which injects it into the run's agent process — rather
+  than failing the message. No second run is started and no second clone is
+  touched: there is one run, one workspace and one transcript in that container,
+  and the message is another message in the turn that already owns them. This is
+  the same thing the persistent executor does with a live session (MAT-155),
+  reached over HTTP because the orchestrator is on another machine.
+
+  The invariant above is why this had to be steering rather than queueing a
+  second run, and MAT-177 is why it had to be *something*: until it existed, the
+  409 ended as a failed run that delivered nothing. The person got silence, and
+  this document claimed they had been told their earlier turn was still running.
+  They had not; nothing was implemented behind that sentence.
+- **A message that cannot reach the turn is held, never dropped.** If the turn
+  is finishing, the injection is refused, or the container is running an image
+  older than the steer endpoint, the dispatcher's result says `laneBusy` and the
+  orchestrator holds the message and runs it as that conversation's next turn
+  (`portal/lib/pending-turns.ts`). Whichever of the three paths a message takes
+  — steered, held, or an ordinary run — the conversation is told which.
+- **Two messages in the same second are ordered, not raced.** The portal takes a
+  synchronous place in a per-lane queue (`portal/lib/lane-gate.ts`) and the
+  dispatcher releases it as soon as the run is dispatched (`onDispatched`), not
+  when the turn ends — so the next message still gets through to be steered.
+  `open_session` claims that place the moment the session's channel exists, so a
+  session's opening brief cannot lose the lane to a message said in the channel
+  it is opening. That is not hypothetical: on 2026-12-08 it did, and the session
+  ran its first turn without its own instructions.
 
 Every request for one run must carry the same lane. A poll on the wrong lane
 reaches an instance that never had the run and reads as "the container slept
