@@ -2,11 +2,12 @@
  * Guards the *shipped* configuration's answer to one question: what does a
  * cloud run get to reach on this machine?
  *
- * Today the answer is **nothing**, and that is the property worth a test rather
- * than a comment. The proxy is generic by design — one stub, no code per tool —
- * so the only thing standing between a container running freshly cloned
- * repository code and the orchestrator's Gmail, calendar and Linear tokens is
- * the per-profile `proxyCapabilities` declaration defaulting to empty.
+ * Today the answer is **Linear, for the `coding` profile, and nothing else**
+ * (MAT-176) — and that is the property worth a test rather than a comment. The
+ * proxy is generic by design — one stub, no code per tool — so the only thing
+ * standing between a container running freshly cloned repository code and the
+ * orchestrator's Gmail, calendar and Notion tokens is the per-profile
+ * `proxyCapabilities` declaration defaulting to empty.
  *
  * A default like that decays quietly. A declaration added to the wrong profile,
  * a base-set grant introduced "for convenience", a refactor that makes the
@@ -52,15 +53,23 @@ async function declaration(name: string): Promise<{
 }
 
 describe("shipped agent.json: the default is deny", () => {
-  it("no profile proxies anything today", async () => {
+  it("only the coding profile proxies, and only Linear", async () => {
     // Not a style assertion. Adding a name here is a decision to let a
     // container reach that capability's credential on this machine, and it
     // belongs in a diff someone reads — together with this test changing.
+    //
+    // `coding` has Linear (MAT-176) so a session can move its own ticket to In
+    // Progress when it starts and In Review when the PR is up, rather than the
+    // orchestrator doing it afterwards from what the session reported. Gmail,
+    // the calendar and Notion are deliberately not on that list, and no other
+    // profile declares anything at all.
     const agent = await shippedAgent();
-    const declaring = Object.entries(agent.profiles ?? {})
-      .filter(([, profile]) => resolveProxyCapabilities(profile).length > 0)
-      .map(([name]) => name);
-    expect(declaring).toEqual([]);
+    const declaring = Object.fromEntries(
+      Object.entries(agent.profiles ?? {})
+        .map(([name, profile]) => [name, resolveProxyCapabilities(profile)] as const)
+        .filter(([, proxied]) => proxied.length > 0)
+    );
+    expect(declaring).toEqual({ coding: ["linear"] });
   });
 
   it("a profile that declares nothing mounts no proxy tool", async () => {

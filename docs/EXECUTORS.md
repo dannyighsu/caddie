@@ -592,7 +592,7 @@ of a container running freshly cloned repository code. So **which servers are
 proxied is a per-profile declaration, and it defaults to none.**
 
 ```json
-"ticketed-coding": {
+"coding": {
   "systemPrompt": "CODING.md",
   "executor": "ephemeral",
   "proxyCapabilities": ["linear"]
@@ -605,8 +605,14 @@ of decision is the *capability*, it is a stronger statement than an allowlist of
 verbs in a file nobody reads: it is the same vocabulary the profiles already
 speak.
 
-**No profile ships with one.** Default deny is the load-bearing property here,
-and it holds in four independent places rather than one:
+**One profile ships with one: `coding` proxies `linear`, and nothing else does**
+(MAT-176). That is what lets a coding session move its own ticket to In Progress
+when it starts executing and to In Review once the PR is up — the behaviour this
+feature was built for — and `CODING.md` carries the guidance. Gmail, the calendar
+and Notion are deliberately not on that list.
+
+Default deny is still the load-bearing property everywhere else, and it holds in
+four independent places rather than one:
 
 | Where | What it does |
 |---|---|
@@ -682,12 +688,13 @@ the person who added the declaration has no way to tell which happened.
   proxy is the only place that knows the real tool names, so a tool the
   orchestrator never lists also cannot be called by a container that guesses it.
 
-### Trying it
+### Adding another one
 
-There is no shipped profile for it, by design — adding one is the decision this
-feature exists to make explicit. To try it, add `proxyCapabilities` to a profile
-that is already `ephemeral`, on an install where that capability is configured,
-and watch the orchestrator's log: the launcher logs what a run may proxy, the
+Adding a name is the decision this feature exists to make explicit, so it goes
+in a diff someone reads: `proxyCapabilities` on a profile that is already
+`ephemeral`, on an install where that capability is configured, together with
+the `mcp-proxy.shipped.test.ts` assertion that says which profiles proxy what.
+Then watch the orchestrator's log: the launcher logs what a run may proxy, the
 dispatcher logs the grant, and `[McpProxy]` logs anything that failed.
 
 ## Opening a session from a channel

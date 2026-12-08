@@ -174,10 +174,18 @@ Say how you verified it — the commands you ran and their result — or say
 plainly that you couldn't. Never merge it; review is the point. Never
 force-push, never rewrite pushed history, never push to the default branch.
 
+**Then move the ticket**, if the work has one and you have the tracker's tools
+(`mcp__mcp-proxy__<capability>__…`): In Progress belongs at the moment you
+started executing, and In Review here, once the PR is up — or once the *last*
+PR is up, when the work needs more than one. `CODING.md` has the rest, including
+what to do when a status move fails. Don't close the ticket.
+
 ## What this container cannot do
 
 - No mail, no calendar, no channel posts, no `reply` tool. Your final message is
-  the reply.
+  the reply. The one exception is the tracker, when the profile proxies it: you
+  can read and comment on your own ticket and move its status, and nothing
+  else.
 - Headless chromium only — no logged-in browser sessions.
 - No Docker. A suite that needs a real container engine skips or fails here;
   name it in the pull request as unverified rather than leaving the reader to
