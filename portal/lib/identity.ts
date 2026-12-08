@@ -11,7 +11,7 @@
  */
 
 import { teamMember, teamMemberLabel, teamOwner } from "@caddie/harness";
-import { teamRoster } from "./team";
+import { teamRoster } from "./team.ts";
 
 /**
  * A team member's stable id, from the roster. A plain

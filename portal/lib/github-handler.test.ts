@@ -14,11 +14,13 @@ import assert from "node:assert/strict";
 import {
   deliverReview,
   handleGitHubReview,
+  handleWorkflowRun,
   resetGitHubBatches,
+  resetGitHubCiState,
   resolveGitHubIdentity,
   type ReviewDeps,
 } from "./github-handler.ts";
-import type { ReviewEvent } from "./github-webhook.ts";
+import type { ReviewEvent, WorkflowRunEvent } from "./github-webhook.ts";
 import { primeTeamRoster } from "./team.ts";
 
 const ROSTER = [
@@ -36,6 +38,7 @@ const ROSTER = [
 beforeEach(() => {
   primeTeamRoster(ROSTER);
   resetGitHubBatches();
+  resetGitHubCiState();
 });
 
 const review = (over: Partial<ReviewEvent> = {}): ReviewEvent => ({
@@ -222,4 +225,151 @@ test("an issue comment whose branch can't be learned is dropped, not guessed at"
   });
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(delivered, []);
+});
+
+// --- workflow_run: a CI failure becomes a turn, up to a cap ---
+
+/**
+ * A failed run. Each one gets its own id unless told otherwise, because the
+ * handler deduplicates on `(id, attempt)` — two fixtures sharing an id are one
+ * run as far as it is concerned, which is the point of the gate but not what
+ * most of these tests are about.
+ */
+let nextRunId = 9000;
+const ciRun = (over: Partial<WorkflowRunEvent> = {}): WorkflowRunEvent => ({
+  repo: "dannyighsu/caddie",
+  branch: "ci-failure-turns",
+  workflow: "Tests",
+  conclusion: "failure",
+  failed: true,
+  runId: ++nextRunId,
+  runAttempt: 1,
+  runUrl: "https://github.com/dannyighsu/caddie/actions/runs/9001",
+  headSha: "abc1234def5678",
+  trigger: "push",
+  prNumber: 77,
+  actor: "dannyighsu",
+  ...over,
+});
+
+test("a failed run is looked up by the same (repo, branch) a review is", () => {
+  const { deps, asked } = spies(SESSION);
+  return handleWorkflowRun(ciRun(), deps).then(() => {
+    assert.deepEqual(asked, [["dannyighsu/caddie", "ci-failure-turns"]]);
+  });
+});
+
+test("the session gets the failure as a turn of its own conversation", async () => {
+  const { deps, turns } = spies(SESSION);
+  await handleWorkflowRun(ciRun(), deps);
+  assert.equal(turns.length, 1);
+  const turn = turns[0];
+  assert.equal(turn.externalId, "slack:C0CQKFE3WP7");
+  assert.equal(turn.traceName, "github-ci");
+  assert.equal(turn.deliveryMode, "auto");
+  assert.equal(turn.quiet, true);
+  assert.match(String(turn.text), /## CI failed on dannyighsu\/caddie@ci-failure-turns/);
+  assert.deepEqual(turn.traceMetadata, {
+    repo: "dannyighsu/caddie",
+    branch: "ci-failure-turns",
+    workflow: "Tests",
+    conclusion: "failure",
+    run: `${nextRunId}/1`,
+    pr: "77",
+    failures: "1",
+  });
+});
+
+test("the turn runs as the install's own owner, not as a guest", async () => {
+  // There is no third party in a `workflow_run` payload, and the tier has to
+  // match the session's own or the turn is refused entry to its live process
+  // (`sessionKeyOf` is a security boundary). A guest tier would also clamp the
+  // grant, leaving a run that cannot push the fix it was woken to make.
+  const { deps, turns } = spies(SESSION);
+  await handleWorkflowRun(ciRun(), deps);
+  assert.deepEqual(turns[0].identity, {
+    kind: "authenticated",
+    userId: "danny",
+    channel: "portal",
+    rawSender: "control-portal",
+  });
+});
+
+test("no session for the branch means nothing happens", async () => {
+  // Every push to every repo the webhook covers arrives here.
+  const { deps, turns, posts } = spies(null);
+  await handleWorkflowRun(ciRun(), deps);
+  assert.deepEqual(turns, []);
+  assert.deepEqual(posts, []);
+});
+
+test("the same run and attempt twice is one turn", async () => {
+  const { deps, turns } = spies(SESSION);
+  const run = ciRun();
+  await handleWorkflowRun(run, deps);
+  await handleWorkflowRun(run, deps);
+  assert.equal(turns.length, 1, "a retried delivery is not a second failure");
+});
+
+test("a re-run of the same run is a new result and a new turn", async () => {
+  const { deps, turns } = spies(SESSION);
+  const run = ciRun();
+  await handleWorkflowRun(run, deps);
+  await handleWorkflowRun({ ...run, runAttempt: 2 }, deps);
+  assert.equal(turns.length, 2);
+  assert.match(String(turns[1].text), /attempt 2/);
+});
+
+test("the answer is relayed into the session's own code channel", async () => {
+  const { deps, turns, posts } = spies(SESSION);
+  await handleWorkflowRun(ciRun(), deps);
+  await (turns[0].replyFn as (r: string) => Promise<void>)("Fixed the lint error and pushed.");
+  assert.deepEqual(posts, [["C0CQKFE3WP7", "Fixed the lint error and pushed."]]);
+});
+
+test("the fix loop is capped: after the cap no turn is started, and the channel is told once", async () => {
+  // CI fails, the session pushes a fix, CI fails again. That is the one
+  // autonomous loop here with nobody in it.
+  const { deps, turns, posts } = spies(SESSION);
+  for (let i = 0; i < 5; i++) await handleWorkflowRun(ciRun(), { ...deps, cap: 3 });
+  assert.equal(turns.length, 3, "three turns, then it stops");
+  assert.equal(posts.length, 1, "and says so exactly once");
+  assert.equal(posts[0][0], "C0CQKFE3WP7");
+  assert.match(posts[0][1], /CI keeps failing on `ci-failure-turns`/);
+  assert.match(String(turns[2].text), /That is the last one/);
+});
+
+test("a passing run clears the count, so the branch gets its budget back", async () => {
+  const { deps, turns, posts } = spies(SESSION);
+  for (let i = 0; i < 4; i++) await handleWorkflowRun(ciRun(), { ...deps, cap: 3 });
+  assert.equal(turns.length, 3);
+  assert.equal(posts.length, 1);
+  await handleWorkflowRun(ciRun({ failed: false, conclusion: "success" }), { ...deps, cap: 3 });
+  assert.equal(turns.length, 3, "a success is not a turn");
+  await handleWorkflowRun(ciRun(), { ...deps, cap: 3 });
+  assert.equal(turns.length, 4, "and the next failure is heard again");
+});
+
+test("the cap is per workflow and per branch, not per install", async () => {
+  const { deps, turns } = spies(SESSION);
+  for (let i = 0; i < 4; i++) await handleWorkflowRun(ciRun(), { ...deps, cap: 3 });
+  assert.equal(turns.length, 3);
+  // A different workflow on the same branch, and the same workflow on another
+  // branch, are both unrelated failures.
+  await handleWorkflowRun(ciRun({ workflow: "Lint" }), { ...deps, cap: 3 });
+  await handleWorkflowRun(ciRun({ branch: "other-branch" }), { ...deps, cap: 3 });
+  assert.equal(turns.length, 5);
+});
+
+test("a success for a branch nobody is working on costs no session lookup", async () => {
+  const { deps, asked } = spies(SESSION);
+  await handleWorkflowRun(ciRun({ failed: false, conclusion: "success" }), deps);
+  assert.deepEqual(asked, [], "the green path is the common one and does no work");
+});
+
+test("a session in a thread rather than a code channel has nowhere to post the cap notice", async () => {
+  const { deps, posts, turns } = spies({ id: "conv-2", external_id: "slack:C0THREAD:1700.1" });
+  for (let i = 0; i < 4; i++) await handleWorkflowRun(ciRun(), { ...deps, cap: 3 });
+  assert.equal(turns.length, 3);
+  assert.deepEqual(posts, [], "no channel to warn in; the log is the record");
 });

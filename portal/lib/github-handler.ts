@@ -31,18 +31,29 @@
  * install's repos were opened by a person, and a webhook registered at the org
  * level sees every one of them. So it is logged and dropped: no fallback to a
  * guessed session, and no alert to the owner.
+ *
+ * **A failing CI run is the same delivery with a different payload** (see
+ * `handleWorkflowRun`). It routes on the same `(repo, branch)` and becomes the
+ * same kind of turn, with two differences that matter: the trigger is the
+ * session's own push rather than a person, and acting on it produces another
+ * push, which produces another CI run. That is a loop with no human in it, so
+ * it is the one place here with a cap.
  */
 
 import { codeChannelFromExternalId } from "./session-sweep.ts";
 import { teamLookup } from "@caddie/harness";
 import { teamRoster } from "./team.ts";
-import type { ResolvedIdentity } from "./identity.ts";
+import { defaultPortalOwner, portalIdentity, type ResolvedIdentity } from "./identity.ts";
 import type { InboundMessageParams } from "./messaging.ts";
 import {
+  composeCiStopNotice,
+  composeCiTurnText,
   composeTurnText,
+  createDeliveryGate,
   mergeEvents,
   needsBranch,
   type ReviewEvent,
+  type WorkflowRunEvent,
 } from "./github-webhook.ts";
 
 // The database, the launcher and the Slack client are reached through dynamic
@@ -259,20 +270,189 @@ export async function deliverReview(
     // "working on it" post for a turn nobody in the channel asked for is noise.
     quiet: true,
     replyTarget: { channel: "slack", externalId },
-    replyFn: async (reply) => {
-      // A session always has a code channel unless Slack refused it one, in
-      // which case there is nowhere here to post and the run's own transcript
-      // is the record. Top-level, as Slack's code-channel guidance asks.
+    replyFn: relayToCodeChannel(
+      externalId,
+      post,
+      `${session.id}'s answer to ${event.repo}#${event.prNumber}`,
+    ),
+  });
+}
+
+/**
+ * Relay a run's answer into the session's own Slack code channel, top-level.
+ *
+ * A session always has one unless Slack refused it a channel, in which case
+ * there is nowhere here to post and the run's own transcript is the record.
+ * Shared by the review turn and the CI turn so a third kind of delivery
+ * doesn't get a third copy of this.
+ */
+function relayToCodeChannel(
+  externalId: string,
+  post: (channel: string, text: string) => Promise<unknown>,
+  describe: string
+): (reply: string) => Promise<void> {
+  return async (reply) => {
+    const channel = codeChannelFromExternalId(externalId);
+    if (!channel) {
+      console.warn(`[GitHub Handler] No code channel for ${describe}; it has nowhere to go`);
+      return;
+    }
+    await post(channel, reply);
+  };
+}
+
+/**
+ * How many times one workflow may fail in a row on one branch before this stops
+ * starting turns for it.
+ *
+ * The guard exists because this is the only autonomous loop in the system: CI
+ * fails, the session gets a turn, it pushes a fix, CI fails again. At coding
+ * session sizes that is expensive and it has nobody in it. Three is enough for
+ * the ordinary case — a failure, a fix that was almost right, a fix that was —
+ * and short enough that a session going in circles is stopped while it is still
+ * only annoying.
+ *
+ * The count is per `(repo, branch, workflow)` and **a passing run clears it**,
+ * so a branch that goes green gets its full budget back. Nothing is capped
+ * about the person: a message in the channel is a turn like any other.
+ */
+const CI_FAILURE_CAP = 3;
+
+interface CiTally {
+  /** Consecutive failures of this workflow on this branch. */
+  failures: number;
+  /** Whether the channel has already been told the cap was reached. */
+  notified: boolean;
+}
+
+/**
+ * Per-branch failure counts and the "already delivered this run" gate.
+ *
+ * On `globalThis` for the same reason the batches are: Next reloads a module in
+ * development, and a cap that forgets its count on reload is not a cap. Lost on
+ * a restart, which is the right failure direction — a restart gives a branch a
+ * fresh budget rather than permanently refusing to look at it.
+ */
+function ciState(): { tallies: Map<string, CiTally>; firstRun: (id: string | null) => boolean } {
+  const g = globalThis as {
+    __caddieGitHubCi?: { tallies: Map<string, CiTally>; firstRun: (id: string | null) => boolean };
+  };
+  g.__caddieGitHubCi ??= { tallies: new Map(), firstRun: createDeliveryGate() };
+  return g.__caddieGitHubCi;
+}
+
+function ciKey(run: WorkflowRunEvent): string {
+  return `${run.repo.toLowerCase()}@${run.branch.toLowerCase()}#${run.workflow.toLowerCase()}`;
+}
+
+/**
+ * A finished CI run: start a turn of the session that owns the branch, unless
+ * the same workflow has already failed `cap` times in a row on it.
+ *
+ * Why a turn at all, rather than a line in the channel for a person to read: a
+ * session's push failing CI is the session's own work being wrong, and finding
+ * out is the next step of the task it was given. Nobody else needs to be
+ * involved for a lint error.
+ *
+ * The identity is the install's own owner, `portalIdentity`, exactly as the
+ * session's opening turn is. There is no third party here — the payload is
+ * GitHub's own run metadata about a branch this install pushed, with no comment
+ * body in it — and the tier has to match the session's own, or the turn would
+ * be refused entry to its live process as a different trust tier (see
+ * `sessionKeyOf` in ./live-sessions, which is a security boundary and not a
+ * cache key). A guest tier here would also clamp the grant, leaving a run that
+ * cannot push the fix it was woken to make.
+ */
+export async function handleWorkflowRun(
+  run: WorkflowRunEvent,
+  deps: ReviewDeps & { cap?: number } = {}
+): Promise<void> {
+  const findSession = deps.findSession ?? realFindSession;
+  const startTurn = deps.startTurn ?? realStartTurn;
+  const post = deps.post ?? realPost;
+  const cap = deps.cap ?? CI_FAILURE_CAP;
+  const { tallies, firstRun } = ciState();
+  const key = ciKey(run);
+
+  // A re-run of a run we already handled, or a delivery GitHub retried, is not
+  // a second failure. `(id, attempt)` rather than the id alone: re-running a
+  // failed job is a real new result, and it increments the attempt.
+  if (!firstRun(`${run.runId}/${run.runAttempt}`)) {
+    console.log(`[GitHub Handler] Workflow run ${run.runId}/${run.runAttempt} already handled`);
+    return;
+  }
+
+  if (!run.failed) {
+    // Green clears the count. Done before the session lookup because it is
+    // true whether or not a session is listening.
+    if (tallies.delete(key)) {
+      console.log(`[GitHub Handler] ${key} passed; consecutive-failure count cleared`);
+    }
+    return;
+  }
+
+  const session = await findSession(run.repo, run.branch);
+  if (!session?.external_id) {
+    // Every push to every repo the webhook covers arrives here. A branch with
+    // no session is the common case, not a bug.
+    console.log(
+      `[GitHub Handler] No session owns ${run.repo}@${run.branch}; ` +
+        `ignoring the ${run.conclusion} of "${run.workflow}"`,
+    );
+    return;
+  }
+
+  const tally = tallies.get(key) ?? { failures: 0, notified: false };
+  tally.failures += 1;
+  tallies.set(key, tally);
+  const externalId = session.external_id;
+
+  if (tally.failures > cap) {
+    // Say it once, then go quiet: the point of the cap is that nothing happens
+    // on its own, and a notice per failure would be its own kind of spam.
+    if (!tally.notified) {
+      tally.notified = true;
       const channel = codeChannelFromExternalId(externalId);
-      if (!channel) {
-        console.warn(
-          `[GitHub Handler] Session ${session.id} is not in a code channel; ` +
-            `its answer to ${event.repo}#${event.prNumber} has nowhere to go`,
-        );
-        return;
-      }
-      await post(channel, reply);
+      console.warn(
+        `[GitHub Handler] "${run.workflow}" has failed ${tally.failures} times on ` +
+          `${run.repo}@${run.branch}; not starting another turn`,
+      );
+      if (channel) await post(channel, composeCiStopNotice(run, cap));
+    }
+    return;
+  }
+
+  const text = composeCiTurnText(run, { failureCount: tally.failures, cap });
+
+  console.log(
+    `[GitHub Handler] workflow_run "${run.workflow}" ${run.conclusion} on ` +
+      `${run.repo}@${run.branch} → session ${session.id} (${externalId}) ` +
+      `run=${run.runId}/${run.runAttempt} failure ${tally.failures}/${cap}`,
+  );
+
+  await startTurn({
+    text,
+    externalId,
+    traceName: "github-ci",
+    identity: portalIdentity(defaultPortalOwner()),
+    traceMetadata: {
+      repo: run.repo,
+      branch: run.branch,
+      workflow: run.workflow,
+      conclusion: run.conclusion,
+      run: `${run.runId}/${run.runAttempt}`,
+      ...(run.prNumber && { pr: String(run.prNumber) }),
+      failures: String(tally.failures),
     },
+    context: { originChannel: "slack" },
+    deliveryMode: "auto",
+    quiet: true,
+    replyTarget: { channel: "slack", externalId },
+    replyFn: relayToCodeChannel(
+      externalId,
+      post,
+      `${session.id}'s answer to the ${run.conclusion} of "${run.workflow}"`,
+    ),
   });
 }
 
@@ -280,4 +460,10 @@ export async function deliverReview(
 export function resetGitHubBatches(): void {
   for (const batch of batches().values()) clearTimeout(batch.timer);
   batches().clear();
+}
+
+/** Forget every failure count and handled run. Tests only. */
+export function resetGitHubCiState(): void {
+  const g = globalThis as { __caddieGitHubCi?: unknown };
+  delete g.__caddieGitHubCi;
 }
