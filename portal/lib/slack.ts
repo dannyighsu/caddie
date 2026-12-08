@@ -311,7 +311,9 @@ export async function setCodeChannelStatus(
  *
  * - `sessionId` is an idempotency key. A second create with the same one
  *   returns the channel that already exists, which is how one ticket stays one
- *   channel across retries and across runs.
+ *   channel across retries and across runs — and, for unticketed work, how a
+ *   retry of one open stays one channel while two separate opens get two (the
+ *   key is chosen in ./session-entry).
  * - `origin` links the channel back to the message that asked for it. Slack
  *   then invites that message's author automatically — the only way a person
  *   gets into the channel without a separate `conversations.invite` — and an

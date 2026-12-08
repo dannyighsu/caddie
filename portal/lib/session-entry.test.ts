@@ -161,8 +161,26 @@ describe("decideSessionRoute", () => {
     );
   });
 
-  test("no ticket stays a thread — an ad-hoc fix shouldn't mint a channel", () => {
-    assert.deepEqual(decideSessionRoute({ task: "Fix the flaky poller test" }), { kind: "thread" });
+  test("no ticket still gets a code channel, named for the task", () => {
+    const route = decideSessionRoute({ task: "Fix the flaky poller test", nonce: "abc123" });
+    assert.equal(route.kind, "code-channel");
+    assert.equal(route.kind === "code-channel" && route.ticket, undefined);
+    assert.equal(route.kind === "code-channel" && route.name, "Fix the flaky poller test");
+  });
+
+  test("an unticketed channel still gets an idempotency key, from the nonce", () => {
+    const route = decideSessionRoute({ task: "Fix the flaky poller test", nonce: "abc123" });
+    assert.equal(route.kind === "code-channel" && route.sessionId, "caddie-adhoc-abc123");
+  });
+
+  test("two unticketed sessions on the same brief get different channels", () => {
+    const first = decideSessionRoute({ task: "Fix the flaky poller test", nonce: "one" });
+    const second = decideSessionRoute({ task: "Fix the flaky poller test", nonce: "two" });
+    assert.notEqual(
+      first.kind === "code-channel" && first.sessionId,
+      second.kind === "code-channel" && second.sessionId,
+      "an ad-hoc session must never land in another one's channel",
+    );
   });
 
   test("an explicit ticket beats the brief's text, and is normalized", () => {
@@ -170,22 +188,27 @@ describe("decideSessionRoute", () => {
     assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
   });
 
-  test("the override works in both directions", () => {
-    assert.equal(decideSessionRoute({ task: "MAT-161: x", codeChannel: false }).kind, "thread");
-    const forced = decideSessionRoute({ task: "Fix the flaky poller test", codeChannel: true });
-    assert.equal(forced.kind, "code-channel");
-    assert.equal(forced.kind === "code-channel" && forced.ticket, undefined);
-    assert.equal(forced.kind === "code-channel" && forced.sessionId, undefined);
+  test("codeChannel: false forces a thread, with a ticket or without", () => {
+    assert.deepEqual(decideSessionRoute({ task: "MAT-161: x", codeChannel: false }), { kind: "thread" });
+    assert.deepEqual(decideSessionRoute({ task: "Fix the flaky poller test", codeChannel: false }), {
+      kind: "thread",
+    });
+  });
+
+  test("codeChannel: true is the default, so it changes nothing", () => {
+    const forced = decideSessionRoute({ task: "Fix the flaky poller test", codeChannel: true, nonce: "n" });
+    assert.deepEqual(forced, decideSessionRoute({ task: "Fix the flaky poller test", nonce: "n" }));
   });
 
   test("the session id is stable per ticket, so one ticket is one channel", () => {
-    const first = decideSessionRoute({ task: "MAT-161: first attempt" });
-    const second = decideSessionRoute({ task: "MAT-161: asked again hours later" });
+    const first = decideSessionRoute({ task: "MAT-161: first attempt", nonce: "one" });
+    const second = decideSessionRoute({ task: "MAT-161: asked again hours later", nonce: "two" });
     assert.equal(
       first.kind === "code-channel" && first.sessionId,
       second.kind === "code-channel" && second.sessionId,
+      "the nonce must not get a look in when there is a ticket",
     );
-    assert.equal(codeChannelSessionId("MAT-161"), "caddie-mat-161");
+    assert.equal(codeChannelSessionId({ ticket: "MAT-161" }), "caddie-mat-161");
   });
 });
 
@@ -213,6 +236,25 @@ describe("codeChannelName", () => {
   test("works with no ticket at all", () => {
     assert.equal(codeChannelName({ task: "Fix the flaky poller test" }), "Fix the flaky poller test");
   });
+
+  test("an ad-hoc brief's markup doesn't reach the channel name", () => {
+    const name = codeChannelName({
+      task: "- Fix `pollForJobs` so it **stops** spinning <https://example.com|here>. Details below.",
+    });
+    assert.equal(name, "Fix pollForJobs so it stops spinning here");
+    assert.ok(!/[`*<>|]/.test(name), name);
+  });
+
+  test("an unticketed name is never empty, which Slack would refuse", () => {
+    assert.equal(codeChannelName({ task: "   " }), "Coding session");
+    assert.equal(codeChannelName({ task: "`**`" }), "Coding session");
+  });
+
+  test("an unticketed name stays within a legible length", () => {
+    const name = codeChannelName({ task: "x".repeat(300) });
+    assert.ok(name.length <= 80, `${name.length} characters`);
+    assert.ok(name.endsWith("..."));
+  });
 });
 
 describe("codeChannelSeedPost", () => {
@@ -223,6 +265,14 @@ describe("codeChannelSeedPost", () => {
     assert.match(post, /no mention needed/);
     assert.doesNotMatch(post, /mention me/);
   });
+
+  test("the unticketed opener — now the common case — carries the brief and the profile", () => {
+    const post = codeChannelSeedPost({ task: "Fix the flaky poller test", profile: "coding" });
+    assert.match(post, /^\*Coding session\* — `coding`/);
+    assert.match(post, /Fix the flaky poller test/);
+    assert.match(post, /no mention needed/);
+    assert.doesNotMatch(post, /undefined/, "no ticket to name, and nothing standing in for one");
+  });
 });
 
 describe("codeChannelRefusal", () => {
@@ -232,8 +282,19 @@ describe("codeChannelRefusal", () => {
     assert.match(codeChannelRefusal("feature_disabled"), /Slack Code/);
   });
 
-  test("a partial create says a retry returns the same channel, not a second one", () => {
-    assert.match(codeChannelRefusal("invite_failed"), /same ticket again will return that channel/);
+  test("a partial create on a ticket says a retry returns the same channel, not a second one", () => {
+    assert.match(
+      codeChannelRefusal("invite_failed", undefined, "MAT-161"),
+      /opening a session for MAT-161 again will return that channel/,
+    );
+  });
+
+  test("with no ticket, nothing claims a retry would return the same channel", () => {
+    const refusal = codeChannelRefusal("invite_failed");
+    assert.doesNotMatch(refusal, /ticket again will return that channel/);
+    assert.match(refusal, /second channel/);
+    assert.doesNotMatch(codeChannelRefusal("channel_not_viewable"), /for this ticket/);
+    assert.match(codeChannelRefusal("channel_not_viewable", undefined, "MAT-161"), /MAT-161/);
   });
 
   test("an unknown code is quoted rather than swallowed", () => {

@@ -1,11 +1,23 @@
 ---
 name: repo-mount
-description: Mount a git repo (always a fresh clone of its remote main) into the workspace temporarily so you can read, grep, explore, and contribute changes back as a pull request. Mounts expire and are swept automatically. Use when the user asks you to look at a repo, clone a repo, add access to a codebase, or fix something in one — including this harness itself.
+description: Mount a git repo (always a fresh clone of its remote main) into the workspace temporarily so you can read, grep and explore it. Mounts expire and are swept automatically. Use when the user asks you to look at a repo, clone one, add access to a codebase, or when you need to read code to answer a question — including this harness itself. Work that makes actual changes to a repo goes to a cloud session instead (open_session); this is the read route, and the rules here are the standard that session's pull request is held to.
 ---
 
 ## Repo Mounts
 
 You have a `mounts/` directory in your workspace for temporary access to git repos. Every mount is a shallow clone of the repo's **remote `main`** — never a local copy. Each remote is mounted at most once, and mounts expire (default 24h).
+
+**A mount is for reading.** Any coding task that makes actual changes to a repo
+goes to a cloud session by default — `open_session`, capability 13 in your system
+prompt — with two exceptions: work that needs a **headed browser**, and work that
+needs **credentialling or local state that only exists on this machine**. So
+mount a repo to read, grep and explore it, and to gather what a session's brief
+needs; hand the session the change itself.
+
+The **Contributing changes** section below has not stopped mattering. It is the
+standard a pull request against one of these repos is held to whoever opens one,
+so it is what you point a session at in its brief — and it still applies
+directly on those two exceptions, where the change is yours to make here.
 
 **Mount layout:**
 - `mounts/<name>/` — the cloned repo
@@ -59,6 +71,11 @@ rm -rf "mounts/$NAME" "mounts/.meta/$NAME.json"
 
 ## Contributing changes
 
+Read this as the rules the pull request has to meet, not as an instruction to
+open one from here: on the default route the session makes the change and the
+session pushes. It will find these rules in the repo too, but say in the brief
+that they apply.
+
 `git push` is blocked for exactly one repo: the live caddie checkout this run is
 executing from, identified by the repo it is rather than by the path you name it
 with. It **is** allowed inside a mount — `cd mounts/<name> && git push` or
@@ -92,7 +109,11 @@ gh pr create --title "<title>" --body "<what, why, how you verified it>"
 
 ## Working on caddie itself
 
-This repo is the harness you run on, so two extra rules apply.
+This repo is the harness you run on, so two extra rules apply. Changing it is
+change-making work and goes to a session like any other — the
+`self-modification` skill is the route, and briefing the session is the first
+step of it. Mount it to *read* it; when a session makes the change, the two rules
+below are what its brief has to carry.
 
 **Mount it like any other repo.** `$HARNESS_ROOT` is inside the caddie checkout
 you run from, so this clones that checkout's remote `main`:

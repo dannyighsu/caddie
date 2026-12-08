@@ -65,6 +65,7 @@ import {
   type SessionSummary,
 } from "./session-sweep";
 import { claimLane } from "./lane-gate";
+import { randomUUID } from "node:crypto";
 
 export interface OpenSlackSessionInput {
   /** What the session is for. Becomes the seed post and the first turn's prompt. */
@@ -142,14 +143,22 @@ export async function openSlackSession(
   const check = resolveSessionProfile(agent, input.profile);
   if (!check.ok) return { success: false, error: check.error };
 
-  // A ticketed session gets a code channel of its own; everything else stays a
-  // thread. A code channel that can't be created is a reason to fall back, not
-  // to fail: the session still opens, in a thread, and says why.
+  // Every session gets a code channel of its own, ticket or not; a thread is
+  // what `codeChannel: false` asks for. A code channel that can't be created is
+  // a reason to fall back, not to fail: the session still opens, in a thread,
+  // and says why. That fall-back now carries every session's worth of load
+  // rather than only the ticketed ones, so it has to stay correct with no ticket
+  // to name.
+  //
+  // The nonce is the idempotency key for an unticketed channel (see
+  // `codeChannelSessionId`): unique per open, so two ad-hoc sessions never
+  // collide into one channel, and stable across the one retry below.
   const route = decideSessionRoute({
     task: input.task,
     title: input.title,
     ticket: input.ticket,
     codeChannel: input.codeChannel,
+    nonce: randomUUID().slice(0, 12),
   });
   let fellBackToThread: string | undefined;
   if (route.kind === "code-channel") {
@@ -168,7 +177,8 @@ export async function openSlackSession(
 
   // Only the thread route needs a channel to post into: a code channel is
   // created, not chosen, so an install with no default channel can still open a
-  // ticketed session.
+  // session — which is every session now, unless Slack refuses the channel or
+  // the caller asked for a thread.
   let channel = input.channel;
   if (!channel) {
     const defaultChannel = await getSetting<{ channelId: string }>("default_slack_channel");
@@ -274,10 +284,11 @@ export async function openSlackSession(
 /**
  * Open the session in a Slack Code channel of its own.
  *
- * The channel is a better home than a thread for work that has a ticket: Slack
- * titles it after the ticket, shows the agent's session status in it, takes
- * every message in it as a turn with no @mention, and gives the person a stop
- * button. The portal already handles all of that for a channel *Slack* opens
+ * The channel is a better home than a thread for any session, which is why it
+ * is now the default rather than a ticket's privilege: Slack titles it, shows
+ * the agent's session status in it, takes every message in it as a turn with no
+ * @mention, gives the person a stop button, and keeps the session's traffic out
+ * of the channel the work was asked in. The portal already handles all of that for a channel *Slack* opens
  * (see ./slack-handler) — the only new thing here is opening one ourselves and
  * pinning its conversation to the session's profile before the first turn, as
  * the thread path does.
@@ -289,7 +300,12 @@ async function openCodeChannelSession(opts: {
   input: OpenSlackSessionInput;
   name: string;
   ticket?: string;
-  sessionId?: string;
+  /**
+   * Slack's idempotency key for the create call. Always set — derived from the
+   * ticket, or from a per-open nonce when there isn't one — because the retry
+   * below re-creates with it, and a retry with no key can leave two channels.
+   */
+  sessionId: string;
   profile: string;
   executor: string;
 }): Promise<OpenSlackSessionResult> {
@@ -305,7 +321,7 @@ async function openCodeChannelSession(opts: {
     created = await createCodeChannel({ name, sessionId });
   }
   if (!created.ok) {
-    return { success: false, error: codeChannelRefusal(created.code, created.needed) };
+    return { success: false, error: codeChannelRefusal(created.code, created.needed, ticket) };
   }
   const channel = created.channelId;
 
@@ -334,14 +350,20 @@ async function openCodeChannelSession(opts: {
     // The commonest cause is the idempotency key returning a channel that has
     // since been archived — `close_session` archived the last session for this
     // ticket. Posting into it fails, so the session opens in a thread and says
-    // so; reopening the channel in Slack is what makes it usable again.
+    // so; reopening the channel in Slack is what makes it usable again. An
+    // unticketed session keys on a fresh nonce per open, so it should never land
+    // on an existing channel at all; if it somehow does, say what happened
+    // rather than naming a ticket there isn't one of.
     const code = (err as { data?: { error?: string } }).data?.error;
     console.error(`[Sessions] Could not post into code channel ${channel}:`, code ?? err);
+    const archived = ticket
+      ? `a code channel for ${ticket} already exists but is archived (${channel}); reopen it in Slack to use it again`
+      : `the code channel Slack returned (${channel}) is archived, so the opening post was refused; reopen it in Slack to use it again`;
     return {
       success: false,
       error:
         code === "is_archived"
-          ? `a code channel for this ticket already exists but is archived (${channel}); reopen it in Slack to use it again`
+          ? archived
           : `Slack created the channel but refused the opening post with \`${code ?? "an unknown error"}\``,
     };
   }

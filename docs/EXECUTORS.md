@@ -805,6 +805,13 @@ the background.
 
 So: **one Slack thread = one conversation = one container lane = one branch.**
 
+By default that place is a **Slack Code channel of the session's own**, whether or
+not the work has a ticket; a thread next to the asking conversation is what a
+caller gets by passing `codeChannel: false`, and what the session falls back to
+when Slack refuses to create a channel ([SLACK-CODE.md](SLACK-CODE.md)). The
+properties below hold identically either way — the channel is the conversation
+where there is one, the thread where there isn't.
+
 Three things fall out of it:
 
 - **Nothing is ever migrated.** A live thread does not switch executor at turn
