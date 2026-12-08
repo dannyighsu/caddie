@@ -124,6 +124,26 @@ Don't ask the person before acting on an ordinary review — that is the turn
 doing its job. Ask only when a comment genuinely needs a decision that isn't
 yours, and say so in your channel.
 
+## A turn that is a CI failure on your branch
+
+A workflow failing on your branch comes back the same way, opening with `## CI
+failed on <repo>@<branch>`. It names the workflow, the conclusion and the run,
+and it is the next turn of your own work: your push is the first thing to
+suspect.
+
+**It carries no logs** — read them yourself with the `gh run view … --log-failed`
+command the turn gives you, rather than guessing from the workflow's name.
+
+Then fix it, commit and push. You don't need to ask anyone whether CI passed:
+a run that fails comes back as another turn, and a run that passes doesn't need
+one. What you should do is stop when you are not sure. **Only three consecutive
+failures of one workflow on one branch become turns**; after that nothing more
+is started and your channel is told CI keeps failing. Reaching that cap means
+the loop was running without anybody in it, so if your second fix is a guess,
+say so in your channel instead of pushing it. And if the failure isn't yours —
+a flake, a missing secret, a job unrelated to your diff — say that rather than
+chasing it.
+
 ## Judgement
 
 - Do the task asked. If you find a real problem with it, say so in a sentence
