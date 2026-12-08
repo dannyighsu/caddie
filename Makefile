@@ -1,4 +1,4 @@
-.PHONY: run serve pre-run dev debug debug-snapshot build build-harness install agent-tools smoke team-add slack-app google-auth gog-auth expose unexpose keep-awake allow-sleep rag-setup rag-rebuild
+.PHONY: setup doctor vault-pull vault-push run serve pre-run dev debug debug-snapshot build build-harness install agent-tools smoke team-add slack-app google-auth gog-auth expose unexpose keep-awake allow-sleep rag-setup rag-rebuild
 
 # Network exposure (see the "Network exposure" section in README.md).
 CADDIE_PORT  ?= 3000
@@ -8,6 +8,29 @@ TAILNET_PORT ?= 8443
 # entire public attack surface.
 FUNNEL_PATHS := /api/telegram/webhook /api/chat/plugins/slack/interactions \
                 /api/chat/plugins/linear/webhook /api/chat/plugins/linear/oauth_redirect
+
+# Stand up an install on this machine: host tools, dependencies, Postgres and
+# Redis, this machine's values, the vault's secrets, then `make doctor`.
+# Idempotent; re-run after fixing what it reports. See docs/SETUP.md.
+setup:
+	@scripts/setup.sh
+
+# What the install still needs and who has to do it (TODO: a shell can;
+# PERSON: needs a browser or an admin console). Read-only; exits 1 while
+# anything blocks.
+doctor:
+	@scripts/doctor.sh
+
+# The install's secrets in Bitwarden Secrets Manager (portal/lib/vault.ts says
+# which secret lands where). pull fills what's missing here and keeps what
+# differs unless FORCE=1; push publishes this machine's and removes nothing.
+#   make vault-pull [PROJECT=caddie-<install>] [FORCE=1] [DRY_RUN=1]
+#   make vault-push [PROJECT=caddie-<install>] [DRY_RUN=1]
+VAULT_FLAGS = $(if $(PROJECT),--project "$(PROJECT)") $(if $(FORCE),--force) $(if $(DRY_RUN),--dry-run)
+vault-pull:
+	@cd portal && node --no-warnings scripts/vault.ts pull $(VAULT_FLAGS)
+vault-push:
+	@cd portal && node --no-warnings scripts/vault.ts push $(VAULT_FLAGS)
 
 # Start the Caddie control plane in PRODUCTION mode (next build + next start).
 # Use this for the long-lived process: `next start` has no Turbopack dev

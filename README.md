@@ -20,9 +20,17 @@ caddie/
 
 ## Setup
 
-**[docs/SETUP.md](docs/SETUP.md)** sets up an install from a fresh machine, in
-order: host tools, Postgres and Redis, configuration and persona, Google,
-Tailscale, keeping a laptop awake, channels, and optional workspace search.
+```bash
+make setup            # tools, Postgres and Redis, this machine's values, the vault's secrets
+make doctor           # what's left: TODO lines a shell can fix, PERSON lines need a person
+```
+
+Re-run `make doctor` until it exits 0. Setup pulls the install's secrets from
+its Bitwarden Secrets Manager project, so a new machine starts from that
+project's access token rather than a copied `.env.local`. **[docs/SETUP.md](docs/SETUP.md)** is the reference for
+each step and for the parts only a person can do: host tools, Postgres and
+Redis, configuration and persona, Google, Tailscale, keeping a laptop awake,
+channels, optional workspace search, and moving an install to a new machine.
 
 Once it is set up:
 
@@ -402,6 +410,10 @@ The workspace directory is gitignored.
 ## Running
 
 ```bash
+make setup        # stand up or update this machine (idempotent), then make doctor
+make doctor       # what the install still needs and who has to do it; exits 1 while anything blocks
+make vault-pull   # fill this machine's missing secrets from the vault (FORCE=1, DRY_RUN=1, PROJECT=...)
+make vault-push PROJECT=caddie-<install>   # publish this machine's secrets to the vault; never deletes
 make run          # PROD: next build + next start on http://localhost:3000 (use for long-lived sessions)
 make dev          # DEV: next dev with hot reload (active development only)
 make debug        # DEV + memory diagnostics (see below)

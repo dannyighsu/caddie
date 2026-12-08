@@ -88,6 +88,24 @@ skills in `harness/agent/.claude/skills/` are untracked. The seeds in
 `harness/agent/config/` are generic templates. Setting up an install is
 [docs/SETUP.md](docs/SETUP.md).
 
+## Setting up an install
+
+Run `make setup`, then act on `make doctor`: fix every `TODO` line yourself (the
+fix is on the line), and hand each `PERSON` line to the person with the exact
+step it names: the command, or the console page and setting. Re-run `make
+doctor` until it exits 0. Never ask the person for a value the vault has;
+`make vault-pull` puts it where it belongs. The details are
+[docs/SETUP.md](docs/SETUP.md).
+
+Setup stays this simple only while every secret is routable. When you add one:
+
+- a portal env var is documented in `portal/.env.example`, since `make
+  vault-push` skips undocumented ones;
+- a secret kept in `app_settings` goes into `SETTINGS` in `portal/lib/vault.ts`;
+- an install-specific file goes into `FILES` there, and a value that describes
+  the machine rather than the install into `PER_MACHINE`;
+- anything an install requires gets a line in `scripts/doctor.sh`.
+
 ## Reporting the harness's own defects
 
 When an agent hits something that looks like a defect in its own machinery — a

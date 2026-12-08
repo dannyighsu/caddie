@@ -6,6 +6,7 @@
  *   pnpm smoke -- --profile extended --prompt "..."
  */
 
+import { existsSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createRuntime } from "../src/runtime/factory.js";
@@ -15,6 +16,13 @@ import type { TeamMember } from "../src/team/roster.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const harnessRoot = resolve(__dirname, "..");
+
+// The portal's environment, which the server gets from Next. Without it every
+// capability whose credentials live there would sit out of a smoke run, and
+// the run couldn't show which of them are configured. The runtime's env
+// allowlist still keeps all of it out of the agent's own process.
+const portalEnv = resolve(harnessRoot, "../portal/.env.local");
+if (existsSync(portalEnv)) process.loadEnvFile(portalEnv);
 
 /** A stand-in team, so a smoke run needs no Postgres. The real roster is the portal's. */
 const SMOKE_TEAM: TeamMember[] = [

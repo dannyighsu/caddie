@@ -16,10 +16,119 @@ and nothing else.
 The steps assume macOS with [Homebrew](https://brew.sh). Each one is
 idempotent.
 
+## The fast path
+
+```bash
+make setup      # everything below that needs no person, then make doctor
+make doctor     # what's still missing, and who has to do it
+```
+
+`make setup` installs the host tools and dependencies, starts Postgres and
+Redis, writes this machine's values into `portal/.env.local`, pulls the
+install's secrets from [the vault](#the-vault) when it has a token, and ends by
+running `make doctor`. It is idempotent, so run it again after fixing
+anything. It is macOS only. On Linux, follow the steps below by hand, then
+run `make doctor`.
+
+`make doctor` changes nothing. Each line starts with a status:
+
+| Status | Meaning |
+|---|---|
+| `ok` | Done. |
+| `TODO` | Required, and fixable from a shell. The fix is on the line, so an agent can do it. |
+| `PERSON` | Required, and needs a person: a browser sign-in, an admin console. |
+| `warn` | Optional, or working but worth a look. |
+| `off` | An optional feature that isn't configured. It stays off until it is. |
+
+It exits 1 while any `TODO` or `PERSON` line remains. Fix those and run it again
+until it exits 0, then:
+
+```bash
+make smoke
+make run
+```
+
+The numbered steps below are what `make setup` does, plus the parts only a
+person can do. They remain the reference: a doctor line that points at a step
+is pointing at the reason and the manual route.
+
+## The vault
+
+An install keeps its secrets in a [Bitwarden Secrets
+Manager](https://bitwarden.com/products/secrets-manager/) project of its own,
+named `caddie-<install>`, one secret per value. That is what lets a new machine
+be `make setup` rather than a person reading values out of an old
+`.env.local`.
+
+`bws`, the Secrets Manager CLI (step 1), signs in only as a **machine
+account**. A person creates one in the Bitwarden web app with access to the
+install's project, and stores its access token on the machine:
+
+```bash
+mkdir -p ~/.config/bws && pbpaste > ~/.config/bws/access-token && chmod 600 ~/.config/bws/access-token
+```
+
+`BWS_ACCESS_TOKEN` in the environment works too, and wins over the file. The
+project is `PROJECT=` on the make command (`BWS_PROJECT` for `make setup`), or
+else the one project the token reaches whose name starts with `caddie`.
+
+### Where each secret lands
+
+The secret's name decides where it goes. The routing is
+`portal/lib/vault.ts`:
+
+| Vault secret | Lands in |
+|---|---|
+| `AGENT__<NAME>` | `harness/agent/.env`, as `<NAME>` |
+| `ARTIFACTS_ORIGIN`, `ARTIFACTS_PASSWORD`, `ARTIFACTS_R2_ACCOUNT_ID`, `ARTIFACTS_R2_ACCESS_KEY_ID`, `ARTIFACTS_R2_SECRET_ACCESS_KEY` | Postgres, `app_settings` key `artifacts_config`: what Settings → Artifacts writes |
+| `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET` | Postgres, `app_settings` key `linear_config`: the OAuth app in Settings → Linear |
+| `PERSONA_MD` | `harness/agent/PERSONA.md` |
+| `GOOGLE_TOKENS_JSON` | `harness/credentials/google-calendar-tokens.json` |
+| `PRE_RUN` | `harness/agent/pre-run`, executable |
+| any other `<NAME>` | `portal/.env.local`, as `<NAME>` |
+
+A settings group is written whole or not at all, through the same validation as
+its Settings page, so it needs every one of its secrets and a reachable
+Postgres.
+
+These describe the machine, not the install, and never travel in either
+direction: `POSTGRES_URL`, `REDIS_URL`, `WORKSPACE_DIR`, `PORTAL_URL`,
+`LOCAL_RAG_ENTRY`, `GOOGLE_TOKENS_FILE`, `CLAUDE_BINARY`.
+
+Not everything can be copied. Linear's *connection* is rotating OAuth tokens, so
+it isn't in the vault: a person clicks **Connect** in Settings → Linear once per
+install. The browser's logins (step 1) and the `gog` token in the keychain
+(step 4) are per machine.
+
+### Pull and push
+
+```bash
+make vault-pull                              # fill in what this machine is missing
+make vault-pull FORCE=1                      # also take the vault's value where this machine differs
+make vault-push PROJECT=caddie-<install>     # publish this machine's secrets
+```
+
+`DRY_RUN=1` on either reports what would change and writes nothing.
+
+- **Pull** fills what's missing. An empty value, or one still at the template's
+  placeholder, counts as missing. A value set differently here is kept, and
+  named, unless `FORCE=1`. A commented `# NAME=` line from `.env.example` is
+  filled in where it stands, so its comment stays beside it. `make setup` pulls
+  whenever `bws` and a token are present; `SKIP_VAULT=1` stops it.
+- **Push** publishes from an install that runs. It adds and changes secrets and
+  never deletes one. It skips, and names, any `portal/.env.local` variable that
+  `.env.example` doesn't document: a retired variable, or an agent token that
+  belongs in `harness/agent/.env`. Given a `PROJECT` that doesn't exist, it
+  creates it.
+
+To publish an install that already runs, run `make vault-push
+PROJECT=caddie-<install>` once. From then on a new machine is a token and `make
+setup`.
+
 ## 1. Host tools
 
 ```bash
-brew install node tmux          # Node 22+; tmux keeps `make run` alive after the terminal closes
+brew install node tmux jq       # Node 22+; tmux keeps `make run` alive after the terminal closes; make doctor uses jq
 corepack enable                 # pnpm at the version package.json pins
 pnpm install
 make agent-tools                # poppler + a Python venv with pypdf, so the agent can read PDFs
@@ -33,6 +142,16 @@ interactively — a person has to do this, since it opens a browser:
 curl -fsSL https://claude.ai/install.sh | bash
 claude        # then /login; the account you sign in with is billed for every run
 ```
+
+A machine whose vault has `AGENT__CLAUDE_CODE_OAUTH_TOKEN` needs no sign-in:
+the token lands in `harness/agent/.env` and every run authenticates with it.
+Step 11 says what that token is and what it trades.
+
+**`bws`**, the Bitwarden Secrets Manager CLI, is what pulls the install's
+secrets from [the vault](#the-vault). It isn't in Homebrew: put the `bws`
+binary from [github.com/bitwarden/sdk-sm/releases](https://github.com/bitwarden/sdk-sm/releases)
+(the `bws-v*` releases) on `PATH`. Without it, `make setup` skips the vault and
+every secret is entered by hand.
 
 **The `opencode` CLI** is needed only if a profile names the `opencode`
 runtime — compliant mode, where the model has to be served by a provider
@@ -89,6 +208,7 @@ POSTGRES_URL=postgresql://<your macOS username>@localhost:5432/caddie
 REDIS_URL=redis://localhost:6379
 ```
 
+`make setup` does all of this and writes both URLs into `portal/.env.local`.
 The empty database is enough. The portal creates its tables on first start;
 there is no migration step.
 
@@ -102,6 +222,11 @@ queue, so each fires the other's jobs.
 cp portal/.env.example portal/.env.local
 cp harness/agent/PERSONA.example.md harness/agent/PERSONA.md
 ```
+
+`make setup` does both, and copies the persona template only when the vault had
+no `PERSONA_MD`. From the vault, every `portal/.env.local` variable comes under
+its own name, `harness/agent/.env` from `AGENT__<NAME>`, and `pre-run` from
+`PRE_RUN`. The team roster is in Postgres, not the vault.
 
 **`portal/.env.local`** — fill in the `REQUIRED` block: the two URLs above and
 Google credentials (step 4). Everything else either has a
@@ -168,6 +293,11 @@ account:
 make google-auth      # opens a browser; writes harness/credentials/ (gitignored)
 ```
 
+From the vault, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` fill
+`.env.local`, and `GOOGLE_TOKENS_JSON` writes the token file. Google's refresh
+token doesn't rotate, so a copy stays good on a new machine and `make
+google-auth` isn't needed there.
+
 **Optional: Sheets, Docs and Slides.** Enable the Sheets, Docs, Slides and
 Drive APIs in the same project, then:
 
@@ -176,7 +306,8 @@ brew install openclaw/tap/gogcli
 make gog-auth ACCOUNT=<the agent's Google account>   # token goes in the macOS keychain
 ```
 
-and set `GOG_ACCOUNT` to the same address.
+and set `GOG_ACCOUNT` to the same address. The vault can carry `GOG_ACCOUNT`,
+but not the keychain token, so `make gog-auth` runs once on every machine.
 
 ## 5. Check it runs
 
@@ -185,10 +316,13 @@ make smoke      # one run through the harness; needs no server, Postgres or Redi
 make run        # portal on http://localhost:3000, inside tmux session "caddie"
 ```
 
-`make smoke` reports any capability whose credentials are unset as skipped
-rather than failing, so read its output: a capability you expected and don't
-see means a variable didn't land. Then open the portal and talk to the agent
-from **Conversations**.
+`make smoke` loads `portal/.env.local` as the server does and reports any
+capability whose credentials are unset as skipped rather than failing, so read
+its output: a capability you expected and don't see means a variable didn't
+land. `artifacts` and `linear` are the exception. Their credentials are in
+Postgres, which a smoke run doesn't read, so they sit out of every smoke run;
+`make doctor` and the portal's health report them. Then open the portal and
+talk to the agent from **Conversations**.
 
 ## 6. Tailscale
 
@@ -294,6 +428,13 @@ Slack section in [portal/README.md](../portal/README.md) for the rest; Slack
 uses an outbound socket and needs no public URL.
 Slack Code channels are covered in [SLACK-CODE.md](SLACK-CODE.md).
 
+Linear is set up in **Settings → Linear**: the OAuth app's client ID and secret
+and its webhook signing secret, then **Connect**, which a Linear admin does in
+a browser. Its webhook and install redirect come in through Funnel, so it needs
+step 6. From the vault, `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` and
+`LINEAR_WEBHOOK_SECRET` fill in the app; Connect is still a person's click, once
+per install.
+
 ## 9. Optional: workspace search
 
 Workspace search lets the agent search every conversation it has had and the
@@ -348,6 +489,11 @@ In the portal, open **Settings → Artifacts** and enter:
   **Secret Access Key** (64 hex characters) shown once when the token is
   created. Not the token value itself (`cfat_…`); R2's S3 API rejects that with
   a 400, and the form refuses it.
+
+From the vault, the five `ARTIFACTS_*` secrets write these same settings,
+validated the same way, so a machine that pulls them skips this form. The
+Worker, its password and the R2 token are made once per install, not per
+machine.
 
 The launcher reads these at the start of every run, so saving needs no restart.
 The password and the secret are never shown again; leave their fields blank to
@@ -407,12 +553,43 @@ CLAUDE_CODE_OAUTH_TOKEN=<the token>
     token outranks the stored login, so local runs authenticate with it too.
     The right choice for a headless orchestrator with no interactive login; a
     deliberate trade on a machine that has one.
+  - In the vault, the first is `CLAUDE_CODE_OAUTH_TOKEN` and the second
+    `AGENT__CLAUDE_CODE_OAUTH_TOKEN`.
 - Don't also set `ANTHROPIC_API_KEY`. Claude Code ranks the key above the
   subscription token and uses it whenever it is set, so a cloud run would bill
   the API while the install believed otherwise. `harness/secrets.json` declares
   that conflict and withholds the key, but the tidier fix is not to hold both.
 - It is listed in `harness/secrets.json`, which is what lets it leave this
   machine at all. Everything unlisted stays here.
+
+## Moving an install to a new machine
+
+The vault carries secrets and settings, not the install's state. That is the
+Postgres database (conversations, the team roster, settings including the
+Linear connection, the run ledger), the workspace at `~/.caddie/`, and the
+recurring schedules, which live in Redis. Stop the old machine first: two
+machines running one install both answer every message.
+
+```bash
+# old machine, with the portal stopped
+pg_dump -Fc -h localhost caddie > caddie.dump
+redis-cli save                      # writes dump.rdb; redis-cli config get dir says where
+
+# new machine, after make setup
+pg_restore -h localhost -d caddie --clean --if-exists caddie.dump
+rsync -a old-machine:.caddie/ ~/.caddie/
+```
+
+Put `dump.rdb` in the new machine's Redis directory while its Redis is stopped
+(`brew services stop redis`, copy, start again). Copy
+`harness/agent/.claude/skills/` as well, unless `pre-run` syncs it.
+
+What can't move has to be redone by a person: the browser's logins in
+`harness/.browser-profile/`, `make gog-auth`, and the Tailscale sign-in (step
+6). Give the new machine the old one's Tailscale name, after removing the old
+one from the tailnet, and `PUBLIC_URL` and every webhook keep working;
+otherwise `make doctor` flags `PUBLIC_URL` and the webhooks need pointing at
+the new name.
 
 ## The host's own Claude configuration
 
