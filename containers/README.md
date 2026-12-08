@@ -172,6 +172,14 @@ Worth checking on the first run:
 - **No secrets in the image.** `.dockerignore` keeps every `.env` out; the
   dispatcher injects a per-run environment built from `harness/secrets.json`.
 
+## The dev environment
+
+The image is built on ParadeDB's Postgres image, not Node's. It also carries
+Redis, MinIO and the libraries a headless browser needs, so a coding run can
+start the services a repo's tests need without Docker: `dev-env up`, driven by
+the repo's `.caddie/dev-env.json`. See [docs/DEV-ENV.md](../docs/DEV-ENV.md),
+which includes what to change here when a repo moves its Postgres pin.
+
 ## What a cloud run can't do yet
 
 The egress capabilities (`reply`, `email_team`, `egress`, `email`, `purge`,
