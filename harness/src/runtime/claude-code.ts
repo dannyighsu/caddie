@@ -139,7 +139,24 @@ const ALWAYS_ALLOWED_TOOLS = [
   "BashOutput", "KillShell", "ExitPlanMode",
 ];
 
-const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+/**
+ * Per-turn wall-clock ceiling. A turn that exceeds it has its process killed.
+ *
+ * An hour rather than half of one: a cloud coding turn clones the repo, reads
+ * itself in and then does real work, and a refactor that is going fine at
+ * minute 29 should not be killed for it. A turn's work is secured on its branch
+ * either way (the runner pushes after every container turn), so the cost of a
+ * kill is the answer, not the code — but an answer is what the person asked
+ * for. Decided with Danny on 2026-12-07 on MAT-164.
+ *
+ * Three figures move together, and this is the smallest of them: the
+ * dispatcher's polling ceiling (`DEFAULT_RUN_CEILING_MS` in
+ * `executor/remote.ts`) has to outlast it so a run's own timeout is reported
+ * rather than the poll giving up first, and the run ledger's lease
+ * (`DEFAULT_LEASE_MS` in `portal/lib/job-ledger.ts`) has to outlast it so a
+ * long-but-alive run isn't reaped as orphaned.
+ */
+const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes
 
 /**
  * How long a live session may sit idle before it is shut down.
@@ -186,7 +203,7 @@ export interface ClaudeCodeRuntimeOptions {
   effort?: string;
   /**
    * Default wall-clock ceiling in ms for a run. Defaults to
-   * `DEFAULT_TIMEOUT_MS` (30 minutes). A per-run `timeoutMs` on the execute
+   * `DEFAULT_TIMEOUT_MS` (60 minutes). A per-run `timeoutMs` on the execute
    * input overrides it, which is how a profile gets a longer ceiling than the
    * install's default.
    */

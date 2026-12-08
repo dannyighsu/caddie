@@ -33,8 +33,17 @@ import type { ScheduledJob } from "./redis";
 import type { InboundMessageParams, ReplyTarget } from "./messaging";
 import type { PortalRunInput } from "./portal-run";
 
-/** How long a run may go without reporting completion before it's reaped. */
-const DEFAULT_LEASE_MS = 30 * 60 * 1000; // 30 minutes
+/**
+ * How long a run may go without reporting completion before it's reaped.
+ *
+ * Has to outlast the agent's own per-turn ceiling (`DEFAULT_TIMEOUT_MS` in
+ * `harness/src/runtime/claude-code.ts`, 60 minutes) plus the dispatcher's
+ * polling margin, or a long-but-alive run is marked orphaned while it is still
+ * working. `renewLeaseByTrace` extends it from the hook stream, but that only
+ * covers runs whose hooks reach this machine — a container run's don't, so the
+ * static lease is the only thing holding a cloud run's row open.
+ */
+const DEFAULT_LEASE_MS = 75 * 60 * 1000; // 75 minutes
 /** Rows older than this are evicted. */
 export const DEFAULT_RETENTION_DAYS = 7;
 

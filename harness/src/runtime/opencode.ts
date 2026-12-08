@@ -63,7 +63,7 @@ import {
 } from "../policy/command-policy.js";
 import { DEFAULT_GRANT } from "../agent/types.js";
 
-const DEFAULT_OPENCODE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes, as Claude Code's
+const DEFAULT_OPENCODE_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes, as Claude Code's
 
 /**
  * The name of the opencode agent this runtime defines and runs as. Its own,
