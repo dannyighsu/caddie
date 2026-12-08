@@ -408,6 +408,36 @@ export async function fetchMessage(
   }
 }
 
+/**
+ * A channel's current name, whether it is archived, and whether it is a code
+ * channel — one `conversations.info` for the three things a sweep needs.
+ *
+ * Deliberately not routed through `isCodeChannel`'s cache: that cache answers a
+ * question whose answer never changes, and `is_archived` is the opposite kind of
+ * fact. A sweep that read a cached "not archived" would offer to close a channel
+ * somebody already closed.
+ *
+ * Best-effort, like `fetchMessage`: undefined when the channel can't be read,
+ * which the caller reports as a session whose Slack side is unknown rather than
+ * as a session that doesn't exist.
+ */
+export async function channelState(
+  channel: string,
+): Promise<{ name?: string; isArchived: boolean; isCodeChannel: boolean } | undefined> {
+  try {
+    const info = await getWebClient().conversations.info({ channel });
+    const raw = info.channel as (ChannelInfo & { name?: string; is_archived?: boolean }) | undefined;
+    return {
+      ...(raw?.name && { name: raw.name }),
+      isArchived: !!raw?.is_archived,
+      isCodeChannel: isCodeChannelInfo(raw),
+    };
+  } catch (err) {
+    console.warn(`[Slack] conversations.info failed for ${channel}:`, slackError(err)?.error ?? err);
+    return undefined;
+  }
+}
+
 /** A team member's Slack id, for inviting them to a channel opened on their behalf. */
 export function slackIdForMember(userId: UserId): string | undefined {
   return teamMember(teamRoster(), userId)?.slackId;

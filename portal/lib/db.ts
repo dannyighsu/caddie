@@ -404,6 +404,31 @@ export async function listAllConversations(): Promise<Conversation[]> {
   return result.rows.map(rowToConversation);
 }
 
+/**
+ * Every code-channel conversation, least recently touched first.
+ *
+ * A code channel *is* its conversation, keyed on the channel alone
+ * (`slack:C123`), while every other Slack conversation is a thread and carries a
+ * third segment. That shape is the filter, so the sweep never pages the whole
+ * table to throw most of it away. The same test lives in ./session-sweep
+ * (`codeChannelFromExternalId`), which is where it is documented and tested;
+ * this regex is the SQL that avoids the scan, and the caller applies the real
+ * rule to what comes back.
+ *
+ * Oldest-touched first because the sweep's interest runs that way round: the
+ * channel nothing has said anything in for a month is the one that needs
+ * closing.
+ */
+export async function listCodeChannelConversations(): Promise<Conversation[]> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT * FROM conversations
+      WHERE external_id ~ '^slack:[^:]+$'
+      ORDER BY updated_at ASC`
+  );
+  return result.rows.map(rowToConversation);
+}
+
 export type TombstoneResult =
   | { status: "purged"; original: Message; conversation: Conversation }
   | { status: "already-purged"; conversation: Conversation }
