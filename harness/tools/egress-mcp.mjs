@@ -184,7 +184,7 @@ const tools = [
         summary: {
           type: "string",
           description:
-            "The closing report, posted in the channel before it is archived and shared back as a reply on the message that asked for the session. A few lines: what was delivered, and where (the PR).",
+            "The closing report, posted in the channel before it is archived and shared back as a reply on the message that asked for the session. A few lines: what was delivered, and where. Give the pull request as a full `https://github.com/…/pull/123` URL rather than a number or a bare mention — this is the last thing written in the channel before it leaves everyone's sidebar, so a link that isn't in it is one nobody can get back to.",
         },
       },
       required: ["channel"],
