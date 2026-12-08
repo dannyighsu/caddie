@@ -772,7 +772,8 @@ still open:
 - **An eval through the remote path**, in `evals/` and `harness-test.yml`, or
   the seam rots.
 - **`docs/SETUP.md` is macOS/Homebrew-only throughout**, which is fine for the
-  orchestrator; the container image carries its own Debian equivalents.
+  orchestrator. The container image carries its own Debian equivalents, plus
+  the services a repo's tests need ([DEV-ENV.md](DEV-ENV.md)).
 - **Inbound conversations on `ephemeral`.** `reply` and `email_team` are
   brokered now (above), so the capability side is done; what is still missing is
   session continuity across a container sleep (MAT-155). Until that is real,

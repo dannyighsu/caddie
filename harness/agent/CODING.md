@@ -53,7 +53,10 @@ style, how tests are run: the repo says. When it doesn't say, match what is
 already there.
 
 Run the tests you can run, and say which you ran and what happened. If you
-couldn't run something, say that instead of implying you did.
+couldn't run something, say that instead of implying you did. A repo with a
+`.caddie/dev-env.json` has its databases and services available here through
+`dev-env up` (the `cloud-coding-session` skill), so its database-backed suites
+are among the tests you can run.
 
 ## How your answer reaches the person
 

@@ -67,8 +67,42 @@ git status --short          # should now show only your own work
 Do this on the turn that clones. Later turns get the same block from the runner,
 which writes it before the turn starts.
 
-Then install what the repo needs (`pnpm install`, `npm ci`, `uv sync` — whatever
-it uses) before you start reading code, since you'll want the tests.
+Then bring up the repo's dev environment before you start reading code, since
+you'll want the tests (next section).
+
+## The dev environment
+
+There is no Docker here — no socket, so `docker compose up`, `make db` and
+anything else that starts a container will fail. The image carries the services
+instead, and `dev-env` starts the ones the repo declares in
+`.caddie/dev-env.json`:
+
+```bash
+test -f .caddie/dev-env.json && dev-env up
+```
+
+On a fresh container that takes several minutes — matilda's is about seven,
+most of it seeding the test database — so run it in the background and read
+code while it works. Later calls on the same container take seconds.
+
+`up` starts the services (Postgres, Redis, object storage), writes the repo's
+test variables where every later Bash command picks them up, and runs the repo's
+setup — install, browsers, the seeded test database — once per container. It is
+idempotent: run it again on any turn where `dev-env status` says something is
+down. Run `dev-env setup` to redo the setup after you change a migration or a
+seed. `dev-env env` shows the variables your commands now see.
+
+**With a dev environment, run the suite CI runs before you open or update a
+pull request** — the repo's own instructions say which. The manifest sets the
+repo's "require" variables, so a suite whose service is missing fails instead
+of skipping; a run that reports green with suites skipped has verified less
+than it says. If `dev-env up` itself fails, that is the thing to report: the
+command, its last lines, and that you could not run the database-backed tests.
+Don't route around it by testing against something else.
+
+**Without one**, install what the repo needs yourself (`pnpm install`, `npm ci`,
+`uv sync` — whatever it uses), and say in the pull request which tests could not
+run here and why.
 
 **If you recovered from a sleep, say so in your reply** — one line at the top:
 the container restarted, you re-cloned, and what state the branch is in. Don't
@@ -145,5 +179,8 @@ force-push, never rewrite pushed history, never push to the default branch.
 - No mail, no calendar, no channel posts, no `reply` tool. Your final message is
   the reply.
 - Headless chromium only — no logged-in browser sessions.
+- No Docker. A suite that needs a real container engine skips or fails here;
+  name it in the pull request as unverified rather than leaving the reader to
+  assume CI's green covers your run.
 - A command refused by policy is a thing to report, not to route around: say
   which command and what you were doing.
