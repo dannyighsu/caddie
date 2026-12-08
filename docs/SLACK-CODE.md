@@ -216,10 +216,14 @@ Pressing stop sends `agent_session_stopped`. Caddie then:
 3. Sets the channel to `active`. Slack does not move the status off
    `processing` itself; the app has to.
 
-On the `ephemeral` executor there is no held-open process to close, and a cloud
-run cannot be cancelled from the portal. It finishes in its container and its
-answer is withheld. Until it does, the lane is busy, so a new message gets
-"your earlier turn is still running" rather than a second run.
+On the `ephemeral` executor there is no process held open *between* turns to
+close, and a cloud run cannot be cancelled from the portal. It finishes in its
+container and its answer is withheld. Until it does, the lane is busy — so a new
+message is injected into that turn rather than starting a second run, which on a
+stopped turn means it reaches an agent whose answer nobody will see. Say it
+again once the channel is back to `active`. A message the lane cannot take at
+all is held and runs as the next turn; it is never dropped. See
+[EXECUTORS.md](EXECUTORS.md) § Lanes.
 
 The conversation survives a stop. The next message resumes the same Claude
 session, so "stop, do it this way instead" works as it does in a thread.

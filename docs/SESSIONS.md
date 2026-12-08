@@ -7,6 +7,15 @@ conversation**.
 
 This replaces one-run-per-message (MAT-155).
 
+This page is the `persistent` executor, where the process is held open between
+turns. A conversation on `ephemeral` gets the same two behaviours by other
+means: its container holds the agent process for the length of a run, so a
+message arriving mid-turn is injected into it over HTTP (`POST
+/run/{runId}/steer`), and continuity between turns is the exported transcript
+and `--resume` rather than a process that stays alive. Same protocol layer, same
+`prepareRun`, same ownership rule for the result. See
+[EXECUTORS.md](EXECUTORS.md) § Lanes and MAT-177.
+
 ## What was wrong
 
 Every inbound message launched its own `claude -p` synchronously from the
