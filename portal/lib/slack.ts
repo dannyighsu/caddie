@@ -98,6 +98,42 @@ export async function replyInThread(
   });
 }
 
+/** The scope `reactions.add` needs; Slack usually reports it on failure. */
+const REACTION_SCOPE = "reactions:write";
+
+/**
+ * Add an emoji reaction to a message.
+ *
+ * `name` is a Slack emoji name without colons ("white_check_mark"). Slack
+ * rejects an unknown name (`invalid_name`) and an already-added one
+ * (`already_reacted`); the latter is the same outcome the caller wanted, so it
+ * is swallowed rather than reported as a failure.
+ *
+ * Needs `reactions:write` on the bot token. Without it Slack answers
+ * `missing_scope`, which is rethrown naming the scope Slack asked for — or
+ * this one, if it named none — because the raw error says neither what is
+ * missing nor where to add it (portal/slack-app-manifest.yml).
+ */
+export async function addReaction(
+  channel: string,
+  timestamp: string,
+  name: string,
+): Promise<void> {
+  try {
+    await getWebClient().reactions.add({ channel, timestamp, name });
+  } catch (err) {
+    const data = slackError(err);
+    if (data?.error === "already_reacted") return;
+    if (data?.error === "missing_scope") {
+      throw new Error(
+        `Slack bot token lacks the ${data.needed ?? REACTION_SCOPE} scope. ` +
+          `Add it under OAuth & Permissions in the Slack app settings and reinstall the app.`,
+      );
+    }
+    throw err;
+  }
+}
+
 /** Rewrite a message the bot posted. */
 export async function updateMessage(
   channel: string,

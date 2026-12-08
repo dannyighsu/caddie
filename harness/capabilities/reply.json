@@ -1,6 +1,6 @@
 {
   "name": "reply",
-  "description": "Reply to the current conversation (the thread the run is handling). Minimal-privilege and channel-agnostic \u2014 the destination is injected by the harness, so it can only answer whoever wrote in, never reach anyone new. Granted at every trust tier.",
+  "description": "Reply to the current conversation (the thread the run is handling), or mark its newest message with an emoji reaction instead (`react`, Slack only). Minimal-privilege and channel-agnostic \u2014 the destination is injected by the harness, so it can only answer whoever wrote in, never reach anyone new. Granted at every trust tier.",
   "requirements": [
     "brokered-control"
   ],

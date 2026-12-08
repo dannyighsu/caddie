@@ -64,19 +64,34 @@ function readEnvFile(path: string): Record<string, string> {
 }
 
 let liveRoster: Promise<TeamMember[]> | undefined;
+let poolOpened = false;
 
 /**
  * The install's real roster, read once from the portal's Postgres (URL from
- * portal/.env.local unless already in the environment). Empty on a clone with
- * no database configured, which is fine: there's no real config to scrub. A
- * configured database that can't be read is an error, not an empty roster —
- * carrying on would copy real addresses into the sandbox unscrubbed.
+ * portal/.env.local unless already in the environment). Only called when there
+ * is live config to copy, so no URL is an error, not an empty roster: the
+ * config comes from the workspace whichever checkout runs the eval, and
+ * without the roster the team's real addresses would land in the sandbox as
+ * strangers rather than as the fake team. The same goes for a configured
+ * database that can't be read.
+ *
+ * An agent run never has the URL (the harness withholds it), so the agent
+ * can't run evals from its repo mount; they run from the install's checkout.
  */
 export function readLiveRoster(): Promise<TeamMember[]> {
   liveRoster ??= (async () => {
-    const env = readEnvFile(resolve(REPO_ROOT, "portal", ".env.local"));
-    process.env.POSTGRES_URL ??= env.POSTGRES_URL;
-    if (!process.env.POSTGRES_URL) return [];
+    // Not `process.env.X ??= maybeUndefined`: assigning undefined to
+    // process.env stores the string "undefined", which pg parses as a
+    // relative URL against its dummy base — `getaddrinfo EAI_AGAIN base`.
+    const url = process.env.POSTGRES_URL || readEnvFile(resolve(REPO_ROOT, "portal", ".env.local")).POSTGRES_URL;
+    if (!url) {
+      throw new Error(
+        "Couldn't read the team roster to scrub real addresses: POSTGRES_URL is not set and " +
+          `${resolve(REPO_ROOT, "portal", ".env.local")} has none. Run evals from the install's checkout.`
+      );
+    }
+    process.env.POSTGRES_URL = url;
+    poolOpened = true;
     const { readTeamRoster } = await import("./portal.ts");
     try {
       return await readTeamRoster();
@@ -89,7 +104,7 @@ export function readLiveRoster(): Promise<TeamMember[]> {
 
 /** Close the database pool `readLiveRoster` opened, so the process can exit. */
 export async function closeLiveRoster(): Promise<void> {
-  if (!liveRoster) return;
+  if (!poolOpened) return;
   const { getPool } = await import("./portal.ts");
   await getPool().end();
 }

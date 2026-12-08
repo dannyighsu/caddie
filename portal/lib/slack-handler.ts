@@ -161,7 +161,11 @@ export const handleSlackMessage: SlackMessageHandler = async ({
       // Inbound conversations respond via the `reply` tool (with the escape hatch);
       // only direct portal runs auto-deliver final text.
       deliveryMode: "tool",
-      replyTarget: { channel: "slack", externalId, slack: { channel, threadTs: thread } },
+      replyTarget: {
+        channel: "slack",
+        externalId,
+        slack: { channel, threadTs: thread, messageTs: ts },
+      },
       // Used only for the error-notice path in tool mode.
       replyFn: async (replyText) => {
         await replyInThread(channel, thread, formatTraceLink(replyText));

@@ -14,8 +14,9 @@
  *     *its* headers, so anyone added to the thread since would be dropped.
  *   - **telegram** — the handle quotes a specific message; a stale one quotes
  *     the wrong one.
- *   - **slack** — the handle is the thread, which doesn't change within a
- *     conversation.
+ *   - **slack** — the thread half of the handle doesn't change within a
+ *     conversation, but `messageTs` does: it names the message itself, which is
+ *     what `react` marks. A stale one puts the emoji on an earlier message.
  *   - **linear** — the conversation is keyed by the agent session, so the
  *     handle can't be stale by construction.
  *

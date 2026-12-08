@@ -50,6 +50,8 @@ oauth_config:
       # Posting, including to public channels the bot hasn't joined.
       - chat:write
       - chat:write.public
+      # Acknowledging a message with an emoji instead of a reply (`react`).
+      - reactions:write
       # Opening files sent to the bot, and sharing files back.
       - files:read
       - files:write

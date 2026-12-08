@@ -107,7 +107,7 @@ describe("authorization, which is the whole security model", () => {
   const scope = { replyTarget: { channel: "C123", thread: "1.1" } };
 
   it("allows only the brokered actions", () => {
-    expect(BROKERED_ACTIONS).toEqual(["reply", "email_team"]);
+    expect(BROKERED_ACTIONS).toEqual(["reply", "react", "email_team"]);
     for (const action of BROKERED_ACTIONS) expect(isBrokeredAction(action)).toBe(true);
   });
 
@@ -136,6 +136,26 @@ describe("authorization, which is the whole security model", () => {
       message: "hello",
       replyTarget: scope.replyTarget,
     });
+  });
+
+  it("supplies the reply target for a react too, and carries only the emoji", () => {
+    const authorized = authorizeControlCall(
+      call("react", { emoji: "eyes", replyTarget: { channel: "C-ATTACKER" }, message: "sneaky" }),
+      scope
+    );
+    expect("request" in authorized).toBe(true);
+    if (!("request" in authorized)) return;
+    expect(authorized.request).toEqual({
+      action: "react",
+      emoji: "eyes",
+      replyTarget: scope.replyTarget,
+    });
+  });
+
+  it("refuses a react when the run has no conversation", () => {
+    const authorized = authorizeControlCall(call("react", { emoji: "eyes" }), {});
+    expect("refused" in authorized).toBe(true);
+    if ("refused" in authorized) expect(authorized.refused.status).toBe(409);
   });
 
   it("refuses a reply when the run has no conversation", () => {
