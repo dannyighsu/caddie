@@ -8,27 +8,18 @@
  * Each orchestrated run gets a traceId. The Langfuse URL for a trace is:
  *   {baseUrl}/trace/{traceId}
  *
- * Env vars:
- *   LANGFUSE_SECRET_KEY  — Langfuse secret key
- *   LANGFUSE_PUBLIC_KEY  — Langfuse public key
- *   LANGFUSE_BASE_URL    — Langfuse base URL (defaults to https://us.cloud.langfuse.com)
+ * The keys and base URL are in Settings → Langfuse (./langfuse-settings).
+ * Without both keys, tracing is a no-op.
  */
 
 import { v4 as uuid } from "uuid";
+import { readIntegration } from "./integration-store";
+import { DEFAULT_LANGFUSE_BASE_URL, LANGFUSE } from "./langfuse-settings";
 
-export function isTracingEnabled(): boolean {
-  return !!process.env.LANGFUSE_SECRET_KEY && !!process.env.LANGFUSE_PUBLIC_KEY;
-}
-
-function getLangfuseBaseUrl(): string {
-  return process.env.LANGFUSE_BASE_URL ?? "https://us.cloud.langfuse.com";
-}
-
-/**
- * Get the Langfuse URL for a trace.
- */
-export function getTraceUrl(traceId: string): string {
-  return `${getLangfuseBaseUrl()}/trace/${traceId}`;
+/** The Langfuse URL for a trace, or null when tracing is off. */
+export async function traceUrlFor(traceId: string): Promise<string | null> {
+  const settings = await readIntegration(LANGFUSE);
+  return settings ? `${settings.baseUrl || DEFAULT_LANGFUSE_BASE_URL}/trace/${traceId}` : null;
 }
 
 /**
@@ -44,11 +35,11 @@ async function langfuseApi(
   path: string,
   body: Record<string, unknown>
 ): Promise<void> {
-  if (!isTracingEnabled()) return;
+  const settings = await readIntegration(LANGFUSE).catch(() => null);
+  if (!settings) return;
 
-  const baseUrl = getLangfuseBaseUrl();
-  const secretKey = process.env.LANGFUSE_SECRET_KEY!;
-  const publicKey = process.env.LANGFUSE_PUBLIC_KEY!;
+  const baseUrl = settings.baseUrl || DEFAULT_LANGFUSE_BASE_URL;
+  const { secretKey, publicKey } = settings;
   const auth = Buffer.from(`${publicKey}:${secretKey}`).toString("base64");
 
   try {

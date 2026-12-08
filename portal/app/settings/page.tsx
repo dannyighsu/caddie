@@ -4,6 +4,10 @@ import { useState, useEffect } from "react";
 import { TeamRoster } from "./team-roster";
 import { ArtifactsSettings } from "./artifacts-settings";
 import { LinearSettings } from "./linear-settings";
+import { IntegrationSettings } from "./integration-settings";
+import { SLACK } from "@/lib/slack-settings";
+import { GITHUB } from "@/lib/github-settings";
+import { LANGFUSE } from "@/lib/langfuse-settings";
 
 interface SlackChannel {
   channelId: string;
@@ -64,6 +68,22 @@ export default function SettingsPage() {
       {/* Slack */}
       <section className="space-y-4">
         <h2 className="text-lg font-semibold">Slack</h2>
+
+        <IntegrationSettings
+          bare
+          name="slack"
+          spec={SLACK}
+          description="The Slack app the agent connects as, over Socket Mode."
+          configuredNote="Configured. Saving reconnects Socket Mode, no restart needed."
+          help={
+            <>
+              <code>make slack-app</code> creates the app. The bot token (xoxb-…) is under OAuth &amp; Permissions after
+              install; the app-level token (xapp-…, with connections:write) and the signing secret are under Basic
+              Information. The signing secret is only needed with Socket Mode off. A new code channel starts on the
+              code channel profile, or the default profile when it&apos;s blank. See portal/README.md.
+            </>
+          }
+        />
 
         <div className="border border-line bg-surface rounded-xl p-4 shadow-sm space-y-4">
           <div>
@@ -127,6 +147,28 @@ export default function SettingsPage() {
 
       {/* Linear */}
       <LinearSettings />
+
+      {/* GitHub */}
+      <IntegrationSettings
+        name="github"
+        spec={GITHUB}
+        description="Turns a review comment on a coding session's pull request into a turn of that session."
+        help={
+          <>
+            Register an organization webhook at &lt;PUBLIC_URL&gt;/api/github/webhook with this secret. Repos limit which
+            ones are accepted, as owner/name or owner/* separated by commas; blank accepts every repo the webhook covers.
+            See docs/GITHUB-WEBHOOK.md.
+          </>
+        }
+      />
+
+      {/* Langfuse */}
+      <IntegrationSettings
+        name="langfuse"
+        spec={LANGFUSE}
+        description="Traces each agent run and its tool calls to Langfuse."
+        help="Both keys are from the Langfuse project's settings. A blank base URL means https://us.cloud.langfuse.com."
+      />
 
       {/* Schedules */}
       <Schedules />

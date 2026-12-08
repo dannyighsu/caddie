@@ -43,7 +43,7 @@ GitHub → the org → Settings → Webhooks → Add webhook:
 |---|---|
 | Payload URL | `<PUBLIC_URL>/api/github/webhook` |
 | Content type | `application/json` |
-| Secret | the value of `GITHUB_WEBHOOK_SECRET` |
+| Secret | the webhook secret in Settings → GitHub (vault `GITHUB_WEBHOOK_SECRET`) |
 | Events | *Let me select individual events* → **Pull request reviews**, **Pull request review comments**, **Issue comments** |
 
 Creating an org-level webhook needs org admin, so it is done by hand rather than
@@ -63,14 +63,14 @@ ignores `issue_comment` on a real issue, which has no branch to route by.
   in the `Makefile`. Miss the first and the route 404s on the public host while
   working fine on localhost; miss the second and Tailscale never forwards it at
   all.
-- **`GITHUB_WEBHOOK_SECRET` set.** With it unset the route answers 503 and
+- **The webhook secret set** in Settings → GitHub. With it unset the route answers 503 and
   refuses every delivery rather than accepting unsigned ones. This endpoint is
   internet-reachable by design and its payload starts an agent turn.
-- **`GITHUB_TOKEN`**, only if the repos are private: it is used for one
+- **`GITHUB_TOKEN`** in `portal/.env.local`, only if the repos are private: it is used for one
   read-only lookup of a PR's head branch, for the `issue_comment` path.
 
-`GITHUB_WEBHOOK_REPOS` is an optional allowlist (`owner/name`, or `owner/*` for
-a whole org). Unset accepts every repo the webhook is registered on, which is
+**Repos** in Settings → GitHub (vault `GITHUB_WEBHOOK_REPOS`) is an optional
+allowlist (`owner/name`, or `owner/*` for a whole org). Blank accepts every repo the webhook is registered on, which is
 the sensible default when you registered it yourself.
 
 ### Checking it works

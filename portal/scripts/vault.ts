@@ -40,6 +40,8 @@ import {
   parseEnvText,
   routeOf,
 } from "../lib/vault.ts";
+import { integrationByKey } from "../lib/integrations.ts";
+import { applyUpdate as applyIntegrationUpdate } from "../lib/integration-settings.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
 const PORTAL_ENV = resolve(REPO, "portal/.env.local");
@@ -294,10 +296,26 @@ async function pull(): Promise<void> {
   }
 }
 
+/** The Settings page's own merge and validation for one app_settings key. */
+async function validate(
+  key: string,
+  current: Record<string, unknown> | null,
+  update: Record<string, string>,
+): Promise<{ settings: unknown } | { error: string }> {
+  const spec = integrationByKey(key);
+  if (spec) return applyIntegrationUpdate(spec, current as never, update);
+  if (key === "artifacts_config") return (await import("../lib/artifacts-settings.ts")).applyUpdate(current as never, update);
+  if (key === "linear_config") return (await import("../lib/linear-settings.ts")).applyUpdate(current as never, update);
+  return { error: "no validation for this key in scripts/vault.ts" };
+}
+
 async function pullSettings(settingsIn: Map<string, Record<string, string>>, portalEnvText: string): Promise<void> {
   const report: Report = { where: "app_settings (Postgres)", added: [], changed: [], conflicts: [], notes: [] };
   for (const [key, byVaultName] of [...settingsIn]) {
-    const missing = Object.keys(SETTINGS[key]).filter((n) => !byVaultName[n]);
+    const spec = integrationByKey(key);
+    const missing = Object.entries(SETTINGS[key])
+      .filter(([n, field]) => !byVaultName[n] && !spec?.fields[field]?.optional)
+      .map(([n]) => n);
     if (missing.length) {
       report.notes.push(`${key}: not written — the vault is missing ${missing.join(", ")}`);
       settingsIn.delete(key);
@@ -329,9 +347,7 @@ async function pullSettings(settingsIn: Map<string, Record<string, string>>, por
         );
         continue;
       }
-      const { applyUpdate } =
-        key === "artifacts_config" ? await import("../lib/artifacts-settings.ts") : await import("../lib/linear-settings.ts");
-      const result = applyUpdate(current as never, update);
+      const result = await validate(key, current, update);
       if ("error" in result) {
         report.notes.push(`${key}: not written — ${result.error}`);
         process.exitCode = 1;

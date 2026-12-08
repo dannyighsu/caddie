@@ -8,13 +8,14 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { isSlackConfigured } from "@/lib/slack";
+import { readIntegration } from "@/lib/integration-store";
+import { SLACK } from "@/lib/slack-settings";
 import { handleSlackInteraction } from "@/lib/slack-handler";
 import { parseInteractionBody, verifySlackSignature } from "@/lib/slack-interactions";
 
 export async function POST(request: NextRequest) {
-  const secret = process.env.SLACK_SIGNING_SECRET;
-  if (!isSlackConfigured() || !secret) {
+  const secret = (await readIntegration(SLACK))?.signingSecret;
+  if (!secret) {
     return NextResponse.json({ error: "Not configured" }, { status: 503 });
   }
 

@@ -89,7 +89,7 @@ Two things are ours rather than Slack's:
   see it, which is worse than a thread, so the tool result says so loudly.
 - **The profile is the session's, not the install's.** The conversation is
   registered on `open_session`'s profile before the first turn, so
-  `SLACK_CODE_CHANNEL_PROFILE` applies only to channels *Slack* opened — those
+  the code channel profile in Settings → Slack applies only to channels *Slack* opened — those
   carry no profile of their own.
 
 If the channel can't be created, the session still opens, **in a thread**, and
@@ -174,7 +174,7 @@ the listing itself is `listSlackSessions` in
 | Conversation key | One per thread: `slack:<channel>:<thread_ts>` | One per channel: `slack:<channel>` |
 | Where the answer goes | In the thread | Top-level; in a thread only if the person replied in one |
 | Delivery mode | `tool` (the agent calls `reply`) | `auto` (the run's final text is the reply) |
-| Profile of a new conversation | The default profile | `SLACK_CODE_CHANNEL_PROFILE` |
+| Profile of a new conversation | The default profile | Settings → Slack, code channel profile |
 | Session status | — | `processing` at turn start, `active` at turn end |
 
 The code is in `portal/lib/slack.ts` (events, detection, status),
@@ -252,12 +252,9 @@ deliberately, and its `text` is only the notification fallback.
 
 ### Which profile a new channel runs
 
-A new code-channel conversation starts on `SLACK_CODE_CHANNEL_PROFILE`, set in
-`portal/.env`:
-
-```bash
-SLACK_CODE_CHANNEL_PROFILE=coding
-```
+A new code-channel conversation starts on the **code channel profile** in
+Settings → Slack (vault `SLACK_CODE_CHANNEL_PROFILE`), read per message, so a
+change applies to the next new channel without a restart:
 
 | Value | Result |
 |---|---|
@@ -343,8 +340,8 @@ The simplest route is to paste
 [portal/slack-app-manifest.yml](../portal/slack-app-manifest.yml) into the
 app's App Manifest page, which sets all three. Then reinstall the app to the
 workspace: new scopes take effect only after a reinstall. Set
-`SLACK_CODE_CHANNEL_PROFILE` if the install should not use its default profile,
-and restart the portal.
+the code channel profile in Settings → Slack if the install should not use its
+default profile.
 
 Two limits on Slack's side:
 

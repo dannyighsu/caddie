@@ -4,9 +4,8 @@
  * Web API for sending messages + Socket Mode for receiving events.
  * Socket Mode connects outbound to Slack (no public URL needed).
  *
- * Env vars:
- *   SLACK_BOT_TOKEN  — for sending messages (xoxb-...)
- *   SLACK_APP_TOKEN  — for Socket Mode connection (xapp-...)
+ * The bot token (sending) and app-level token (Socket Mode) are in Settings →
+ * Slack (./slack-settings), read on use so a change needs no restart.
  */
 
 import { WebClient, type KnownBlock } from "@slack/web-api";
@@ -44,21 +43,23 @@ import {
   messageText,
   type SlackAttachment,
 } from "./slack-forwards";
+import { readIntegration } from "./integration-store";
+import { SLACK } from "./slack-settings";
 
 
 // --- Web API (sending) ---
 
-let webClient: WebClient | null = null;
+/** The client for the current bot token, rebuilt when Settings changes it. */
+let webClient: { token: string; client: WebClient } | null = null;
 
-function getWebClient(): WebClient {
-  if (!webClient) {
-    const token = process.env.SLACK_BOT_TOKEN;
-    if (!token) {
-      throw new Error("SLACK_BOT_TOKEN environment variable is not set");
-    }
-    webClient = new WebClient(token);
+async function getWebClient(): Promise<WebClient> {
+  const settings = await readIntegration(SLACK);
+  if (!settings) throw new Error("Slack is not configured (Settings → Slack)");
+  if (webClient?.token !== settings.botToken) {
+    webClient = { token: settings.botToken, client: new WebClient(settings.botToken) };
+    botUserId = null;
   }
-  return webClient;
+  return webClient.client;
 }
 
 /**
@@ -84,7 +85,7 @@ export async function sendMessage(
   text: string,
   options?: { blocks?: SlackBlock[] }
 ): Promise<string | undefined> {
-  const result = await getWebClient().chat.postMessage({
+  const result = await (await getWebClient()).chat.postMessage({
     channel,
     text: toMrkdwn(text),
     ...(options?.blocks && { blocks: options.blocks as unknown as KnownBlock[] }),
@@ -100,7 +101,7 @@ export async function replyInThread(
   text: string,
   options?: { blocks?: SlackBlock[] }
 ): Promise<string | undefined> {
-  const result = await getWebClient().chat.postMessage({
+  const result = await (await getWebClient()).chat.postMessage({
     channel,
     text: toMrkdwn(text),
     thread_ts: threadTs,
@@ -132,7 +133,7 @@ export async function addReaction(
   name: string,
 ): Promise<void> {
   try {
-    await getWebClient().reactions.add({ channel, timestamp, name });
+    await (await getWebClient()).reactions.add({ channel, timestamp, name });
   } catch (err) {
     const data = slackError(err);
     if (data?.error === "already_reacted") return;
@@ -153,7 +154,7 @@ export async function updateMessage(
   text: string,
   blocks: SlackBlock[],
 ): Promise<void> {
-  await getWebClient().chat.update({
+  await (await getWebClient()).chat.update({
     channel,
     ts,
     text: toMrkdwn(text),
@@ -185,7 +186,7 @@ export async function uploadFile(
   text: string,
   threadTs?: string,
 ): Promise<string | undefined> {
-  const client = getWebClient();
+  const client = await getWebClient();
   const upload = {
     channel_id: channel,
     file: file.data,
@@ -237,8 +238,8 @@ function slackError(err: unknown): { error?: string; needed?: string } | undefin
   return (err as { data?: { error?: string; needed?: string } }).data;
 }
 
-export function isSlackConfigured(): boolean {
-  return !!process.env.SLACK_BOT_TOKEN;
+export async function isSlackConfigured(): Promise<boolean> {
+  return !!(await readIntegration(SLACK));
 }
 
 // --- Slack Code channels ---
@@ -265,7 +266,7 @@ export async function isCodeChannel(channel: string): Promise<boolean> {
   const known = codeChannelCache.get(channel);
   if (known !== undefined) return known;
   try {
-    const info = await getWebClient().conversations.info({ channel });
+    const info = await (await getWebClient()).conversations.info({ channel });
     const answer = isCodeChannelInfo(info.channel as ChannelInfo | undefined);
     codeChannelCache.set(channel, answer);
     if (codeChannelCache.size > CODE_CHANNEL_CACHE_LIMIT) {
@@ -301,7 +302,7 @@ export async function setCodeChannelStatus(
   status: CodeChannelStatus,
 ): Promise<void> {
   try {
-    const result = await getWebClient().apiCall("agents.sessions.setStatus", {
+    const result = await (await getWebClient()).apiCall("agents.sessions.setStatus", {
       channel_id: channel,
       status,
     });
@@ -343,7 +344,7 @@ export async function createCodeChannel(input: {
   origin?: { channel: string; messageTs: string };
 }): Promise<{ ok: true; channelId: string } | { ok: false; code?: string; needed?: string }> {
   try {
-    const result = await getWebClient().apiCall("agents.conversations.create", {
+    const result = await (await getWebClient()).apiCall("agents.conversations.create", {
       name: input.name,
       ...(input.sessionId && { session_id: input.sessionId }),
       ...(input.isPrivate !== undefined && { is_private: input.isPrivate }),
@@ -396,7 +397,7 @@ export async function inviteToChannel(
 ): Promise<{ ok: boolean; code?: string; needed?: string }> {
   if (users.length === 0) return { ok: true };
   try {
-    await getWebClient().conversations.invite({ channel, users: users.join(","), force: true });
+    await (await getWebClient()).conversations.invite({ channel, users: users.join(","), force: true });
     return { ok: true };
   } catch (err) {
     const data = slackError(err);
@@ -420,7 +421,7 @@ export async function archiveCodeChannel(
   summaryMessageTs?: string,
 ): Promise<{ ok: boolean; code?: string }> {
   try {
-    await getWebClient().apiCall("agents.conversations.archive", {
+    await (await getWebClient()).apiCall("agents.conversations.archive", {
       channel_id: channel,
       ...(summaryMessageTs && { summary_message_ts: summaryMessageTs }),
     });
@@ -448,7 +449,7 @@ export async function fetchMessage(
   ts: string,
 ): Promise<{ text: string; user?: string } | undefined> {
   try {
-    const result = await getWebClient().conversations.history({ channel, latest: ts, inclusive: true, limit: 1 });
+    const result = await (await getWebClient()).conversations.history({ channel, latest: ts, inclusive: true, limit: 1 });
     const message = result.messages?.[0];
     if (!message || message.ts !== ts) return undefined;
     return { text: message.text ?? "", user: message.user };
@@ -475,7 +476,7 @@ export async function channelState(
   channel: string,
 ): Promise<{ name?: string; isArchived: boolean; isCodeChannel: boolean } | undefined> {
   try {
-    const info = await getWebClient().conversations.info({ channel });
+    const info = await (await getWebClient()).conversations.info({ channel });
     const raw = info.channel as (ChannelInfo & { name?: string; is_archived?: boolean }) | undefined;
     return {
       ...(raw?.name && { name: raw.name }),
@@ -512,7 +513,7 @@ const PAGE_SIZE = 200;
 export async function listChannels(
   options: ListChannelsOptions & { types?: string } = {},
 ): Promise<{ channels: SlackChannelSummary[]; truncated: boolean }> {
-  const client = getWebClient();
+  const client = await getWebClient();
   const types = options.types?.trim() || DEFAULT_CHANNEL_TYPES;
 
   return collectChannels(async (cursor) => {
@@ -599,18 +600,46 @@ export type SlackInteractionHandler = (payload: SlackInteractionPayload) => Prom
 /** The person pressed stop on the agent's work in a code channel. */
 export type SlackSessionStoppedHandler = (event: { channel: string; user?: string }) => Promise<void>;
 
-let socketClient: SocketModeClient | null = null;
-let socketStarted = false;
 let botUserId: string | null = null;
 
 /** The bot's own Slack user id, looked up once. A failed lookup is retried on the next event. */
 export async function getBotUserId(): Promise<string> {
   if (!botUserId) {
-    const { user_id } = await getWebClient().auth.test();
+    const { user_id } = await (await getWebClient()).auth.test();
     if (!user_id) throw new Error("Slack auth.test returned no user_id");
     botUserId = user_id;
   }
   return botUserId;
+}
+
+interface SocketHandlers {
+  onMessage: SlackMessageHandler;
+  onInteraction: SlackInteractionHandler;
+  onSessionStopped: SlackSessionStoppedHandler;
+}
+
+/**
+ * The socket and the handlers it was started with. On globalThis because
+ * instrumentation starts it and a settings route reloads it, and Next bundles
+ * those separately: a module-level variable would be two variables.
+ */
+interface SocketState {
+  handlers?: SocketHandlers;
+  client?: SocketModeClient;
+  /** Serializes connects and reloads. */
+  queue: Promise<void>;
+}
+
+const SOCKET_STATE = Symbol.for("caddie.slack.socket");
+
+function socketState(): SocketState {
+  const g = globalThis as { [SOCKET_STATE]?: SocketState };
+  return (g[SOCKET_STATE] ??= { queue: Promise.resolve() });
+}
+
+function enqueue(state: SocketState, step: () => Promise<void>): Promise<void> {
+  state.queue = state.queue.then(step).catch((err) => console.error("[Slack] Socket Mode:", err));
+  return state.queue;
 }
 
 /**
@@ -621,19 +650,40 @@ export function startSocketMode(
   onMessage: SlackMessageHandler,
   onInteraction: SlackInteractionHandler,
   onSessionStopped: SlackSessionStoppedHandler,
-): void {
-  if (socketStarted) return;
+): Promise<void> {
+  const state = socketState();
+  if (state.handlers) return state.queue;
+  state.handlers = { onMessage, onInteraction, onSessionStopped };
+  return enqueue(state, () => connectSocket(state));
+}
 
-  const appToken = process.env.SLACK_APP_TOKEN;
-  const botToken = process.env.SLACK_BOT_TOKEN;
+/**
+ * Reconnect with the tokens now in Settings → Slack, or disconnect when they
+ * were removed. A no-op in a process that never started Socket Mode.
+ */
+export function reloadSocketMode(): Promise<void> {
+  const state = socketState();
+  if (!state.handlers) return Promise.resolve();
+  return enqueue(state, async () => {
+    const old = state.client;
+    state.client = undefined;
+    if (old) {
+      old.removeAllListeners();
+      await old.disconnect().catch(() => {});
+    }
+    await connectSocket(state);
+  });
+}
 
-  if (!appToken || !botToken) {
-    console.warn("[Slack] SLACK_APP_TOKEN or SLACK_BOT_TOKEN not set, Socket Mode disabled");
+async function connectSocket(state: SocketState): Promise<void> {
+  const settings = await readIntegration(SLACK);
+  if (!settings) {
+    console.warn("[Slack] Not configured in Settings → Slack, Socket Mode disabled");
     return;
   }
-
-  socketStarted = true;
-  socketClient = new SocketModeClient({ appToken });
+  const { onMessage, onInteraction, onSessionStopped } = state.handlers!;
+  const socketClient = new SocketModeClient({ appToken: settings.appToken });
+  state.client = socketClient;
 
   const claimMessage = createMessageClaims();
 
@@ -772,9 +822,10 @@ export function startSocketMode(
     console.warn("[Slack] Socket Mode disconnected, will reconnect...");
   });
 
+  // Not awaited: start() can sit retrying a connection, and a reload queued
+  // behind it must still run.
   socketClient.start().catch((err) => {
     console.error("[Slack] Socket Mode failed to start:", err);
-    socketStarted = false;
   });
 }
 

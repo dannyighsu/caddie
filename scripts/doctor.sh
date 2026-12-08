@@ -171,9 +171,15 @@ fi
 
 # --- Channels and capabilities ----------------------------------------------
 section "Channels and capabilities"
-if envset SLACK_BOT_TOKEN && envset SLACK_APP_TOKEN; then line ok "Slack"
-elif envset SLACK_BOT_TOKEN || envset SLACK_APP_TOKEN; then line TODO "Slack needs both SLACK_BOT_TOKEN and SLACK_APP_TOKEN"
-else line off "Slack — make slack-app, then portal/README.md"; fi
+# Moved to app_settings (Settings in the portal); a copy left in .env.local is
+# read by nothing, and on an install that hasn't moved it, Slack is down.
+for name in SLACK_BOT_TOKEN SLACK_APP_TOKEN SLACK_SIGNING_SECRET SLACK_CODE_CHANNEL_PROFILE \
+  LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_BASE_URL GITHUB_WEBHOOK_SECRET GITHUB_WEBHOOK_REPOS; do
+  if envset "$name"; then
+    case "$name" in SLACK_*) where="Slack" ;; LANGFUSE_*) where="Langfuse" ;; *) where="GitHub" ;; esac
+    line TODO "$name is in $ENV_FILE, but the portal reads it from Settings → $where now — make vault-pull, or enter it there; then delete the line"
+  fi
+done
 envset TELEGRAM_BOT_TOKEN && line ok "Telegram" || line off "Telegram — docs/TELEGRAM.md"
 envset NOTION_INTERNAL_TOKEN && line ok "Notion" || line off "Notion — NOTION_INTERNAL_TOKEN"
 rag="$(envval LOCAL_RAG_ENTRY)"
@@ -184,7 +190,10 @@ else
 fi
 if [ -n "$roster" ]; then
   settings="$(psql "$(envval POSTGRES_URL)" -tAc \
-    "SELECT key || ' ' || (value ? 'installation')::text FROM app_settings WHERE key IN ('artifacts_config','linear_config')" 2>/dev/null)"
+    "SELECT key || ' ' || (value ? 'installation')::text FROM app_settings
+     WHERE key IN ('artifacts_config','linear_config','slack_config','langfuse_config','github_config')" 2>/dev/null)"
+  echo "$settings" | grep -q '^slack_config' && line ok "Slack" ||
+    line off "Slack — make slack-app, then vault SLACK_BOT_TOKEN/SLACK_APP_TOKEN or Settings → Slack (portal/README.md)"
   echo "$settings" | grep -q '^artifacts_config' && line ok "artifacts" ||
     line off "artifacts — vault ARTIFACTS_*, or Settings → Artifacts (docs/SETUP.md § 10)"
   case "$settings" in
@@ -192,6 +201,10 @@ if [ -n "$roster" ]; then
     *"linear_config false"*) line PERSON "Linear's OAuth app is configured but not connected — a Linear admin clicks Connect in Settings → Linear" ;;
     *) line off "Linear — vault LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET/LINEAR_WEBHOOK_SECRET, then Connect" ;;
   esac
+  echo "$settings" | grep -q '^github_config' && line ok "GitHub review webhook" ||
+    line off "GitHub review webhook — vault GITHUB_WEBHOOK_SECRET, or Settings → GitHub (docs/GITHUB-WEBHOOK.md)"
+  echo "$settings" | grep -q '^langfuse_config' && line ok "Langfuse tracing" ||
+    line off "Langfuse tracing — vault LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY, or Settings → Langfuse"
 fi
 if envset EXECUTOR_ENDPOINT || envset EXECUTOR_TOKEN; then
   envset EXECUTOR_ENDPOINT && envset EXECUTOR_TOKEN && line ok "ephemeral executor" ||

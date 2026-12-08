@@ -82,14 +82,18 @@ The secret's name decides where it goes. The routing is
 | `AGENT__<NAME>` | `harness/agent/.env`, as `<NAME>` |
 | `ARTIFACTS_ORIGIN`, `ARTIFACTS_PASSWORD`, `ARTIFACTS_R2_ACCOUNT_ID`, `ARTIFACTS_R2_ACCESS_KEY_ID`, `ARTIFACTS_R2_SECRET_ACCESS_KEY` | Postgres, `app_settings` key `artifacts_config`: what Settings → Artifacts writes |
 | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET` | Postgres, `app_settings` key `linear_config`: the OAuth app in Settings → Linear |
+| `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_CODE_CHANNEL_PROFILE` | Postgres, `app_settings` key `slack_config`: Settings → Slack |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Postgres, `app_settings` key `langfuse_config`: Settings → Langfuse |
+| `GITHUB_WEBHOOK_SECRET`, `GITHUB_WEBHOOK_REPOS` | Postgres, `app_settings` key `github_config`: Settings → GitHub |
 | `PERSONA_MD` | `harness/agent/PERSONA.md` |
 | `GOOGLE_TOKENS_JSON` | `harness/credentials/google-calendar-tokens.json` |
 | `PRE_RUN` | `harness/agent/pre-run`, executable |
 | any other `<NAME>` | `portal/.env.local`, as `<NAME>` |
 
 A settings group is written whole or not at all, through the same validation as
-its Settings page, so it needs every one of its secrets and a reachable
-Postgres.
+its Settings page, so it needs every one of its required secrets and a reachable
+Postgres. The optional ones are `SLACK_SIGNING_SECRET`,
+`SLACK_CODE_CHANNEL_PROFILE`, `LANGFUSE_BASE_URL` and `GITHUB_WEBHOOK_REPOS`.
 
 These describe the machine, not the install, and never travel in either
 direction: `POSTGRES_URL`, `REDIS_URL`, `WORKSPACE_DIR`, `PORTAL_URL`,
@@ -445,9 +449,9 @@ step 6. From the vault, `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` and
 `LINEAR_WEBHOOK_SECRET` fill in the app; Connect is still a person's click, once
 per install.
 
-GitHub is one webhook and one env var, and it makes a review comment on a
-coding session's pull request start a turn of that session. Set
-`GITHUB_WEBHOOK_SECRET` in `.env.local` and register an **organization**
+GitHub is one webhook and its secret, and it makes a review comment on a
+coding session's pull request start a turn of that session. Set the secret in
+**Settings → GitHub** (vault `GITHUB_WEBHOOK_SECRET`) and register an **organization**
 webhook pointing at `<PUBLIC_URL>/api/github/webhook` — org-level, so it covers
 every repo in the org at once. It comes in through Funnel, so it needs step 6,
 and creating it needs org admin. The whole of it, including the reviewer's trust

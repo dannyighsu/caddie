@@ -22,7 +22,7 @@
  *   - the answer is posted top-level, as Slack's lifecycle guidance asks, and
  *     threaded only when the person threaded first — and a thread reply is
  *     prefixed with a quote of its parent, since the transcript has no threads;
- *   - a new one starts on SLACK_CODE_CHANNEL_PROFILE, since opening a code
+ *   - a new one starts on the code channel profile in Settings → Slack, since opening a code
  *     channel is itself the request for coding work;
  *   - the session status Slack shows ("Working…") is moved by the turn, and the
  *     stop button closes the session (handleSlackSessionStopped).
@@ -50,14 +50,16 @@ import {
   threadContextLine,
 } from "./slack-inbound";
 import { decideInteraction, type SlackInteractionPayload } from "./slack-interactions";
+import { readIntegration } from "./integration-store";
+import { SLACK } from "./slack-settings";
 
 /**
  * The profile a new code channel conversation starts on. Unset means the
  * install's default profile; `coding` is the shipped choice for an install with
  * an ephemeral executor.
  */
-function codeChannelProfile(): string | undefined {
-  return process.env.SLACK_CODE_CHANNEL_PROFILE?.trim() || undefined;
+async function codeChannelProfile(): Promise<string | undefined> {
+  return (await readIntegration(SLACK))?.codeChannelProfile || undefined;
 }
 
 /**
@@ -181,7 +183,7 @@ export const handleSlackMessage: SlackMessageHandler = async ({
   try {
     await handleInboundMessage({
       ...common,
-      profile: codeChannelProfile(),
+      profile: await codeChannelProfile(),
       // The channel's session status, set to `processing` just above, is what
       // says the turn is running — Slack draws it as a spinner on the channel
       // itself. The progress notices would say the same thing again as posts,

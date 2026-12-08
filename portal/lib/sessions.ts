@@ -156,8 +156,8 @@ export type OpenSlackSessionResult =
 export async function openSlackSession(
   input: OpenSlackSessionInput
 ): Promise<OpenSlackSessionResult> {
-  if (!isSlackConfigured()) {
-    return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+  if (!(await isSlackConfigured())) {
+    return { success: false, error: "Slack is not configured (Settings → Slack)" };
   }
   if (!input.task?.trim()) {
     return { success: false, error: "A task is required: it is the session's first turn." };
@@ -450,7 +450,7 @@ async function finishCodeChannelSession(opts: {
   // The channel *is* the conversation (codeChannelRoute), so register it under
   // the channel's own key. Pinning the profile here is what makes every later
   // message in the channel run the session's profile rather than
-  // SLACK_CODE_CHANNEL_PROFILE, which is the install's default for a channel
+  // the code channel profile in Settings → Slack, the install's default for a channel
   // Slack opened and knows nothing about this one.
   // Written as the authority, not adopted: we created this channel moments ago,
   // so a row already there is the artifact of a message that raced us, and
@@ -572,7 +572,7 @@ export async function listSlackSessions(input: {
   count?: number;
   sessions?: (SessionSummary & { slackUnknown?: true; isArchived?: true })[];
 }> {
-  if (!isSlackConfigured()) return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+  if (!(await isSlackConfigured())) return { success: false, error: "Slack is not configured (Settings → Slack)" };
 
   const now = new Date();
   const rows = await listCodeChannelConversations();
@@ -644,7 +644,7 @@ export async function closeSlackSession(input: {
   channel: string;
   summary?: string;
 }): Promise<{ success: boolean; error?: string; summaryPosted?: boolean }> {
-  if (!isSlackConfigured()) return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+  if (!(await isSlackConfigured())) return { success: false, error: "Slack is not configured (Settings → Slack)" };
   let summaryTs: string | undefined;
   if (input.summary?.trim()) {
     summaryTs = await sendMessage(input.channel, input.summary);
