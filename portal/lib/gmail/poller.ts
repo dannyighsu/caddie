@@ -41,6 +41,7 @@ import {
   initialStatus,
   isPollStuck,
   detectStall,
+  hasRecovered,
   reconcileQueue,
   shouldAlert,
   formatStallAlert,
@@ -290,24 +291,43 @@ async function handleOne(msg: GmailInbound): Promise<boolean> {
 /** True once a stall has been reported, so recovery is worth announcing. */
 let stallReported = false;
 
+/**
+ * True while an alert is being delivered.
+ *
+ * Alerting runs outside the poll latch, and the timer does not await a tick, so
+ * without this a slow delivery lets every subsequent tick raise the same alert
+ * again: the throttle is only consulted *before* the await and only written
+ * *after* it, leaving a window as wide as the delivery takes. The window is
+ * widest during a network outage, which is precisely when the poller is
+ * alerting — on 2026-12-08 that put a run of near-identical alerts in Slack.
+ * One delivery at a time; a tick that finds one in flight has nothing to add.
+ */
+let reporting = false;
+
 /** Check the observable conditions (queue age, repeated poll errors) and report. */
 async function reportStallOrRecovery(): Promise<void> {
-  const now = Date.now();
-  const stall = detectStall(status, now);
-  if (stall) {
-    await report(stall);
-    return;
-  }
-  if (stallReported) {
-    stallReported = false;
-    alertState = {};
-    await deliver(`✅ Inbound email recovered`, formatRecoveryAlert(agentName(), status));
+  if (reporting) return;
+  reporting = true;
+  try {
+    const now = Date.now();
+    const stall = detectStall(status, now);
+    if (stall) {
+      await report(stall, now);
+      return;
+    }
+    // Not "no stall detected" but "a poll has since completed cleanly" — see
+    // hasRecovered. A failing poller often presents as no detectable stall.
+    if (stallReported && hasRecovered(status, alertState, now)) {
+      stallReported = false;
+      await deliver(`✅ Inbound email recovered`, formatRecoveryAlert(agentName(), status));
+    }
+  } finally {
+    reporting = false;
   }
 }
 
 /** Throttle, then deliver. Best-effort: an alerting failure never propagates. */
-async function report(stall: Stall): Promise<void> {
-  const now = Date.now();
+async function report(stall: Stall, now: number = Date.now()): Promise<void> {
   if (!shouldAlert(alertState, stall, now)) return;
   const delivered = await deliver(
     `⚠️ Inbound email is not reaching ${agentName()}`,
@@ -319,6 +339,10 @@ async function report(stall: Stall): Promise<void> {
     alertState = { lastAlertAt: now, lastSignature: stall.signature };
     stallReported = true;
   }
+  // `alertState` deliberately outlives the recovery that follows: a problem
+  // that clears and comes straight back is the same problem, and clearing the
+  // throttle on recovery let a flapping condition alert at full volume every
+  // cycle. A *different* signature still alerts at once — see shouldAlert.
 }
 
 /**

@@ -26,6 +26,7 @@ import {
   detectStall,
   reconcileQueue,
   shouldAlert,
+  hasRecovered,
   formatStallAlert,
   describePollerHealth,
   errorSignature,
@@ -235,6 +236,52 @@ test("the same problem stays quiet until the re-alert window passes", () => {
 test("a different problem alerts immediately — different news", () => {
   const state = { lastAlertAt: T0, lastSignature: "poll-errors:ETIMEDOUT" };
   assert.equal(shouldAlert(state, stall, T0 + MIN), true);
+});
+
+// --- hasRecovered ---
+//
+// The 2026-12-08 flap: a DNS outage on the host made every poll fail, and
+// because the failing call is the one that lists the queue, the queue read
+// empty and detectStall saw nothing wrong. Recovery was announced off that
+// silence, which also cleared the throttle, so the next failed poll alerted
+// again. Recovery now needs a clean poll to point at.
+
+const alerted = { lastAlertAt: T0, lastSignature: "poll-errors:ETIMEDOUT" };
+
+test("an unreadable queue is not a recovery — a clean poll is", () => {
+  // Mid-outage: polls are failing but the counter has not yet reached the
+  // alert threshold, so no stall is *detectable*. Nothing has recovered.
+  const blind = status({ consecutivePollErrors: 2, lastPollError: "EAI_AGAIN", queueDepth: 0 });
+  assert.equal(detectStall(blind, T0 + MIN), null);
+  assert.equal(hasRecovered(blind, alerted, T0 + MIN), false);
+
+  // A poll that completed cleanly after the alert is the evidence required.
+  const clean = status({ queueDepth: 0, lastPollCompletedAt: T0 + MIN });
+  assert.equal(hasRecovered(clean, alerted, T0 + 2 * MIN), true);
+});
+
+test("a poll that completed before the alert does not count as recovery", () => {
+  const stale = status({ queueDepth: 0, lastPollCompletedAt: T0 - MIN });
+  assert.equal(hasRecovered(stale, alerted, T0 + MIN), false);
+});
+
+test("recovery is never announced while a stall is still detectable", () => {
+  const stalled = status({ consecutivePollErrors: 7, lastPollError: "EAI_AGAIN", lastPollCompletedAt: T0 + MIN });
+  assert.notEqual(detectStall(stalled, T0 + 2 * MIN), null);
+  assert.equal(hasRecovered(stalled, alerted, T0 + 2 * MIN), false);
+});
+
+test("a healthy poller that never alerted has nothing to recover from", () => {
+  const healthy = status({ queueDepth: 0, lastPollCompletedAt: T0 + MIN });
+  assert.equal(hasRecovered(healthy, {}, T0 + 2 * MIN), false);
+});
+
+test("a problem that clears and returns stays throttled — the flap case", () => {
+  // The poller keeps alertState across a recovery, so the same signature
+  // coming straight back is collapsed rather than re-alerting every cycle.
+  const same = { kind: "poll-errors" as const, detail: "7 consecutive", signature: "poll-errors:ETIMEDOUT" };
+  assert.equal(shouldAlert(alerted, same, T0 + MIN), false);
+  assert.equal(shouldAlert(alerted, same, T0 + RE_ALERT_MS), true);
 });
 
 // --- signatures ---

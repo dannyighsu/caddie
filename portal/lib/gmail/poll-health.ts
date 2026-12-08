@@ -37,6 +37,18 @@
  *   - **A deadline over a run must outlast the run.** See
  *     {@link DISPATCH_GRACE_MS}. A dispatch deadline shorter than the agent's
  *     own hard timeout re-dispatches live runs instead of dead ones.
+ *
+ * And one more, learned on 2026-12-08: **recovery needs evidence, not the mere
+ * absence of a stall.** See {@link hasRecovered}. A ten-minute DNS outage on the
+ * host produced a run of alert/recovery pairs in Slack — `6 consecutive polls
+ * failed`, then "recovered", then `7 consecutive polls failed` — with an
+ * identical `Last clean poll` stamp on both alerts and `last dispatch never` in
+ * the recovery between them. Nothing had recovered. `detectStall` returned null
+ * because the error counter is only one of its inputs and the queue read empty,
+ * and the queue read empty because the call that lists it was the call that was
+ * failing. Announcing recovery then *also* cleared the alert throttle, so the
+ * next failed poll alerted again at full volume. An outage must not be able to
+ * silence the throttle that exists to collapse it.
  */
 
 import { DEFAULT_AGENT_TIMEOUT_MS } from "@caddie/harness";
@@ -331,6 +343,27 @@ export function shouldAlert(state: AlertState, stall: Stall, now: number): boole
   if (state.lastSignature !== stall.signature) return true;
   if (state.lastAlertAt === undefined) return true;
   return now - state.lastAlertAt >= RE_ALERT_MS;
+}
+
+/**
+ * Whether inbound has demonstrably recovered since the last alert went out.
+ *
+ * Deliberately stricter than `detectStall(...) === null`. "No stall detected"
+ * is the state a *broken* poller is in whenever its symptoms happen to be
+ * unreadable — during the 2026-12-08 DNS outage the queue looked empty because
+ * `listUnreadInboxIds` was the call that was failing, and an empty queue is
+ * indistinguishable from a quiet mailbox. Recovery therefore requires a poll
+ * that actually *completed cleanly* after the alert was raised: positive
+ * evidence that the thing that was broken works again, rather than the absence
+ * of evidence that it is still broken.
+ *
+ * The caller still gates on having reported a stall in the first place, so a
+ * healthy poller that never alerted stays silent.
+ */
+export function hasRecovered(status: PollerStatus, state: AlertState, now: number): boolean {
+  if (detectStall(status, now) !== null) return false;
+  if (state.lastAlertAt === undefined) return false;
+  return status.lastPollCompletedAt !== undefined && status.lastPollCompletedAt >= state.lastAlertAt;
 }
 
 // ── Message text ──────────────────────────────────────────────────────
