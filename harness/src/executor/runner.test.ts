@@ -14,7 +14,7 @@ import { execFileSync } from "child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { createRunner } from "./runner.js";
+import { createRunner as makeRunner } from "./runner.js";
 import { serializeInput } from "./protocol.js";
 import type { RunRequest } from "./protocol.js";
 import type { AgentInput, AgentResult } from "../agent/types.js";
@@ -71,7 +71,37 @@ beforeEach(() => {
   git(ws, "checkout", "-q", "-b", "fix-the-bug");
 });
 
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+/**
+ * Every runner a test built. `start` is deliberately not awaited — the real
+ * `POST /run` answers immediately and the dispatcher polls — so a run can
+ * still be writing into the temp home (the agent's `.env`, the trust record,
+ * the exported transcript) after the test body has returned. Deleting that
+ * directory out from under it is what made this suite flake with ENOTEMPTY,
+ * so teardown waits for the lane to go idle before removing anything.
+ */
+const live: ReturnType<typeof makeRunner>[] = [];
+
+function createRunner(config: Parameters<typeof makeRunner>[0]) {
+  const runner = makeRunner(config);
+  live.push(runner);
+  return runner;
+}
+
+/** Wait for every runner to finish writing. Bounded: a test that deliberately
+ * leaves a turn hanging should still tear down rather than hang the suite. */
+async function drain(): Promise<void> {
+  for (const runner of live) {
+    for (let i = 0; i < 500 && runner.busy(); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  live.length = 0;
+}
+
+afterEach(async () => {
+  await drain();
+  rmSync(root, { recursive: true, force: true });
+});
 
 /** Run one turn to completion and return its result. */
 async function turn(launch: () => Promise<AgentResult>): Promise<AgentResult> {

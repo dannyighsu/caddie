@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from "fs/promises";
 import { tmpdir } from "os";
 import { dirname, resolve } from "path";
 import { createRemoteDispatcher, describeExecutorRefusal } from "./remote.js";
-import { createRunner } from "./runner.js";
+import { createRunner as makeRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
 import { projectDirFor, transcriptPath } from "./transcript.js";
 import { serializeInput } from "./protocol.js";
@@ -44,7 +44,34 @@ beforeEach(async () => {
   home = await mkdtemp(resolve(tmpdir(), "caddie-remote-"));
   CONTAINER = await mkdtemp(resolve(tmpdir(), "caddie-container-"));
 });
+/**
+ * Every runner a test built. `start` is deliberately not awaited — the real
+ * `POST /run` answers immediately and the dispatcher polls — so a run can
+ * still be writing into the temp home or workspace after the test body has
+ * returned. Deleting those out from under it is what made this suite flake
+ * with ENOTEMPTY, so teardown waits for the lane to go idle first.
+ */
+const live: ReturnType<typeof makeRunner>[] = [];
+
+function createRunner(config: Parameters<typeof makeRunner>[0]) {
+  const runner = makeRunner(config);
+  live.push(runner);
+  return runner;
+}
+
+/** Wait for every runner to finish writing. Bounded: a test that deliberately
+ * leaves a turn hanging should still tear down rather than hang the suite. */
+async function drain(): Promise<void> {
+  for (const runner of live) {
+    for (let i = 0; i < 500 && runner.busy(); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  live.length = 0;
+}
+
 afterEach(async () => {
+  await drain();
   await rm(home, { recursive: true, force: true });
   await rm(CONTAINER, { recursive: true, force: true });
   vi.restoreAllMocks();
