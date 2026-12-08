@@ -12,6 +12,7 @@ import {
   decideSessionRoute,
   codeChannelSeedPost,
   codeChannelRefusal,
+  codeChannelInviteProblem,
 } from "./session-entry.ts";
 
 const AGENT = {
@@ -238,5 +239,34 @@ describe("codeChannelRefusal", () => {
   test("an unknown code is quoted rather than swallowed", () => {
     assert.match(codeChannelRefusal("some_new_code"), /`some_new_code`/);
     assert.match(codeChannelRefusal(undefined), /didn't reach Slack/);
+  });
+});
+
+describe("codeChannelInviteProblem", () => {
+  test("a roster entry with no Slack id says so, rather than blaming a scope", () => {
+    const problem = codeChannelInviteProblem("no_slack_id", undefined, false);
+    assert.match(problem, /no Slack id/);
+    assert.match(problem, /team settings/);
+    assert.doesNotMatch(problem, /reinstall/);
+  });
+
+  test("a missing scope is the one case that asks for a reinstall", () => {
+    const problem = codeChannelInviteProblem("missing_scope", "channels:manage", false);
+    assert.match(problem, /channels:manage/);
+    assert.match(problem, /reinstall/);
+  });
+
+  test("with an origin it does not claim the person can't see the channel", () => {
+    const problem = codeChannelInviteProblem("no_slack_id", undefined, true);
+    assert.match(problem, /already in the channel|in the channel anyway/);
+    assert.doesNotMatch(problem, /can't see it/);
+  });
+
+  test("without an origin it does say they can't see it", () => {
+    assert.match(codeChannelInviteProblem("cant_invite", undefined, false), /can't see it/);
+  });
+
+  test("an unknown code is quoted rather than swallowed", () => {
+    assert.match(codeChannelInviteProblem("some_new_code", undefined, false), /`some_new_code`/);
   });
 });

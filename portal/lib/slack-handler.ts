@@ -178,6 +178,12 @@ export const handleSlackMessage: SlackMessageHandler = async ({
     await handleInboundMessage({
       ...common,
       profile: codeChannelProfile(),
+      // The channel's session status, set to `processing` just above, is what
+      // says the turn is running — Slack draws it as a spinner on the channel
+      // itself. The progress notices would say the same thing again as posts,
+      // one per message, which is noise in the one place that doesn't need
+      // them. A message that genuinely couldn't run still speaks up.
+      quiet: true,
       // The run's final text is the answer. A code channel's natural profile
       // runs in a container with no `reply` tool, and `reply` threads by
       // design, where a code channel wants top-level posts — so the

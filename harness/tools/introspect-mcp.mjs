@@ -64,6 +64,7 @@ const tools = [
       "Use this to self-diagnose: see what ran when (run time and duration), and — for runs that went through the orchestrator — whether they succeeded or failed, why they failed, what triggered them (inbound message, scheduled job, trigger, or portal), and their token cost. " +
       "Runs carry this extra status/error/cost detail only while their ledger row is retained (~7 days); older runs still list from their transcript on disk, just with less metadata. " +
       "Occurrences that never launched a session at all are listed too, marked `noTranscript: true` and with no `sessionId` to view — a scheduled job that was skipped or deferred because another run held the concurrency lock shows up this way. " +
+      "A row still `running` reports its duration as elapsed time so far. That is the only thing it tells you: a run in a container sends no progress back to this machine, so there is no signal here for whether it is working or stuck, and a long-running cloud run is normal rather than evidence of a hang. Don't call one wedged from this list — say it is still running and how long it has been. " +
       "Defaults to all runs; filter to 'failed' to focus on ones to debug, 'active' for runs in flight, or 'skipped' for occurrences that didn't run.",
     inputSchema: {
       type: "object",
@@ -124,6 +125,24 @@ function formatDuration(startIso, endIso) {
   return rem ? `${mins}m ${rem}s` : `${mins}m`;
 }
 
+/**
+ * How long a run has taken so far. A finished row's `updated_at` is when it
+ * finished, so that is its duration. A *running* row's is only when the row
+ * was last touched, which is a progress signal the run has to send — and a
+ * container run's hooks never reach this machine (see `DEFAULT_LEASE_MS` in
+ * `portal/lib/job-ledger.ts`), so its `updated_at` stays at `created_at` for
+ * the whole run and the subtraction yields "0s" however long it has been
+ * going. Reading that as a stalled run is wrong, and it is exactly the wrong
+ * way round: the runs that report nothing are the cloud ones.
+ *
+ * So a running row is measured against now, and says so.
+ */
+function runDuration(run, now = Date.now()) {
+  if (run.status !== "running") return formatDuration(run.created_at, run.updated_at) ?? undefined;
+  const elapsed = formatDuration(run.created_at, new Date(now).toISOString());
+  return elapsed ? `${elapsed} so far (still running)` : undefined;
+}
+
 function truncate(text, max) {
   if (typeof text !== "string") return text;
   return text.length > max ? text.slice(0, max) + "…" : text;
@@ -173,7 +192,7 @@ async function handleListRuns(args) {
           status: run.status,
           source: run.source,
           label: run.label ?? undefined,
-          duration: formatDuration(run.created_at, run.updated_at) ?? undefined,
+          duration: runDuration(run),
           failure: run.failure_class ?? undefined,
           error: run.error ? truncate(run.error, 300) : undefined,
           tokens: run.tokens ?? undefined,

@@ -275,3 +275,51 @@ export function codeChannelRefusal(code: string | undefined, needed?: string): s
       return `Slack refused it with \`${code}\``;
   }
 }
+
+/**
+ * What to say when the person a code channel was opened for wasn't invited to
+ * it. The cause decides what they should do, and they differ completely: a
+ * missing scope needs a reinstall, a roster entry with no Slack id needs one
+ * field filled in, and a channel that had an origin has already had its
+ * author invited by Slack, so nothing may be wrong at all.
+ *
+ * `hadOrigin` is whether the channel was created with an origin link. When it
+ * was, the person who asked is in the channel whatever this call came to, so
+ * the warning must not tell them they can't see it.
+ *
+ * Codes are from `conversations.invite`, plus `no_slack_id` for the case where
+ * the roster gave no id and the call was never made.
+ */
+export function codeChannelInviteProblem(
+  code: string | undefined,
+  needed: string | undefined,
+  hadOrigin: boolean,
+): string {
+  const cause = ((): string => {
+    switch (code) {
+      case "no_slack_id":
+        return "their roster entry has no Slack id, so there was nobody to invite — add it in the portal's team settings";
+      case "missing_scope":
+        return `the Slack app is missing the ${needed ?? "channels:manage"} scope; add it and reinstall`;
+      case "cant_invite":
+      case "cant_invite_self":
+        return "Slack wouldn't accept the invite for that user";
+      case "user_not_found":
+        return "Slack doesn't know the id on their roster entry — check it in the portal's team settings";
+      case "not_in_channel":
+        return "the bot isn't in the channel it just made, so it can't invite anyone to it";
+      case "ratelimited":
+        return "Slack rate-limited the invite";
+      case undefined:
+        return "the invite call didn't reach Slack";
+      default:
+        return `Slack refused the invite with \`${code}\``;
+    }
+  })();
+  // Slack invites the origin message's author when a channel is created with an
+  // origin link, which is every channel opened from somebody's own message. So
+  // an invite that failed usually changed nothing a person would notice.
+  return hadOrigin
+    ? `the explicit invite didn't go through (${cause}). Slack invites the origin message's author itself, so whoever asked for this session is most likely in the channel anyway — say it as a thing to check, not as a failure.`
+    : `they could not be added to the channel, so they can't see it: ${cause}.`;
+}
