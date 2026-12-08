@@ -92,7 +92,7 @@ export function isBrokeredAction(action: string): action is BrokeredAction {
  * `replyTarget` is absent from `reply` on purpose — see `authorizeControlCall`.
  */
 const ALLOWED_FIELDS: Record<BrokeredAction, readonly string[]> = {
-  reply: ["message", "replyAll"],
+  reply: ["message", "replyAll", "blocks"],
   email_team: ["to", "subject", "message", "html", "threadContext"],
 };
 

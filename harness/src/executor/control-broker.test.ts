@@ -176,6 +176,16 @@ describe("authorization, which is the whole security model", () => {
     if (!("request" in authorized)) throw new Error("should be allowed");
     expect(authorized.request.replyAll).toBe(false);
   });
+
+  it("keeps blocks on a reply, so a cloud run can post a form in-thread", () => {
+    // Block Kit is content for a destination the orchestrator already chose, so
+    // forwarding it grants no reach the plain-text reply didn't have. Without it
+    // here the field would be silently dropped on every ephemeral run.
+    const blocks = [{ type: "input", block_id: "dest" }];
+    const authorized = authorizeControlCall(call("reply", { message: "hi", blocks }), scope);
+    if (!("request" in authorized)) throw new Error("should be allowed");
+    expect(authorized.request.blocks).toEqual(blocks);
+  });
 });
 
 describe("executing a call against the local control API", () => {

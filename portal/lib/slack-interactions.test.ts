@@ -18,6 +18,7 @@ import {
   verifySlackSignature,
   type SlackInteractionPayload,
 } from "./slack-interactions.ts";
+import { codeChannelRoute } from "./slack-inbound.ts";
 
 const form = (overrides: Partial<SlackInteractionPayload> = {}): SlackInteractionPayload => ({
   type: "block_actions",
@@ -197,6 +198,28 @@ test("the interaction body is form-encoded JSON", () => {
   assert.deepEqual(parseInteractionBody(body.toString()), { type: "block_actions" });
   assert.equal(parseInteractionBody("payload=%7Bnope"), null);
   assert.equal(parseInteractionBody("other=1"), null);
+});
+
+test("a form replied into a thread sends its click back to that same conversation", () => {
+  // What `reply` now does with `blocks`: the form is posted with thread_ts set
+  // to the conversation's thread, so Slack reports that thread on the click and
+  // the response routes to the conversation the form was asking about — rather
+  // than opening a new one, which is what a top-level post does.
+  const inbound = codeChannelRoute("C1", "90.1", undefined, false);
+  const decision = decideInteraction(
+    form({ message: { ...form().message, ts: "100.1", thread_ts: inbound.replyThreadTs } }),
+  );
+  assert.equal(decision.action, "handle");
+  if (decision.action !== "handle") return;
+  assert.equal(decision.threadTs, "90.1");
+  const back = codeChannelRoute(decision.channel, decision.ts, decision.threadTs, false);
+  assert.equal(back.externalId, inbound.externalId);
+
+  // A code channel is one conversation per channel, so it holds there too.
+  assert.equal(
+    codeChannelRoute(decision.channel, decision.ts, decision.threadTs, true).externalId,
+    codeChannelRoute("C1", "90.1", undefined, true).externalId,
+  );
 });
 
 const SECRET = "shh";

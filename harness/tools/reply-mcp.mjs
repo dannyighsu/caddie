@@ -56,7 +56,11 @@ const tools = [
       "Your final text output is used only for logging/tracing, so if you mean to respond, this tool is the only way it reaches them. " +
       "Not every message needs a response. If none is warranted (e.g. a group thread where you weren't really addressed — check the email envelope in your run context), simply end the run without calling this tool. " +
       "Calling it with a blank `message` does nothing — nothing is sent — so it is not a way to signal silence. " +
-      "You may call it more than once to send multiple messages.",
+      "You may call it more than once to send multiple messages. " +
+      "On Slack only, pass `blocks` for a rich layout (header, fields, a divider, context lines) or to send an interactive form, which lands in the conversation you're answering rather than beside it. " +
+      "`message` is still required and becomes the notification fallback text Slack shows in push notifications and anywhere blocks can't render, so write it as a readable plain-text version of the same content. " +
+      "For a form: `input` blocks for the fields, then an `actions` block with a submit button. Inputs in `input` blocks send nothing until the button is clicked, while anything interactive in an `actions` block submits the moment it's used, so a select there is only for a single-question form. " +
+      "Give blocks and elements stable block_id and action_id values. A submit closes the form, so it takes one answer, and the answer comes back to you later as a new turn of this same conversation, starting \"[Slack form response]\", from whoever clicked. Link buttons aren't responses.",
     inputSchema: {
       type: "object",
       properties: {
@@ -71,6 +75,12 @@ const tools = [
             "Defaults to true, so a group thread stays a group thread. This never reaches anyone new — only people already copied on the thread. " +
             "Set false to answer only the person who wrote in (e.g. a deliberately private reply). Ignored on non-email channels.",
         },
+        blocks: {
+          type: "array",
+          items: { type: "object" },
+          description:
+            "Slack threads only: Block Kit blocks for a rich layout or an interactive form, e.g. [{\"type\":\"header\",\"text\":{\"type\":\"plain_text\",\"text\":\"Usage\"}}]. Max 50; each entry needs a \"type\". A JSON string of the array is also accepted. Omit for a plain reply. Ignored on non-Slack channels.",
+        },
       },
       required: ["message"],
     },
@@ -78,7 +88,7 @@ const tools = [
 ];
 
 async function handleReply(args) {
-  const { message, replyAll } = args;
+  const { message, replyAll, blocks } = args;
 
   if (!message) {
     return {
@@ -116,7 +126,7 @@ async function handleReply(args) {
   const res = await fetch(CONTROL_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "reply", replyTarget, message, replyAll }),
+    body: JSON.stringify({ action: "reply", replyTarget, message, replyAll, blocks }),
   });
 
   const result = await res.json();
@@ -129,7 +139,7 @@ async function handleReply(args) {
   }
 
   return {
-    content: [{ type: "text", text: "Reply sent." }],
+    content: [{ type: "text", text: blocks ? "Block Kit reply sent." : "Reply sent." }],
   };
 }
 
