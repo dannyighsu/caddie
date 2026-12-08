@@ -33,8 +33,15 @@ import {
   setCodeChannelStatus,
   slackIdForMember,
   isOriginRefusal,
+  channelState,
 } from "./slack";
-import { createConversation, getConversationByExternalId, appendMessages, getSetting } from "./db";
+import {
+  createConversation,
+  getConversationByExternalId,
+  appendMessages,
+  getSetting,
+  listCodeChannelConversations,
+} from "./db";
 import { getAgentConfig } from "./harness";
 import { handleInboundMessage } from "./messaging";
 import { portalIdentity, type UserId } from "./identity";
@@ -49,6 +56,13 @@ import {
   codeChannelRefusal,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
+import {
+  summarizeSession,
+  sortByIdle,
+  ticketFromChannelName,
+  type SessionRecord,
+  type SessionSummary,
+} from "./session-sweep";
 import { claimLane } from "./lane-gate";
 
 export interface OpenSlackSessionInput {
@@ -397,6 +411,74 @@ async function openCodeChannelSession(opts: {
     ...(ticket && { ticket }),
     invited: invite.ok,
   };
+}
+
+/**
+ * The code-channel sessions that are still open, so the agent can sweep the
+ * finished ones.
+ *
+ * `close_session` is a deliberate call and Slack archives nothing by itself, so
+ * without something that *lists* them there is no way for the agent to notice a
+ * channel it has forgotten — and the channels it forgets are exactly the ones a
+ * PR-driven trigger can never catch, because they produced no PR to fire on.
+ *
+ * This reports facts and decides nothing. Whether a session is finished means
+ * reading its PR and its last few turns, which is the agent's job; what it
+ * cannot do without this is find out which sessions exist. The rules for reading
+ * a conversation row are in ./session-sweep, pure and tested.
+ *
+ * Two cross-checks against Slack, both of which can only narrow the list:
+ *
+ * - **Archived channels are dropped** (unless asked for). A channel somebody
+ *   closed is not an open session, and offering to close it again is noise.
+ * - **A channel Slack says is not a code channel is dropped.** The external-id
+ *   shape is ours; `record_type` is Slack's, and it is the authority on what can
+ *   actually be archived.
+ *
+ * A channel that can't be read at all is **kept**, with `slackUnknown`. A
+ * transient `conversations.info` failure must not make a real stalled session
+ * vanish from the report — that is the failure this exists to prevent.
+ */
+export async function listSlackSessions(input: {
+  minIdleDays?: number;
+  includeArchived?: boolean;
+} = {}): Promise<{
+  success: boolean;
+  error?: string;
+  count?: number;
+  sessions?: (SessionSummary & { slackUnknown?: true; isArchived?: true })[];
+}> {
+  if (!isSlackConfigured()) return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+
+  const now = new Date();
+  const rows = await listCodeChannelConversations();
+  const summaries = rows
+    .map((row) => summarizeSession(row as unknown as SessionRecord, now))
+    .filter((s): s is SessionSummary => s !== null);
+
+  // Filter on idle age before asking Slack about each one: a sweep for the
+  // week-old ones shouldn't spend a `conversations.info` on every session the
+  // install has ever opened.
+  const candidates = sortByIdle(summaries, input.minIdleDays ?? 0);
+
+  const sessions: (SessionSummary & { slackUnknown?: true; isArchived?: true })[] = [];
+  for (const session of candidates) {
+    const state = await channelState(session.channel);
+    if (!state) {
+      sessions.push({ ...session, slackUnknown: true });
+      continue;
+    }
+    if (!state.isCodeChannel) continue;
+    if (state.isArchived && !input.includeArchived) continue;
+    sessions.push({
+      ...session,
+      ...(state.name && { channelName: state.name }),
+      ...(state.name && ticketFromChannelName(state.name) && { ticket: ticketFromChannelName(state.name)! }),
+      ...(state.isArchived && { isArchived: true as const }),
+    });
+  }
+
+  return { success: true, count: sessions.length, sessions };
 }
 
 /**

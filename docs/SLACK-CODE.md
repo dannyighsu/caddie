@@ -84,6 +84,42 @@ It is a deliberate call, not automatic: nothing here observes a PR merging, and
 archiving a channel whose work is still going strands it. The history survives —
 an archived channel can be reopened and the session resumes.
 
+### Finding the ones still open
+
+A deliberate call needs something to prompt it, and the agent has no other way
+to see a channel it has forgotten about. `list_sessions` is that: every
+code-channel conversation that is still open, least recently touched first,
+with the branch its work is on and how many whole days since anything happened
+in it.
+
+| Field | Why the sweep needs it |
+|---|---|
+| `channel` | What `close_session` takes |
+| `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. **`null` is the interesting case**: a session that never put work anywhere is one no PR-driven trigger can ever fire for |
+| `idleDays` | Whole days since `updated_at`, floored — a threshold in days is what a sweep actually asks about |
+| `turns`, `lastActivityAt`, `ticket`, `profile`, `executor` | Context for the report |
+
+It **decides nothing**. Whether a session is finished means reading its PR and
+its last few turns, and writing the closing report; that is the agent's
+judgment, and a threshold is a bad proxy for it. What the agent cannot do
+without this is find out which sessions exist at all.
+
+Two cross-checks against Slack, both of which can only narrow the list: an
+archived channel is dropped (somebody already closed it), and a channel Slack
+says is not a code channel is dropped (`record_type` is the authority on what
+can be archived). A channel that cannot be read at all is **kept**, marked
+`slackUnknown` — a transient `conversations.info` failure must not make a real
+stalled session disappear from the report.
+
+The filter on `minIdleDays` is applied before Slack is asked about each channel,
+so a sweep for week-old sessions doesn't spend a `conversations.info` on every
+session the install has ever opened.
+
+The rules for reading a conversation row are in
+[portal/lib/session-sweep.ts](../portal/lib/session-sweep.ts), pure and tested;
+the listing itself is `listSlackSessions` in
+[portal/lib/sessions.ts](../portal/lib/sessions.ts).
+
 ## How Caddie handles it
 
 | Concern | Regular channel or DM | Code channel |
@@ -265,7 +301,7 @@ Two limits on Slack's side:
 | Slack capability | API | Status |
 |---|---|---|
 | Caddie opening a code channel itself | `agents.conversations.create` | Built — a session whose brief names a ticket. See [Opening one ourselves](#opening-one-ourselves) |
-| Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately. Nothing detects a PR merging, so no channel archives itself |
+| Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately. Nothing detects a PR merging, so no channel archives itself — `list_sessions` is how the agent finds the ones still open |
 | Context bar, including PR status | `setProperties` | Not built |
 | Tabs | `setView` | Not built |
 | `suspended` status (waiting on the person) | `agents.sessions.setStatus` | Not used. Caddie sets only `processing` and `active` |

@@ -52,7 +52,7 @@ import { purgeContent } from "@/lib/purge";
 import type { PurgeReason } from "@/lib/db";
 import { rebuildIndex, ragEnabled } from "@/lib/workspace-index";
 import { getTeamRoster } from "@/lib/team";
-import { openSlackSession, closeSlackSession } from "@/lib/sessions";
+import { openSlackSession, closeSlackSession, listSlackSessions } from "@/lib/sessions";
 
 interface ControlRequest {
   action:
@@ -66,6 +66,7 @@ interface ControlRequest {
     | "list_slack_channels"
     | "open_session"
     | "close_session"
+    | "list_sessions"
     | "purge"
     | "rag_rebuild";
 
@@ -172,6 +173,15 @@ interface ControlRequest {
    */
   summary?: string;
 
+  // --- list_sessions fields ---
+  /**
+   * Report only sessions nothing has touched for at least this many whole days.
+   * Defaults to 0 (every open session). `includeArchived` (below) is shared with
+   * list_slack_channels and off by default here too: an archived code channel is
+   * a session somebody already closed.
+   */
+  minIdleDays?: number;
+
   // --- scheduling ---
   scheduledFor?: string;    // ISO timestamp for one-shot deferred execution
   cron?: string;            // Cron expression for recurring jobs
@@ -267,6 +277,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executeOpenSession(req, portalOwner);
     case "close_session":
       return executeCloseSession(req);
+    case "list_sessions":
+      return executeListSessions(req);
     case "purge":
       return executePurge(req);
     case "rag_rebuild":
@@ -529,6 +541,14 @@ async function executeOpenSession(
  * merged PR isn't observed here, and archiving a channel whose work isn't
  * actually finished is the kind of tidy-up that loses a thread of work.
  */
+async function executeListSessions(req: ControlRequest): Promise<Record<string, unknown>> {
+  const result = await listSlackSessions({
+    ...(req.minIdleDays !== undefined && { minIdleDays: req.minIdleDays }),
+    ...(req.includeArchived !== undefined && { includeArchived: req.includeArchived }),
+  });
+  return result as unknown as Record<string, unknown>;
+}
+
 async function executeCloseSession(req: ControlRequest): Promise<Record<string, unknown>> {
   if (!req.slackChannel) {
     return { success: false, error: "A Slack channel id is required: it is the session's channel." };

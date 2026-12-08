@@ -191,6 +191,31 @@ const tools = [
     },
   },
   {
+    name: "list_sessions",
+    description:
+      "List the CODING SESSIONS whose Slack Code channels are still open — the sessions you have opened and not closed. " +
+      "Slack never archives a code channel itself and `close_session` is a deliberate call, so finished sessions sit in everyone's sidebar until something notices them; this is how you find out which ones exist. " +
+      "Each result has: channel (what close_session takes), channelName, ticket, conversationId, title, profile, executor, branch, turns, createdAt, lastActivityAt and idleDays. " +
+      "`branch` is the one to read first: a session with a branch has work you can look up a PR for (`gh pr list --head <branch>`); `branch: null` means the session never put work anywhere, which is the case nothing else will ever catch. " +
+      "This decides nothing — whether a session is finished means reading its PR and its last turns, and that is yours to judge. A session whose channel could not be read is still listed, marked `slackUnknown`, so a transient Slack failure never hides a stalled session. " +
+      "Only code channels appear: a session opened in a thread has no channel to archive.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        minIdleDays: {
+          type: "number",
+          description:
+            "Only report sessions nothing has touched for at least this many whole days. Defaults to 0 (every open session). Use e.g. 7 for a sweep of stalled ones.",
+        },
+        includeArchived: {
+          type: "boolean",
+          description:
+            "Include channels that are already archived. Defaults to false — an archived code channel is a session somebody already closed.",
+        },
+      },
+    },
+  },
+  {
     name: "schedule_reminder",
     description:
       "Schedule a one-shot notification (reminder) to be sent at a specific time. " +
@@ -794,11 +819,50 @@ async function handleCloseSession(args) {
   };
 }
 
+/** List the still-open code-channel sessions, for a sweep of the finished ones. */
+async function handleListSessions(args) {
+  const result = await callControl({
+    action: "list_sessions",
+    ...(args.minIdleDays !== undefined && { minIdleDays: args.minIdleDays }),
+    ...(args.includeArchived !== undefined && { includeArchived: args.includeArchived }),
+  });
+  if (!result.success) {
+    return {
+      content: [{ type: "text", text: `Could not list sessions: ${result.error ?? "unknown error"}` }],
+      isError: true,
+    };
+  }
+  const sessions = result.sessions ?? [];
+  if (sessions.length === 0) {
+    // Said plainly: an empty sweep is a clean sidebar, not a lookup that failed.
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            args.minIdleDays
+              ? `No open code-channel sessions idle for ${args.minIdleDays}+ day(s). Nothing to sweep.`
+              : "No open code-channel sessions. Nothing to sweep.",
+        },
+      ],
+    };
+  }
+  return {
+    content: [
+      {
+        type: "text",
+        text: `${sessions.length} open session(s), most idle first:\n${JSON.stringify(sessions, null, 2)}`,
+      },
+    ],
+  };
+}
+
 const handlers = {
   post_to_slack: handlePostToSlack,
   list_slack_channels: handleListSlackChannels,
   open_session: handleOpenSession,
   close_session: handleCloseSession,
+  list_sessions: handleListSessions,
   schedule_reminder: handleScheduleReminder,
   schedule_recurring: handleScheduleRecurring,
   schedule_oneshot_run: handleScheduleOneshotRun,
