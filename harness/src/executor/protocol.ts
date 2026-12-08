@@ -22,7 +22,8 @@
  *
  * Three things travel, not one. The run itself (`input`), the environment it
  * may have (`env`), and the state the container cannot reconstruct: the session
- * transcript, and — for a coding session — the branch its work is on. The last
+ * transcript, the inbound files the prompt names, and — for a coding session —
+ * the branch its work is on. The last
  * two are a **round trip**. They go out on every turn and come home in the
  * result, because the container is the thing that changes them and the
  * orchestrator is the only thing that keeps them. See `SerializedAgentInput`
@@ -39,6 +40,7 @@
 
 import type { AgentInput, AgentResult } from "../agent/types.js";
 import type { SessionTranscript } from "./transcript.js";
+import type { WireAttachment } from "./attachments.js";
 
 /**
  * `AgentInput` over the wire. `now` is a `Date` in process and an ISO string in
@@ -80,6 +82,14 @@ export interface RunRequest {
    * nothing to resume from. See ./transcript.ts.
    */
   transcript?: SessionTranscript;
+  /**
+   * The inbound files this turn's prompt names, with their bytes. Carried for
+   * the same reason the transcript is: they were downloaded on the
+   * orchestrator and the container has no way to reach them. The runner writes
+   * them into its own workspace and repoints the prompt at them. See
+   * ./attachments.ts.
+   */
+  attachments?: WireAttachment[];
 }
 
 /** The response body of `POST /run`. */

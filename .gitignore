@@ -145,3 +145,13 @@ artifacts/.wrangler/
 
 # Claude Code's worktrees, created inside the repo by its EnterWorktree tool.
 .claude/worktrees/
+
+# What the launcher mounts into the run's *workspace*, which for a cloud coding
+# session on this repo is the clone itself: the assembled skill links, the
+# settings it writes, and the agent's seeded config. All of it belongs to the
+# container, not the repo — and without this every cloud session's WIP commit
+# carries a copy. The shared skills live in harness/skills/core/.
+/.claude/settings.json
+/.claude/skills/
+/.claude/skills-src
+/config/

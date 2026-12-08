@@ -53,6 +53,7 @@ export type {
   TrustTier,
   Grant,
   RunIdentity,
+  InboundAttachment,
 } from "./agent/types.js";
 export { DEFAULT_GRANT } from "./agent/types.js";
 export type { RuntimeFactory } from "./runtime/types.js";
@@ -93,6 +94,7 @@ export {
   type PlacementResult,
   type PlacementQuery,
   type UnmetRequirement,
+  type UnproxyableCapability,
 } from "./executor/placement.js";
 export {
   loadSecretPolicy,
@@ -131,6 +133,19 @@ export {
   projectDirFor,
   type SessionTranscript,
 } from "./executor/transcript.js";
+// This turn's inbound files, carried to a container that cannot see the disk
+// they were downloaded to.
+export {
+  collectAttachments,
+  materializeAttachments,
+  describeMissingAttachments,
+  rewriteAttachmentPaths,
+  placementFor,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_BYTES,
+  type WireAttachment,
+  type MaterializedAttachments,
+} from "./executor/attachments.js";
 export {
   serializeInput,
   reviveInput,
@@ -156,6 +171,31 @@ export {
   type BrokerScope,
   type ControlBroker,
 } from "./executor/control-broker.js";
+
+// The MCP proxy: how a cloud run reaches the MCP servers mounted on the
+// orchestrator, gated by a per-profile declaration that defaults to none.
+// See MAT-170.
+export {
+  createMcpProxyHost,
+  executeProxyCall,
+  resolveProxyCapabilities,
+  withProxyStub,
+  isMcpProxyAction,
+  isProxyableName,
+  proxiedToolName,
+  splitProxiedToolName,
+  MCP_PROXY_ACTIONS,
+  MCP_PROXY_CAPABILITY,
+  PROXY_NAME_SEPARATOR,
+  UNAVAILABLE_TOOL,
+  type McpProxyAction,
+  type McpProxyHost,
+  type McpProxyHostConfig,
+  type McpProxySession,
+  type ProxiedTool,
+  type ProxyClient,
+  type ProxyClientFactory,
+} from "./executor/mcp-proxy.js";
 
 // Permission policy (single source of truth: harness/permissions.json)
 export {

@@ -10,6 +10,15 @@
  *
  * So this reads the real `harness/capabilities/`: a hosted server is declared
  * as one, and no declaration reintroduces a proxy.
+ *
+ * "A proxy" here means a *package fetched to stand between the runtime and a
+ * remote endpoint* — `mcp-remote`, `supergateway`, the `mcp-proxy` npm shim.
+ * It does not mean every local server whose name contains "proxy": MAT-170's
+ * `mcp-proxy` capability is this repo's own stub, which negotiates no OAuth and
+ * fronts no remote endpoint — it forwards `tools/list` and `tools/call` to the
+ * orchestrator over the run's existing poll. So the check is scoped to tokens
+ * that name a package, and in-repo tool paths (`${HARNESS_ROOT}/tools/…`) are
+ * not packages.
  */
 
 import { describe, expect, it } from "vitest";
@@ -43,9 +52,11 @@ describe("shipped capability transports", () => {
   it("mounts no capability through a remote-MCP proxy process", async () => {
     const proxied = (await declarations())
       .filter((d) =>
-        [d.server?.command ?? "", ...(d.server?.args ?? [])].some((a) =>
-          /mcp-remote|supergateway|mcp-proxy/.test(a)
-        )
+        [d.server?.command ?? "", ...(d.server?.args ?? [])]
+          // An in-repo script is this repo's own code, not a package standing
+          // in front of a remote endpoint.
+          .filter((a) => !a.startsWith("${HARNESS_ROOT}/"))
+          .some((a) => /mcp-remote|supergateway|mcp-proxy/.test(a))
       )
       .map((d) => d.name);
     expect(proxied).toEqual([]);

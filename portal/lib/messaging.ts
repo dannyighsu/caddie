@@ -21,7 +21,7 @@ import {
 } from "./db";
 import { branchForTurn, branchAfterRun } from "./session-branch";
 import { currentTimePST } from "./helpers";
-import { assembleInboundPrompt, type Attachment } from "./inbound-prompt";
+import { assembleInboundPrompt, promptAttachments, type Attachment } from "./inbound-prompt";
 import {
   toTrustTier,
   toRunIdentity,
@@ -341,6 +341,14 @@ export async function handleInboundMessage(
       branch: branchForTurn(conversation),
       identity: toRunIdentity(identity),
       prompt: fullPrompt,
+      // The files the prompt names, as records. On this machine the paths in
+      // the prompt are the files; for a conversation pinned to the ephemeral
+      // executor they are paths on a disk the container can't see, so the
+      // dispatcher carries the bytes out and repoints the prompt. Same list the
+      // prompt rendered, so the two can't disagree — see `promptAttachments`.
+      attachments: promptAttachments({ messages: conversation.messages, text, attachments }).map(
+        (a) => ({ fileName: a.fileName, mimeType: a.mimeType, path: a.filePath })
+      ),
       context: {
         currentTime: currentTimePST(),
         ...context,

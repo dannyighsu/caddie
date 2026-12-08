@@ -15,7 +15,9 @@
  *      their values) reach the run context, and in `process.env`, which is
  *      where capability `${VAR}` references resolve from.
  *   2. Restore the session transcript, so `claude --resume <sessionId>` finds
- *      the conversation the orchestrator is continuing.
+ *      the conversation the orchestrator is continuing, and write this turn's
+ *      inbound attachments into the workspace, repointing the prompt at them —
+ *      it names them by a path on the orchestrator's disk.
  *   3. Give git a credential, so pushing to the session's branch is possible
  *      at all.
  *   4. Launch.
@@ -51,6 +53,11 @@ import {
   type RunRequest,
   type RunStatus,
 } from "./protocol.js";
+import {
+  describeMissingAttachments,
+  materializeAttachments,
+  rewriteAttachmentPaths,
+} from "./attachments.js";
 import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
@@ -199,7 +206,7 @@ export function createRunner(config: RunnerConfig) {
 
   /** Execute one run to completion. Never throws: a crash is a failed result. */
   async function execute(runId: string, request: RunRequest): Promise<void> {
-    const input = reviveInput(request.input);
+    let input = reviveInput(request.input);
     let result: AgentResult;
     try {
       await materializeEnv(request.env, agentDir);
@@ -216,6 +223,37 @@ export function createRunner(config: RunnerConfig) {
       // The turn that *clones* does it itself (`cloud-coding-session`), because
       // the clone happens after this point; this covers every turn after it.
       await writeSeededGitExclude(workspace);
+      // The inbound files this turn's prompt names: written here, and the
+      // prompt repointed at them. The paths in it are the orchestrator's,
+      // which is a disk this process cannot see — see ./attachments.ts.
+      if (request.attachments?.length) {
+        const { paths, missing } = await materializeAttachments(
+          request.attachments,
+          workspace
+        );
+        const note = describeMissingAttachments(missing);
+        input = {
+          ...input,
+          prompt:
+            rewriteAttachmentPaths(input.prompt, paths) +
+            (note ? `\n\n---\n\n${note}` : ""),
+          ...(input.attachments
+            ? {
+                attachments: input.attachments.map((a) => ({
+                  ...a,
+                  path: paths.get(a.path) ?? a.path,
+                })),
+              }
+            : {}),
+        };
+        console.log(
+          `[Runner] Materialized ${paths.size}/${request.attachments.length} ` +
+            `attachment(s) for run ${runId}` +
+            (missing.length > 0
+              ? `; absent: ${missing.map((m) => m.fileName).join(", ")}`
+              : "")
+        );
+      }
       if (request.transcript) {
         const path = await restoreSession(request.transcript, { workspace, home });
         console.log(`[Runner] Restored session ${request.transcript.sessionId} to ${path}`);

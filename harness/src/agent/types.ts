@@ -127,6 +127,32 @@ export interface AgentProfile {
   /** Capability names to remove from the agent's base set. Applied before adds. */
   removeCapabilities?: string[];
   /**
+   * MCP servers this profile's runs may reach **on the orchestrator**, by
+   * capability name, when they execute in a container.
+   *
+   * The container mounts one stub server that forwards `tools/list` and
+   * `tools/call` home over the run's own poll; the orchestrator executes each
+   * call against its own mounted servers and returns the result. So a cloud run
+   * gets the real Linear tools, backed by a token that never leaves the
+   * machine — which is the point, because Linear's OAuth scopes are too coarse
+   * to mint a narrow one.
+   *
+   * **The default is none, and that is the load-bearing property.** A generic
+   * proxy would put `purge`, Gmail and the calendar in reach of a container
+   * running freshly cloned repository code. So the mechanism is generic and the
+   * grant is not: it is this list, reviewable in `agent.json` beside the
+   * profile's other choices, and a profile that says nothing proxies nothing.
+   *
+   * Not every capability can be named here. The ones that post to the control
+   * API are refused at placement even when declared — they already have a
+   * channel with its own short allowlist, and a second wider one would make it
+   * decorative. So is anything that isn't an MCP server, and anything this
+   * profile also mounts directly. A declaration that cannot be honoured
+   * *refuses the run with a reason* rather than leaving the capability silently
+   * absent. See ../executor/mcp-proxy.ts and docs/EXECUTORS.md.
+   */
+  proxyCapabilities?: string[];
+  /**
    * Skill directory names this profile may use. Omit to mount every skill the
    * agent has (the default). When set, only these are visible to the run.
    */
@@ -275,6 +301,34 @@ export interface AgentInput {
    * `currentTime` header.
    */
   now?: Date;
+  /**
+   * The files this run's prompt refers to, as records rather than as the
+   * sentences naming them.
+   *
+   * The prompt already tells the agent where each attachment is (see
+   * `portal/lib/inbound-prompt.ts`), and on the orchestrator that is the whole
+   * story. It isn't when the run lands in a container: that path is on another
+   * machine's disk. So the caller states the files alongside the prompt, and
+   * the ephemeral dispatcher carries their bytes with the run and rewrites the
+   * paths to where they are in the container — see
+   * ../executor/attachments.ts. Supply only what the prompt references;
+   * a thread's whole history of uploads is not this turn's attachments.
+   *
+   * Ignored by a `persistent` run, which is already looking at the right disk.
+   */
+  attachments?: InboundAttachment[];
+}
+
+/**
+ * A file that arrived with an inbound message, already downloaded by the
+ * channel that received it. `path` is absolute on the machine that downloaded
+ * it, which is what makes it something the dispatcher has to translate rather
+ * than something a container can use.
+ */
+export interface InboundAttachment {
+  fileName: string;
+  mimeType: string;
+  path: string;
 }
 
 /**

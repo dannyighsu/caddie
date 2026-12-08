@@ -8,6 +8,8 @@ import { createRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
 import { projectDirFor, transcriptPath } from "./transcript.js";
 import { serializeInput } from "./protocol.js";
+import type { ControlCall, ControlResult } from "./protocol.js";
+import type { McpProxyHost } from "./mcp-proxy.js";
 import type { RunRequest, RunStatus } from "./protocol.js";
 import type { AgentInput, AgentResult } from "../agent/types.js";
 
@@ -558,6 +560,101 @@ describe("dispatcher and runner together", () => {
 });
 
 /**
+ * Inbound attachments, end to end. A person attaches a screenshot; the file is
+ * downloaded on the orchestrator and the prompt names it there. The claim is
+ * that a run in a container can open it — which takes the bytes travelling with
+ * the run and the prompt being repointed. See ./attachments.ts.
+ */
+describe("this turn's attachments reaching the container", () => {
+  /** An attachment where a channel's downloader puts it, on the orchestrator. */
+  async function inbound(name: string, bytes: string): Promise<string> {
+    const dir = resolve(home, "runs", "2026-12", "7_monday", "artifacts", "slack-C1");
+    await mkdir(dir, { recursive: true });
+    const path = resolve(dir, name);
+    await writeFile(path, bytes);
+    return path;
+  }
+
+  /** A dispatcher whose workspace is a real directory, so files can be read. */
+  function hostDispatcher(fetchImpl: typeof fetch) {
+    return createRemoteDispatcher({
+      endpoint: "https://runner.test/",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
+      workspace: home,
+      home,
+      pollIntervalMs: 0,
+      fetchImpl,
+      sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+    });
+  }
+
+  it("sends the bytes of the files the prompt names", async () => {
+    const path = await inbound("shot.png", "png-bytes");
+    const svc = service(() => ({ status: "done", result: okResult }));
+
+    await hostDispatcher(svc.fetchImpl).launch({
+      ...input,
+      prompt: `Attached image: shot.png — saved to ${path}`,
+      attachments: [{ fileName: "shot.png", mimeType: "image/png", path }],
+    });
+
+    const sent = svc.sent[0].attachments!;
+    expect(sent).toHaveLength(1);
+    expect(Buffer.from(sent[0].content!, "base64").toString()).toBe("png-bytes");
+    // Placed where the orchestrator has it, relative to the workspace root —
+    // which keeps it under `runs/`, out of a coding session's checkout.
+    expect(sent[0].relPath).toBe("runs/2026-12/7_monday/artifacts/slack-C1/shot.png");
+  });
+
+  it("sends nothing for a turn with no attachments", async () => {
+    const svc = service(() => ({ status: "done", result: okResult }));
+    await hostDispatcher(svc.fetchImpl).launch(input);
+    expect(svc.sent[0].attachments).toBeUndefined();
+  });
+
+  it("hands the run a path it can actually read", async () => {
+    // The whole point, through a real runner: the prompt that arrives inside
+    // the container names a file that is there.
+    const path = await inbound("shot.png", "png-bytes");
+    const launched: AgentInput[] = [];
+    const runner = createRunner({
+      agentDir: resolve(home, "container-agent"),
+      workspace: CONTAINER,
+      home,
+      launcher: {
+        async launch(received: AgentInput): Promise<AgentResult> {
+          launched.push(received);
+          return okResult;
+        },
+      },
+    });
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const path_ = new URL(String(url)).pathname;
+      if (path_ === "/run" && init?.method === "POST") {
+        const runId = runner.start(JSON.parse(String(init.body)) as RunRequest);
+        return new Response(JSON.stringify({ runId }), { status: 200 });
+      }
+      const status = runner.status(path_.slice("/run/".length));
+      return status
+        ? new Response(JSON.stringify(status), { status: 200 })
+        : new Response("gone", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    await hostDispatcher(fetchImpl).launch({
+      ...input,
+      prompt: `Attached image: shot.png — saved to ${path} (read this file to view the image)`,
+      attachments: [{ fileName: "shot.png", mimeType: "image/png", path }],
+    });
+
+    const named = /saved to (\S+) \(read/.exec(launched[0].prompt)![1];
+    expect(named).not.toBe(path);
+    expect(await readFile(named, "utf-8")).toBe("png-bytes");
+  });
+});
+
+/**
  * The branch round trip, end to end: a real dispatcher, a real runner, a real
  * git remote, and two turns of one conversation. Nothing here mocks git,
  * because the claim being tested is that the second turn can recover work it
@@ -835,5 +932,183 @@ describe("brokering the control API over the poll", () => {
     const result = await dispatcher(fetchImpl).launch(inboundInput);
     expect(result.success).toBe(true);
     expect(svc.controlPosts).toHaveLength(1);
+  });
+});
+
+describe("proxying MCP servers over the same poll", () => {
+  /**
+   * The seam, end to end: a container queues an MCP call, this poll collects
+   * it, and it is resolved against the orchestrator's own servers instead of
+   * the control API. What is faked is the container and the MCP server; the
+   * routing between them is real.
+   */
+  function proxyService(pending: ControlCall[]) {
+    const returned: ControlResult[] = [];
+    const controlPosts: unknown[] = [];
+    let handedOver = false;
+
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.startsWith("http://localhost:3000")) {
+        controlPosts.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      const path = target.replace("https://runner.test", "");
+      if (path === "/run" && init?.method === "POST") {
+        return new Response(JSON.stringify({ runId: "run-1" }), { status: 200 });
+      }
+      if (path.endsWith("/control-results") && init?.method === "POST") {
+        returned.push(...(JSON.parse(String(init.body)).results ?? []));
+        return new Response(JSON.stringify({ settled: 1 }), { status: 200 });
+      }
+      if (path.startsWith("/run/")) {
+        if (!handedOver) {
+          handedOver = true;
+          return new Response(JSON.stringify({ status: "running", pending }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ status: "done", result: okResult }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    return { returned, controlPosts, fetchImpl };
+  }
+
+  /** A proxy host whose grant the test chooses and whose session it can watch. */
+  function proxyHost(granted: string[]) {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    let opened = 0;
+    let closed = 0;
+    const host: McpProxyHost = {
+      grantedFor: async () => granted,
+      open: () => {
+        opened += 1;
+        return {
+          listTools: async () => [{ name: "linear__create_issue" }],
+          callTool: async (tool, args) => {
+            calls.push({ tool, args });
+            return { content: [{ type: "text", text: "created MAT-999" }] };
+          },
+          close: async () => {
+            closed += 1;
+          },
+        };
+      },
+    };
+    return {
+      host,
+      calls,
+      get opened() {
+        return opened;
+      },
+      get closed() {
+        return closed;
+      },
+    };
+  }
+
+  function proxyDispatcher(fetchImpl: typeof fetch, mcpProxy?: McpProxyHost) {
+    return createRemoteDispatcher({
+      endpoint: "https://runner.test/",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
+      workspace: ORCHESTRATOR,
+      home,
+      pollIntervalMs: 0,
+      fetchImpl,
+      sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+      ...(mcpProxy ? { mcpProxy } : {}),
+    });
+  }
+
+  it("resolves a proxied call against the orchestrator's own servers", async () => {
+    const proxy = proxyHost(["linear"]);
+    const svc = proxyService([
+      {
+        callId: "call-1",
+        action: "mcp_call_tool",
+        payload: { tool: "linear__create_issue", arguments: { title: "a bug" } },
+      },
+    ]);
+
+    const result = await proxyDispatcher(svc.fetchImpl, proxy.host).launch(input);
+
+    expect(result.success).toBe(true);
+    expect(proxy.calls).toEqual([
+      { tool: "linear__create_issue", args: { title: "a bug" } },
+    ]);
+    // Never the control API: a proxied call is not a control action.
+    expect(svc.controlPosts).toEqual([]);
+    // And the server's own result went back, so the tool unblocks.
+    expect(svc.returned[0]).toMatchObject({
+      callId: "call-1",
+      status: 200,
+      body: { content: [{ text: "created MAT-999" }] },
+    });
+  });
+
+  it("answers tools/list from the same channel", async () => {
+    const proxy = proxyHost(["linear"]);
+    const svc = proxyService([{ callId: "call-1", action: "mcp_list_tools", payload: {} }]);
+
+    await proxyDispatcher(svc.fetchImpl, proxy.host).launch(input);
+
+    expect(svc.returned[0]).toMatchObject({
+      status: 200,
+      body: { tools: [{ name: "linear__create_issue" }] },
+    });
+  });
+
+  it("refuses a proxied call when the profile granted nothing", async () => {
+    // Default deny, where it has to hold: the dispatcher is wired, the
+    // container asked, and the profile said nothing.
+    const proxy = proxyHost([]);
+    const svc = proxyService([
+      { callId: "call-1", action: "mcp_call_tool", payload: { tool: "linear__create_issue" } },
+    ]);
+
+    await proxyDispatcher(svc.fetchImpl, proxy.host).launch(input);
+
+    expect(proxy.opened).toBe(0);
+    expect(svc.returned[0].status).toBe(403);
+  });
+
+  it("refuses a proxied call on an install with no proxy wired at all", async () => {
+    const svc = proxyService([
+      { callId: "call-1", action: "mcp_list_tools", payload: {} },
+    ]);
+    await proxyDispatcher(svc.fetchImpl).launch(input);
+    expect(svc.returned[0].status).toBe(403);
+  });
+
+  it("closes the proxy when the run ends, so nothing is left running here", async () => {
+    // The servers are child processes on the orchestrator. A cloud turn that
+    // leaked one would leak one per turn.
+    const proxy = proxyHost(["linear"]);
+    const svc = proxyService([]);
+    await proxyDispatcher(svc.fetchImpl, proxy.host).launch(input);
+    expect(proxy.opened).toBe(1);
+    expect(proxy.closed).toBe(1);
+  });
+
+  it("keeps control actions on the control API while proxying is on", async () => {
+    // One queue, two destinations. A `reply` queued alongside a proxied call
+    // still goes through the broker's allowlist.
+    const proxy = proxyHost(["linear"]);
+    const svc = proxyService([
+      { callId: "call-1", action: "mcp_list_tools", payload: {} },
+      { callId: "call-2", action: "reply", payload: { message: "working on it" } },
+    ]);
+
+    await proxyDispatcher(svc.fetchImpl, proxy.host).launch({
+      ...input,
+      additionalEnv: { CADDIE_REPLY_TARGET: JSON.stringify({ channel: "C1" }) },
+    });
+
+    expect(svc.controlPosts).toEqual([
+      { action: "reply", message: "working on it", replyTarget: { channel: "C1" } },
+    ]);
+    expect(svc.returned.map((r) => r.callId)).toEqual(["call-1", "call-2"]);
   });
 });

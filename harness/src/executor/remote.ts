@@ -14,18 +14,23 @@
  * 2. **It brings the conversation with it.** `input.sessionId` means the agent
  *    expects to continue a conversation whose transcript is on this disk and
  *    not in the container. It travels in the request. See ./transcript.ts.
- * 3. **It brings the results home.** The finished run's transcript is written
+ * 3. **It brings this turn's attachments.** A message's files are on this
+ *    machine's disk and the prompt names them by absolute path. The bytes go
+ *    out with the run and the runner repoints the prompt, so a screenshot
+ *    someone dropped in a thread is readable in the container too. See
+ *    ./attachments.ts.
+ * 4. **It brings the results home.** The finished run's transcript is written
  *    back into the orchestrator's `~/.claude/projects`, which is what makes a
  *    cloud run visible to `introspect`, to the portal's transcript view, and to
  *    the next turn of the same conversation.
- * 4. **The state the container can't keep travels both ways.** `input.branch`
+ * 5. **The state the container can't keep travels both ways.** `input.branch`
  *    goes out, telling the turn which branch its work is on; `result.branch`
  *    comes back, read off the work tree by the runner. The caller persists it
  *    on the conversation, so recovering a session whose disk is gone doesn't
  *    depend on the agent recalling a branch name. See ./protocol.ts and
  *    MAT-164.
  *
- * 5. **It brokers the control API.** A container cannot reach `/api/control`,
+ * 6. **It brokers the control API.** A container cannot reach `/api/control`,
  *    and that API must not become reachable — it is unauthenticated and its
  *    actions include `run`, `schedule` and `purge`. So the poll carries the
  *    control channel: the run queues a `reply` or an `email_team` inside the
@@ -33,6 +38,14 @@
  *    executes it locally, and posts the answer back. The destination of a
  *    `reply` is supplied *here*, from the orchestrator's own record, and never
  *    travels into the container. See ./control-broker.ts and MAT-161.
+ *
+ * 7. **It proxies this machine's MCP servers.** The same poll carries a second
+ *    kind of call: `tools/list` and `tools/call` from the container's stub
+ *    server, resolved against the capability declarations *here* and executed
+ *    with the install's own credentials. Which servers a run may reach is its
+ *    profile's `proxyCapabilities` declaration, which defaults to none — so
+ *    this does nothing at all unless a profile asked for it. See ./mcp-proxy.ts
+ *    and MAT-170.
  *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
@@ -52,6 +65,13 @@ import {
   type RunStatus,
 } from "./protocol.js";
 import { executeControlCall, type BrokerScope } from "./control-broker.js";
+import {
+  executeProxyCall,
+  isMcpProxyAction,
+  type McpProxyHost,
+  type McpProxySession,
+} from "./mcp-proxy.js";
+import { collectAttachments } from "./attachments.js";
 import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 
@@ -101,6 +121,14 @@ export interface RemoteDispatcherConfig {
    * need for a broker. Defaults to the portal on this machine.
    */
   controlUrl?: string;
+  /**
+   * The orchestrator's own MCP servers, for runs whose profile declares it may
+   * proxy some of them (MAT-170). Omit on an install that proxies nothing, and
+   * every proxied call a container makes is refused — which is also what
+   * happens when it is present and the profile declares nothing. Default deny
+   * does not depend on this being wired. See ./mcp-proxy.ts.
+   */
+  mcpProxy?: McpProxyHost;
   /** The orchestrator's workspace, where transcripts are read and written. */
   workspace: string;
   /** Home directory holding `.claude/projects`. Defaults to the real one. */
@@ -221,6 +249,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     secrets,
     policy,
     perRunEnv,
+    mcpProxy,
     controlUrl = `${process.env.PORTAL_URL ?? "http://localhost:3000"}/api/control`,
     workspace,
     home,
@@ -313,6 +342,40 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
   }
 
   /**
+   * What this run may proxy, and the live session it proxies through.
+   *
+   * `granted` travels alongside `session` rather than being read off it,
+   * because the empty case has to be representable without a session existing:
+   * a run that proxies nothing gets `{ granted: [], session: null }`, and every
+   * proxied call it makes is refused.
+   */
+  interface ProxyGrant {
+    granted: string[];
+    session: McpProxySession | null;
+  }
+
+  const NO_PROXY: ProxyGrant = { granted: [], session: null };
+
+  /**
+   * Open the proxy for this run, or don't.
+   *
+   * Nothing is started for a profile that declares nothing — no client, no
+   * subprocess, no cost. The servers themselves connect lazily inside the
+   * session, on the first `tools/list`, which is what the stub asks for at
+   * container start.
+   */
+  async function openProxy(input: AgentInput): Promise<ProxyGrant> {
+    if (!mcpProxy) return NO_PROXY;
+    const granted = await mcpProxy.grantedFor(input);
+    if (granted.length === 0) return NO_PROXY;
+    console.log(
+      `[RemoteExecutor] Profile "${input.profile ?? "(base)"}" may proxy MCP ` +
+        `servers: ${granted.join(", ")}`
+    );
+    return { granted, session: mcpProxy.open(granted) };
+  }
+
+  /**
    * Execute the control calls one poll collected, and post the answers back.
    *
    * Sequentially, in the order the container queued them: two `reply` calls
@@ -328,7 +391,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     runId: string,
     lane: string,
     pending: ControlCall[],
-    scope: BrokerScope
+    scope: BrokerScope,
+    proxy: ProxyGrant
   ): Promise<void> {
     const results: ControlResult[] = [];
     for (const pendingCall of pending) {
@@ -336,8 +400,16 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
         `[RemoteExecutor] Brokering "${pendingCall.action}" for run ${runId} ` +
           `(call ${pendingCall.callId})`
       );
+      // Two destinations on one queue. A control action goes to the local
+      // control API through the broker's allowlist; an MCP proxy action never
+      // touches that API at all and is resolved against this machine's own
+      // mounted servers instead. The split is on the action name because the
+      // two authorize against different things — a verb allowlist, and a
+      // per-profile capability grant. See ./mcp-proxy.ts.
       results.push(
-        await executeControlCall(pendingCall, scope, { controlUrl, fetchImpl })
+        isMcpProxyAction(pendingCall.action)
+          ? await executeProxyCall(pendingCall, proxy.session, proxy.granted)
+          : await executeControlCall(pendingCall, scope, { controlUrl, fetchImpl })
       );
     }
     try {
@@ -385,9 +457,29 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     // code.
     const { scope, input: dispatchInput } = withheldReplyTarget(input);
 
+    // The files this turn's prompt names travel with it. They were downloaded
+    // on this machine and the prompt points at them here, which is a path the
+    // container doesn't have — so the bytes go out and the runner repoints the
+    // prompt at its own copy. See ./attachments.ts.
+    const attachments = await collectAttachments(input.attachments ?? [], workspace);
+    if (attachments.length > 0) {
+      const carried = attachments.filter((a) => a.content !== undefined).length;
+      console.log(
+        `[RemoteExecutor] Sending ${carried}/${attachments.length} attachment(s) ` +
+          `to the container` +
+          (carried < attachments.length
+            ? `; withheld: ${attachments
+                .filter((a) => a.content === undefined)
+                .map((a) => `${a.fileName} (${a.unavailable})`)
+                .join(", ")}`
+            : "")
+      );
+    }
+
     const request: RunRequest = {
       input: serializeInput(dispatchInput),
       env,
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(input.sessionId
         ? {
             transcript:
@@ -439,6 +531,33 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     console.log(
       `[RemoteExecutor] Run ${runId} started on the ephemeral executor (lane "${lane}")`
     );
+
+    // Opened for the life of the run and closed in `finally`, because the
+    // servers it holds are this machine's: a stdio capability is a child
+    // process and a hosted one an open HTTP session, and a run that ends
+    // without closing them leaks one of each per cloud turn.
+    const proxy = await openProxy(input);
+    try {
+      return await poll(input, runId, lane, scope, proxy);
+    } finally {
+      await proxy.session?.close().catch((err) => {
+        console.warn(
+          `[RemoteExecutor] Couldn't close the MCP proxy for run ${runId}: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+      });
+    }
+  }
+
+  /** Poll one started run to completion. The body of `launch` after dispatch. */
+  async function poll(
+    input: AgentInput,
+    runId: string,
+    lane: string,
+    scope: BrokerScope,
+    proxy: ProxyGrant
+  ): Promise<AgentResult> {
     const deadline = Date.now() + runCeilingMs;
     while (Date.now() < deadline) {
       await sleep(pollIntervalMs);
@@ -469,7 +588,9 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
 
       // Before the done check: a run can queue a call and then finish, and the
       // tool waiting on it should get an answer either way.
-      if (status.pending?.length) await brokerCalls(runId, lane, status.pending, scope);
+      if (status.pending?.length) {
+        await brokerCalls(runId, lane, status.pending, scope, proxy);
+      }
 
       if (status.status !== "done") continue;
 

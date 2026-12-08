@@ -7,7 +7,7 @@ capabilities declare they need.
 | Executor | What it is | What it has | Used by |
 |---|---|---|---|
 | `persistent` (default) | the orchestrator machine | disk that survives between runs, a stable egress IP, the long-lived browser profile, the host's own Chrome, the install's secrets | every run that doesn't say otherwise |
-| `ephemeral` | a fresh cloud container per run | a checkout, a model, headless browser at most; nothing survives the run | a profile that names it |
+| `ephemeral` | a fresh cloud container per run | a checkout, a model, headless browser at most; nothing survives the run. Two routes home: the brokered control actions, and whatever MCP servers its profile declares it may proxy | a profile that names it |
 
 The executor is chosen **per run**, not per install: `AgentProfile.executor`
 (or `AgentConfig.executor`) names one, and a run that names nothing gets
@@ -60,6 +60,7 @@ A capability declares what it needs from its host in its own declaration file:
 | `host-browser` | the host machine's own Chrome, with real logins |
 | `control-api` | direct access to the loopback control API — `run`, `schedule`, `purge`, `introspect` |
 | `brokered-control` | *a route* to the control API, direct or brokered (below) |
+| `brokered-mcp` | a route to the orchestrator's *own* MCP servers, forwarded over the run's poll (below) |
 
 Omit the field for a capability that runs anywhere, which is nearly all of
 them. The declarations and the requirement vocabulary are
@@ -85,9 +86,10 @@ Two properties worth keeping:
 - **`persistent` satisfies every requirement, including one the table has never
   heard of.** It is a real machine; a requirement invented later is still
   something it has. `ephemeral` provides only what something has been built to
-  provide for it — today that is `brokered-control` and nothing else — so an
-  unrecognized requirement fails closed in the direction that matters: the work
-  stays on the machine that definitely has what it needs.
+  provide for it — today that is `brokered-control` and `brokered-mcp`, and
+  nothing else — so an unrecognized requirement fails closed in the direction
+  that matters: the work stays on the machine that definitely has what it
+  needs.
 - **An unreadable declaration never refuses a run.** A missing or malformed
   capability file already leaves that capability unmounted with a warning from
   the resolver, and the run proceeds without it. Placement must not be the
@@ -187,6 +189,45 @@ orchestrator's `~/.claude/projects`. That is what keeps `introspect`, the
 portal's transcript view and the next turn of the conversation working for a run
 that executed elsewhere. Conversations are **sticky**: `conversations.executor`
 records where the first run was placed and later turns are pinned to it.
+
+## Attachments: the files a message brought with it
+
+A message's uploads are downloaded by the channel that received them — Slack,
+email and Telegram all write into the orchestrator's
+`runs/<month>/<day>/artifacts/<scope>/` — and the prompt names each one by its
+absolute path there. On the persistent executor that path *is* the file. In a
+container it is a path on another machine's disk, so the run that was handed a
+screenshot opens nothing and reports that it couldn't see it. Which is the worst
+shape a failure can take: the person watched the upload succeed.
+
+So this turn's attachments travel with the run, for the same reason the
+transcript does. `AgentInput.attachments` states the files the prompt refers to;
+the dispatcher reads their bytes into the run request, the runner writes them
+into its own workspace and **rewrites the paths in the prompt** to point there
+(`harness/src/executor/attachments.ts`). Nothing above the dispatcher knows
+which executor the run landed on, and the agent is never told a path it cannot
+read.
+
+Four details carry the weight:
+
+- **Only the files this turn's prompt names.** The filter is the prompt's own
+  (`[attachment:<name>]` markers in the rendered window — `promptAttachments` in
+  `portal/lib/inbound-prompt.ts`), so a thread with thirty images does not
+  re-ship thirty files on every turn. Both halves read it from one function, so
+  "named in the prompt" and "sent to the container" cannot drift.
+- **Placement mirrors the orchestrator's layout**, under `runs/`. That is
+  already a seeded path (`harness/src/executor/seeded-paths.ts`), so a coding
+  session's `git status` stays clean and a stray screenshot can't be committed
+  into somebody else's repository. A file from outside the workspace goes to
+  `runs/attachments/`, and a placement that would escape the workspace root is
+  refused by the runner rather than trusted.
+- **A file that can't travel says so.** Over the per-file ceiling (10 MB), over
+  the per-turn total (25 MB), or unreadable, and it is named in the prompt as
+  absent *with the reason*, instead of being left as a path that will fail to
+  open. "I couldn't see that file, it was too large" is an answer; an ENOENT
+  mid-turn is a mystery.
+- **Nothing goes the other way.** An artifact a cloud run produces is still the
+  run's own problem — the branch, or `artifacts-publish`. This is inbound only.
 
 ## Resume
 
@@ -495,6 +536,160 @@ and `email-team`, and nothing else. It is placeable *because* the broker exists
 — the same profile would have been refused at placement before. See
 `containers/README.md` § Smoke test.
 
+## Proxied MCP servers: how a container uses a credential it never gets
+
+The broker above carries two *actions*. This carries two *capabilities' worth of
+tools*, and it is how a coding session updates its own ticket while it works
+rather than afterwards, through the orchestrator, from what it reported.
+
+A cloud run could previously act on the world in exactly two ways: a credential
+the export policy let travel (`GH_TOKEN`, so `git` and `gh` work directly), and
+the two brokered actions. Everything else — Linear, Notion, the calendar, Gmail
+— is stripped from the cloud profiles by `removeCapabilities`, and
+`checkPlacement` refuses the run outright if one is added back, because the
+capability's token is host-only. Fine for a short job; wrong for a long one. A
+session knows things mid-turn — it hit a blocker, it changed approach, it opened
+the PR — that nobody sees until the turn ends, up to the 30-minute ceiling.
+
+**The credentials still don't travel. The servers do.** The container mounts one
+stub MCP server (`harness/tools/mcp-proxy-mcp.mjs`, the `mcp-proxy` capability).
+It implements nothing: `tools/list` and `tools/call` ride the same poll the
+broker rides, and the orchestrator executes each one against its *own* mounted
+servers, with the install's own credentials, and sends the result back.
+
+```
+ container                                   orchestrator
+ ─────────                                   ────────────
+ agent calls mcp__mcp-proxy__linear__create_issue
+   └─► POST 127.0.0.1:8081/control   ──┐
+         { action: "mcp_call_tool",    │  queued in the runner
+           tool, arguments }           │
+                                       │  GET /run/{id}?awaitControl=1  ◄── long poll
+                                       │
+                                       │  resolved against harness/capabilities/
+                                       │  HERE, spawned HERE, executed HERE
+                                       │
+                                       └─ POST /run/{id}/control-results
+   ◄── the tool's call returns, verbatim
+```
+
+So a cloud run gets the real Linear tools, backed by a token that never leaves
+the machine — and with no new code per tool. The code is
+`harness/src/executor/mcp-proxy.ts` (both halves, for the same reason the broker
+keeps both in one file: the grant and the thing it gates must not drift into
+different files).
+
+Exporting the Linear token instead was considered and rejected: Linear's OAuth
+scopes are coarse — read/write per resource type, no per-issue scoping — so
+there is no narrow token to mint. Adding bespoke `linear_*` verbs to
+`/api/control` was the earlier plan, and was dropped for this.
+
+### The declaration, and the default
+
+A generic proxy is precisely the blanket widening the broker deliberately
+refused: it would put `purge`, `schedule`, Gmail and the calendar within reach
+of a container running freshly cloned repository code. So **which servers are
+proxied is a per-profile declaration, and it defaults to none.**
+
+```json
+"ticketed-coding": {
+  "systemPrompt": "CODING.md",
+  "executor": "ephemeral",
+  "proxyCapabilities": ["linear"]
+}
+```
+
+The mechanism is generic; the grant is not. It sits in `agent.json` beside the
+profile's other choices, where it is reviewable in a diff — and because the unit
+of decision is the *capability*, it is a stronger statement than an allowlist of
+verbs in a file nobody reads: it is the same vocabulary the profiles already
+speak.
+
+**No profile ships with one.** Default deny is the load-bearing property here,
+and it holds in four independent places rather than one:
+
+| Where | What it does |
+|---|---|
+| `resolveProxyCapabilities()` | answers `[]` for a profile that says nothing, and for a run with no profile. Profile-level only — there is deliberately no agent-level `proxyCapabilities` for a profile to inherit and forget |
+| the launcher | mounts the `mcp-proxy` capability *only* when that list is non-empty, so a run that proxies nothing is handed no proxy tool at all |
+| `checkPlacement()` | refuses a declaration it cannot honour, with a reason |
+| `executeProxyCall()` | refuses every call when the orchestrator granted this run nothing, whatever the container asks for |
+
+`permissions.json` is the fifth gate for the usual reason: `mcp-proxy` is
+granted on `team` trust and denied to a guest, like any other capability.
+
+`mcp-proxy.shipped.test.ts` asserts all of this against the real `agent.json`,
+the real capability declarations, the real `permissions.json` and the real stub
+script — so a declaration added to the wrong profile, or a refactor that mounts
+the stub unconditionally, fails a test rather than shipping.
+
+### What may never be proxied, declaration or not
+
+| Capability | Proxyable | Why |
+|---|---|---|
+| `linear`, `notion`, `google-calendar`, `google-gmail` | yes, if declared | third-party MCP servers whose credential is host-only; this is what the feature is for |
+| `reply`, `email-team` | **no** | they post to the control API, which has its own channel and its own deliberately short allowlist (`BROKERED_ACTIONS`) |
+| `egress`, `purge`, `introspect` | **no** | the same, and these are content deletion, arbitrary agent execution, and reading other runs' transcripts |
+| `chrome`, `browser` | **no** | flag-only or host-bound: nothing to forward |
+| `mcp-proxy` | **no** | the proxy cannot proxy itself |
+
+The control-API refusals are the important row. Those capabilities already have
+a brokered route with a two-action allowlist; a second, wider route to the same
+API would make that allowlist decorative. So they are refused at placement even
+when a profile names them on purpose.
+
+### A declaration that can't be honoured refuses the run
+
+Placement refuses, by name and with a reason, a `proxyCapabilities` entry that
+is any of: a capability with no declaration file (a typo), one with no MCP
+server, one on the list above, one the profile also mounts directly, or any
+declaration at all on a `persistent` run — which already has the servers and
+would be talking to itself.
+
+This is the same argument as the rest of placement, applied to a grant rather
+than a requirement. **Silent absence is its own bug.** A capability that failed
+to mount is otherwise indistinguishable from one that was never configured, and
+the person who added the declaration has no way to tell which happened.
+
+### Costs, honestly
+
+- **`tools/list` has to answer at container start**, because the tool surface is
+  part of the prompt. The stub fires the request at startup rather than lazily,
+  so the round trip is paid while the agent process is still coming up. It
+  isn't free: Linear alone is roughly 75 tools of prompt, and a profile that
+  declares it pays for that on every turn.
+- **Every call is a round trip over the poll.** Small — `?awaitControl=1` means
+  a queued call is collected in milliseconds rather than on the next 5-second
+  tick — but not nothing, and it is per call rather than per turn.
+- **It inherits whatever it proxies.** `linear` is a hosted server dialed over
+  HTTP (MAT-171), so a cloud run can lose Linear exactly the way the
+  orchestrator can. That failure is made *visible* rather than papered over: a
+  server that won't start within 30 seconds, or a capability whose credential
+  is unset here, becomes a single tool in the list named
+  `<capability>__unavailable` whose description is the error. The agent sees
+  that Linear is missing and why, instead of quietly having no Linear tools.
+  Calling it re-reports the failure, and a failed connect is retried on the next
+  `tools/list` rather than cached for the life of the run.
+- **One stub fronts every proxied server**, so tool names carry the capability:
+  `mcp__mcp-proxy__linear__create_issue`, not `mcp__linear__create_issue`. One
+  server means one round trip at startup instead of one per capability; the cost
+  is that a proxied tool's fully qualified name differs from the same tool's
+  name on the orchestrator.
+- **The servers run here.** A proxied capability is a real subprocess on the
+  orchestrator for the life of the cloud run, started lazily on first use and
+  closed when the run ends. A profile that proxies nothing starts nothing.
+- **`disallowedTools` is enforced on this side**, not in the container: the
+  proxy is the only place that knows the real tool names, so a tool the
+  orchestrator never lists also cannot be called by a container that guesses it.
+
+### Trying it
+
+There is no shipped profile for it, by design — adding one is the decision this
+feature exists to make explicit. To try it, add `proxyCapabilities` to a profile
+that is already `ephemeral`, on an install where that capability is configured,
+and watch the orchestrator's log: the launcher logs what a run may proxy, the
+dispatcher logs the grant, and `[McpProxy]` logs anything that failed.
+
 ## Opening a session from a channel
 
 A coding session begins as **its own conversation**, pinned at birth. The
@@ -589,3 +784,16 @@ still open:
 - **The broker has not carried a real `reply` yet.** The loop is tested on both
   sides and end to end against a fake control API; what it has not done is send
   a message a person received, which is what the `cloud-broker` profile is for.
+- **No profile proxies an MCP server yet**, which is the default and not an
+  omission — but it also means the proxy has not yet carried a real
+  `tools/call` against a real hosted server. The seam is tested on both sides
+  and end to end against a fake MCP client; what it has not done is file a
+  Linear comment from a container.
+- **Three open questions on the proxy, for a decision rather than a default**
+  (MAT-170): whether a proxied call is *attributed to the run*, so a Linear
+  comment from a session reads as the session rather than a stray orchestrator
+  action; whether writes are scoped further — a session may comment only on
+  *its own* ticket, taken from the conversation record rather than named by the
+  container, which is the `reply` property applied to tickets and the thing
+  that would make a hostile repo unable to edit the board; and whether
+  `tools/list` is filtered per profile at a finer grain than whole servers.

@@ -83,6 +83,18 @@ export type CapabilityRequirement =
    */
   | "brokered-control"
   /**
+   * A route to the orchestrator's *own* MCP servers, forwarded over the same
+   * poll the control broker rides (./mcp-proxy.ts, MAT-170).
+   *
+   * Declared by exactly one capability — `mcp-proxy`, the stub the container
+   * mounts — and never by a capability that does real work. It is not a grant:
+   * *which* servers the stub may reach is the profile's `proxyCapabilities`
+   * declaration, which defaults to none. This requirement only says "the
+   * machine I run on can forward MCP calls home", which a container can and a
+   * capability needing its own credentials cannot.
+   */
+  | "brokered-mcp"
+  /**
    * Values the install keeps on the orchestrator — any `${VAR}` a capability
    * references that `harness/secrets.json` does not mark exportable. Not
    * declared by hand: placement derives it from the declaration's own `${VAR}`
@@ -98,5 +110,6 @@ export const REQUIREMENT_DESCRIPTIONS: Record<CapabilityRequirement, string> = {
   "host-browser": "the host machine's own Chrome",
   "control-api": "the Caddie control API, which is reachable from the orchestrator only",
   "brokered-control": "a route to the Caddie control API, direct or brokered",
+  "brokered-mcp": "a route to the orchestrator's own MCP servers, forwarded over the run's poll",
   "host-secrets": "credentials the install keeps on the orchestrator",
 };
