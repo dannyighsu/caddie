@@ -37,6 +37,7 @@ import {
   type ChannelInfo,
   type SlackMessageEvent,
 } from "./slack-inbound";
+import { recordSelfPost, selfTrafficReason } from "./self-posts";
 import type { SlackInteractionPayload } from "./slack-interactions";
 import {
   attachmentFiles,
@@ -70,6 +71,13 @@ function getWebClient(): WebClient {
  * portal because the same strings are shown in the UI and mailed — and Slack
  * renders Markdown as its own source. See ./slack-mrkdwn, which leaves
  * hand-written `mrkdwn` alone, so this is the one place that has to know.
+ *
+ * Every post is recorded as a self-post (./self-posts) before it is returned.
+ * This is the one place every harness post passes through, which is why the
+ * ingest guard is keyed off here rather than off each caller: a code channel
+ * has no @mention to filter on, so a post the harness makes into one comes
+ * straight back as a turn unless something remembers making it — and a post
+ * site added later is covered without anyone remembering to.
  */
 export async function sendMessage(
   channel: string,
@@ -81,21 +89,25 @@ export async function sendMessage(
     text: toMrkdwn(text),
     ...(options?.blocks && { blocks: options.blocks as unknown as KnownBlock[] }),
   });
+  recordSelfPost(channel, result.ts);
   return result.ts;
 }
 
+/** Reply in a thread. Returns the post's timestamp, as `sendMessage` does. */
 export async function replyInThread(
   channel: string,
   threadTs: string,
   text: string,
   options?: { blocks?: SlackBlock[] }
-): Promise<void> {
-  await getWebClient().chat.postMessage({
+): Promise<string | undefined> {
+  const result = await getWebClient().chat.postMessage({
     channel,
     text: toMrkdwn(text),
     thread_ts: threadTs,
     ...(options?.blocks && { blocks: options.blocks as unknown as KnownBlock[] }),
   });
+  recordSelfPost(channel, result.ts);
+  return result.ts;
 }
 
 /** The scope `reactions.add` needs; Slack usually reports it on failure. */
@@ -636,6 +648,19 @@ export function startSocketMode(
       return;
     }
 
+    // Our own traffic, which `bot_id` does not always mark — see ./self-posts.
+    const ownMention = selfTrafficReason({
+      channel: event.channel as string | undefined,
+      ts: event.ts as string | undefined,
+      text: event.text as string | undefined,
+    });
+    if (ownMention) {
+      console.log(
+        `[Slack Socket] Skipping mention: ${ownMention} channel=${event.channel} ts=${event.ts}`,
+      );
+      return;
+    }
+
     const attachments = event.attachments as SlackAttachment[] | undefined;
     // A forward puts its content in `attachments` rather than `text`, so it is
     // folded in here too — @mentioning the bot on a forward is the channel
@@ -688,7 +713,10 @@ export function startSocketMode(
       const inChannel = message.channel_type === "channel" || message.channel_type === "group";
       const codeChannel =
         inChannel && !!message.channel && (await isCodeChannel(message.channel));
-      const decision = decideDirectMessage(message, await getBotUserId(), { codeChannel });
+      const decision = decideDirectMessage(message, await getBotUserId(), {
+        codeChannel,
+        selfTraffic: selfTrafficReason(message),
+      });
       if (decision.action === "skip") {
         console.log(
           `[Slack Socket] Skipping message: ${decision.reason} user=${message.user} channel=${message.channel}`,

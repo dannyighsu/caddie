@@ -331,6 +331,48 @@ export async function createConversation(
   return rowToConversation(result.rows[0]);
 }
 
+/**
+ * Register the conversation for a session the harness is opening, as the
+ * authority on what it is.
+ *
+ * `createConversation`'s `ON CONFLICT … DO UPDATE SET updated_at` keeps whatever
+ * row is already there, which is right for a thread two inbound messages race
+ * on — both are the same conversation and either description of it will do. It
+ * is wrong for a session, and that difference cost a session its entire run on
+ * 2026-12-08: Slack's origin context block reached the inbound path first, so
+ * the row for the new code channel was created from *that message* — titled
+ * after the context block, on no profile — and `open_session` adopted it. A
+ * conversation with no profile gets no executor, so the session never ran, and
+ * nothing said so.
+ *
+ * `open_session` created the channel moments earlier, so no legitimate earlier
+ * conversation for it can exist and there is nothing to preserve: the session's
+ * own title and profile are written whether the row is new or not. The guard in
+ * ./self-posts is what stops the racing message existing at all; this is what
+ * makes the session correct even if one ever does again.
+ *
+ * Only for a channel the harness just created. An inbound message still uses
+ * `createConversation`, where keeping the existing row is the right rule.
+ */
+export async function registerSessionConversation(input: {
+  externalId: string;
+  title: string;
+  profile: string;
+}): Promise<Conversation> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `INSERT INTO conversations (id, profile, title, external_id, messages)
+     VALUES ($1, $2, $3, $4, '[]'::jsonb)
+     ON CONFLICT (external_id) WHERE external_id IS NOT NULL DO UPDATE
+       SET profile = EXCLUDED.profile,
+           title = EXCLUDED.title,
+           updated_at = now()
+     RETURNING *`,
+    [uuid(), input.profile, input.title, input.externalId]
+  );
+  return rowToConversation(result.rows[0]);
+}
+
 export async function getConversation(id: string): Promise<Conversation | null> {
   await ensureSchema();
   const result = await getPool().query(

@@ -18,6 +18,17 @@
  * off, so the brief holds the first place in line and a message that arrives
  * meanwhile queues behind it. See ./lane-gate.
  *
+ * Opening a code channel also has to keep the channel's own bootstrap out of
+ * the channel's inbound path, because a code channel takes every message in it
+ * as a turn. Two posts go in here (the opening brief, and Slack's own origin
+ * context block) and both came back as turns until the guard in ./self-posts
+ * existed — the context block attributed to the person who asked, and early
+ * enough to create the conversation row itself and leave the session with no
+ * profile and no run. So: the echo is expected before the channel is created,
+ * the channel is muted from the moment it has an id until its session is
+ * registered, and the registration is authoritative
+ * (`registerSessionConversation`). See ./self-posts for the whole account.
+ *
  * The rules live in ./session-entry, which is pure and tested. This file is the
  * part that talks to Slack, the database and the launcher.
  */
@@ -38,6 +49,7 @@ import {
 import {
   createConversation,
   getConversationByExternalId,
+  registerSessionConversation,
   appendMessages,
   getSetting,
   listCodeChannelConversations,
@@ -65,6 +77,7 @@ import {
   type SessionSummary,
 } from "./session-sweep";
 import { claimLane } from "./lane-gate";
+import { beginBootstrap, endBootstrap, expectOriginEcho } from "./self-posts";
 import { randomUUID } from "node:crypto";
 
 export interface OpenSlackSessionInput {
@@ -311,6 +324,13 @@ async function openCodeChannelSession(opts: {
 }): Promise<OpenSlackSessionResult> {
   const { input, name, ticket, sessionId, profile, executor } = opts;
 
+  // Slack renders the origin link as a message *in the new channel*, quoting the
+  // asking message and attributed to its author — so it is expected here, before
+  // the create call, rather than recognized afterwards. The echo can be in
+  // flight before `created.channelId` exists, which is the one race the
+  // channel-scoped mute below cannot close on its own. See ./self-posts.
+  expectOriginEcho(input.origin);
+
   // The origin link is what gets the requester invited (Slack invites the origin
   // message's author itself) and what lets the closing report be shared back on
   // that message. Slack refuses some origins — an externally shared channel, for
@@ -324,6 +344,35 @@ async function openCodeChannelSession(opts: {
     return { success: false, error: codeChannelRefusal(created.code, created.needed, ticket) };
   }
   const channel = created.channelId;
+
+  // Mute the channel synchronously — no `await` between learning its id and
+  // this — so anything Slack has already written into it loses the race instead
+  // of winning it. Lifted once the session's conversation is registered and its
+  // lane claimed, below; it also expires on its own, so a failed open costs a
+  // couple of muted minutes rather than a permanently deaf channel.
+  beginBootstrap(channel);
+  try {
+    return await finishCodeChannelSession({ ...opts, channel });
+  } finally {
+    endBootstrap(channel);
+  }
+}
+
+/**
+ * The rest of opening a code channel, with the channel muted for its duration.
+ * Split out so `beginBootstrap`/`endBootstrap` wrap every path out of it,
+ * including the failure returns — a channel left muted by an early return would
+ * swallow the person's first real message.
+ */
+async function finishCodeChannelSession(opts: {
+  input: OpenSlackSessionInput;
+  name: string;
+  ticket?: string;
+  profile: string;
+  executor: string;
+  channel: string;
+}): Promise<OpenSlackSessionResult> {
+  const { input, name, ticket, profile, executor, channel } = opts;
 
   // Slack invites the bot as part of creation, and the origin author if there
   // was an origin. Neither covers the person this session is *for*, so invite
@@ -376,10 +425,16 @@ async function openCodeChannelSession(opts: {
   // message in the channel run the session's profile rather than
   // SLACK_CODE_CHANNEL_PROFILE, which is the install's default for a channel
   // Slack opened and knows nothing about this one.
+  // Written as the authority, not adopted: we created this channel moments ago,
+  // so a row already there is the artifact of a message that raced us, and
+  // keeping its title and its empty profile is what left a session unpinned and
+  // unrun. See `registerSessionConversation`.
   const externalId = codeChannelExternalId(channel);
-  const existing = await getConversationByExternalId(externalId);
-  const conversation =
-    existing ?? (await createConversation(sessionTitle(name, input.title), externalId, profile));
+  const conversation = await registerSessionConversation({
+    externalId,
+    title: sessionTitle(name, input.title),
+    profile,
+  });
 
   // Synchronously, as in the thread path: this is a channel the person can
   // already see and type in, and everything below here awaits. The brief holds

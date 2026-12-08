@@ -15,6 +15,11 @@
  * `message` is a noisy event. It fires for the bot's own replies, so answering
  * one unfiltered is a loop, and for edits, deletions and other housekeeping,
  * which Slack marks with a `subtype`.
+ *
+ * `bot_id` is not enough on its own. Slack writes some of the harness's own
+ * traffic into a channel attributed to a *person* — an origin context block
+ * carries the origin message's author — so the caller also passes `selfTraffic`,
+ * the verdict of ./self-posts. See that file for what went wrong without it.
  */
 
 import type { SlackFile } from "./slack-files.ts";
@@ -58,13 +63,20 @@ function mentionPattern(userId: string): RegExp {
  *
  * `codeChannel` is the caller's word that the channel is a Slack Code channel
  * (see `isCodeChannelInfo`); only then is a `channel` or `group` message answered.
+ *
+ * `selfTraffic` is the caller's word that this message is the harness's own —
+ * `selfTrafficReason` in ./self-posts, which recognizes what `bot_id` cannot.
+ * It is checked before anything else: a message the harness produced is not a
+ * turn however well-formed it looks, and it arrives looking exactly like one.
  */
 export function decideDirectMessage(
   event: SlackMessageEvent,
   botUserId: string,
-  opts: { codeChannel?: boolean } = {},
+  opts: { codeChannel?: boolean; selfTraffic?: string | null } = {},
 ): DirectMessageDecision {
   const skip = (reason: string): DirectMessageDecision => ({ action: "skip", reason });
+
+  if (opts.selfTraffic) return skip(`our own traffic: ${opts.selfTraffic}`);
 
   const type = event.channel_type;
   const isDm = type === "im" || type === "mpim";
