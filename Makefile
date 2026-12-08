@@ -26,8 +26,8 @@ doctor:
 # which secret lands where). pull fills what's missing here and keeps what
 # differs unless FORCE=1; push publishes this machine's and removes nothing.
 #   make vault-pull [PROJECT=caddie-<install>] [FORCE=1] [DRY_RUN=1]
-#   make vault-push [PROJECT=caddie-<install>] [DRY_RUN=1]
-VAULT_FLAGS = $(if $(PROJECT),--project "$(PROJECT)") $(if $(FORCE),--force) $(if $(DRY_RUN),--dry-run)
+#   make vault-push [PROJECT=caddie-<install>] [ONLY="NAME NAME …"] [DRY_RUN=1]
+VAULT_FLAGS = $(if $(PROJECT),--project "$(PROJECT)") $(if $(FORCE),--force) $(if $(DRY_RUN),--dry-run) $(if $(ONLY),--only "$(ONLY)")
 vault-pull:
 	@cd portal && node --no-warnings scripts/vault.ts pull $(VAULT_FLAGS)
 vault-push:

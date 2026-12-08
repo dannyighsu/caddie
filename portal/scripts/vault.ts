@@ -3,7 +3,7 @@
  * Manager project. `make vault-pull` and `make vault-push` wrap this.
  *
  *   node scripts/vault.ts pull [--project caddie-<install>] [--force] [--dry-run]
- *   node scripts/vault.ts push [--project caddie-<install>] [--dry-run]
+ *   node scripts/vault.ts push [--project caddie-<install>] [--only NAME,…] [--dry-run]
  *
  * `pull` puts each secret where lib/vault.ts routes it: portal/.env.local,
  * harness/agent/.env, the portal's app_settings in Postgres, or a file such as
@@ -13,7 +13,10 @@
  * `push` is the reverse, for publishing an install that already runs: it adds
  * and changes vault secrets to match this machine and removes nothing. A
  * variable portal/.env.example doesn't document is skipped and named, since
- * it's either retired or belongs in harness/agent/.env.
+ * it's either retired or belongs in harness/agent/.env. `--only` pushes just
+ * the vault names it lists: what a project that several installs share needs,
+ * since pushing everything would publish one install's identity (its Slack
+ * app, its Google account) for the others to pull.
  *
  * `bws` signs in only as a machine account. Its token comes from
  * BWS_ACCESS_TOKEN or ~/.config/bws/access-token. The project is --project, or
@@ -52,6 +55,7 @@ const { positionals, values: opts } = parseArgs({
     project: { type: "string" },
     force: { type: "boolean" },
     "dry-run": { type: "boolean" },
+    only: { type: "string" },
   },
 });
 const action = positionals[0];
@@ -392,6 +396,14 @@ async function push(): Promise<void> {
     } finally {
       await opened.db.getPool().end();
     }
+  }
+
+  if (opts.only !== undefined) {
+    const only = new Set(opts.only.split(/[\s,]+/).filter(Boolean));
+    const absent = [...only].filter((n) => !outgoing.has(n));
+    if (absent.length) fail(`--only names what this machine has no value for: ${absent.join(", ")}`);
+    for (const n of [...outgoing.keys()]) if (!only.has(n)) outgoing.delete(n);
+    skipped.length = 0;
   }
 
   const project = findProject(true);
