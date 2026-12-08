@@ -205,6 +205,15 @@ channel, and Slack rejects one.
 Status updates are best-effort. A failed one is logged and leaves a stale
 indicator; it never drops the person's message or the agent's answer.
 
+**The status is the acknowledgement here**, so a code channel is opened `quiet`
+(`portal/lib/messaging.ts`) and posts none of the progress notices a thread
+gets: no "working in the container", no steer notice, no held notice. In a
+thread those are the only sign a slow turn is alive; in a code channel the
+spinner already says it, and a post per message is noise. What still speaks up
+is a message that could not be run at all — a held turn whose lane never
+freed — because that is silence rather than progress, and silence is the
+failure MAT-177 is about.
+
 ## The stop button
 
 Pressing stop sends `agent_session_stopped`. Caddie then:

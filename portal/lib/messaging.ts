@@ -142,9 +142,17 @@ export interface InboundMessageParams {
   /** Where `reply()` delivers; required (and only used) in "tool" mode. */
   replyTarget?: ReplyTarget;
   /**
-   * Suppress the "working on it" acknowledgement a cloud turn would otherwise
-   * post before launching. Set by the caller that already said so — opening a
-   * session posts a seed message that is itself the acknowledgement (./sessions).
+   * Suppress the progress notices this layer would otherwise post — the
+   * cloud-turn acknowledgement, the steer notice and the held notice. Set by a
+   * caller whose channel already says the same thing another way: opening a
+   * session posts a seed message that is itself the acknowledgement
+   * (./sessions), and a Slack Code channel carries a session status Slack
+   * draws as a spinner (./slack-handler), which says "working" without
+   * spending a message on it.
+   *
+   * It silences the routine notices only. A message that could not be run at
+   * all still says so — see the `expired` callback on a held turn — because
+   * silence there is the failure MAT-177 is about.
    */
   quiet?: boolean;
   /** Optional: file attachments, already downloaded to the workspace */
@@ -264,6 +272,22 @@ export async function handleInboundMessage(
   // the default channel about — a run that failed and said so has already told
   // them. The cloud-turn acknowledgement deliberately does not count.
   let delivered = false;
+
+  /**
+   * Post one of the routine progress notices, unless the channel already shows
+   * progress another way (`quiet`). Best effort either way: a notice that
+   * didn't post must never cost the person the answer behind it.
+   */
+  const postNotice = async (notice: string, what: string): Promise<boolean> => {
+    if (params.quiet) return false;
+    try {
+      await replyFn(notice);
+      return true;
+    } catch (err) {
+      console.error(`[Messaging] ${traceName}: could not post the ${what}:`, err);
+      return false;
+    }
+  };
 
   try {
     let conversation = await getConversationByExternalId(externalId);
@@ -398,14 +422,10 @@ export async function handleInboundMessage(
     // thread until the whole turn is done, because the answer *is* the run's
     // final text. Without this the thread simply goes quiet for minutes. Posted
     // after the inbound turn is recorded, so the order in history is the order
-    // the person saw. Best effort: a failed acknowledgement must not cost them
-    // the answer.
-    if (effectiveExecutor === "ephemeral" && !params.quiet) {
-      try {
-        await replyFn(CLOUD_TURN_ACK);
-      } catch (err) {
-        console.error(`[Messaging] ${traceName}: could not post the cloud-turn acknowledgement:`, err);
-      }
+    // the person saw. A channel that shows progress of its own skips it
+    // (`quiet`).
+    if (effectiveExecutor === "ephemeral") {
+      await postNotice(CLOUD_TURN_ACK, "cloud-turn acknowledgement");
     }
 
     const launcher = getLauncher();
@@ -534,13 +554,9 @@ export async function handleInboundMessage(
         await completeTrace(traceId, { success: true });
         // Say so in the conversation. The 409 this replaces said nothing at
         // all, and "it went into the turn that's running" is the difference
-        // between a person waiting and a person knowing they were heard.
-        try {
-          await replyFn(STEERED_NOTICE);
-          delivered = true;
-        } catch (err) {
-          console.error(`[Messaging] ${traceName}: could not post the steer notice:`, err);
-        }
+        // between a person waiting and a person knowing they were heard. A
+        // channel with a running indicator of its own is already saying it.
+        delivered = await postNotice(STEERED_NOTICE, "steer notice");
         return { conversationId: conversation.id, profile, runId };
       }
 
@@ -566,12 +582,7 @@ export async function handleInboundMessage(
             );
           },
         });
-        try {
-          await replyFn(HELD_NOTICE);
-          delivered = true;
-        } catch (err) {
-          console.error(`[Messaging] ${traceName}: could not post the held notice:`, err);
-        }
+        delivered = await postNotice(HELD_NOTICE, "held notice");
         return { conversationId: conversation.id, profile, runId };
       }
     }
