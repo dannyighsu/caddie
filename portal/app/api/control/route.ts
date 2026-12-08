@@ -93,7 +93,7 @@ interface ControlRequest {
    */
   emoji?: string;
 
-  // --- notify fields ---
+  // --- notify fields (`blocks` is also a reply field; see below) ---
   channel?: NotificationChannel;
   message?: string;
   from?: string;
@@ -106,11 +106,16 @@ interface ControlRequest {
    */
   file?: { filename: string; contentBase64: string; title?: string };
   /**
-   * Block Kit layout for a Slack post (slack channel only) — an array of blocks,
-   * or the JSON string / `{"blocks": [...]}` wrapper a job script produces.
-   * `message` stays required and becomes the notification fallback text, as
-   * Slack's API expects. Not supported with `file` (a file share carries only a
-   * plain comment) or with `scheduledFor` (the job payload carries text only).
+   * Block Kit layout for a Slack message — an array of blocks, or the JSON
+   * string / `{"blocks": [...]}` wrapper a job script produces. `message` stays
+   * required and becomes the notification fallback text, as Slack's API
+   * expects. Not supported with `file` (a file share carries only a plain
+   * comment) or with `scheduledFor` (the job payload carries text only).
+   *
+   * Used by `notify` on the slack channel and by `reply` into a Slack thread —
+   * which is how an interactive form reaches the conversation it's answering
+   * rather than sitting beside it in the channel. Ignored on every other
+   * channel, which has no Block Kit, like `replyAll` outside email.
    */
   blocks?: unknown;
   /**
@@ -347,7 +352,12 @@ async function executeReply(req: ControlRequest): Promise<Record<string, unknown
     case "slack": {
       if (!isSlackConfigured()) return { success: false, error: "slack is not configured" };
       if (!target.slack) return { success: false, error: "reply target is missing slack handle" };
-      await replyInThread(target.slack.channel, target.slack.threadTs, message);
+      const { blocks, error: blocksError } = normalizeBlocks(req.blocks);
+      if (blocksError) return { success: false, error: blocksError };
+      await replyInThread(target.slack.channel, target.slack.threadTs, message, { blocks });
+      // The local record keeps the plain text, never the blocks: replayed
+      // history is read back as a conversation, and `message` is already the
+      // readable version of whatever the blocks render.
       await record(() => appendAssistantReply(target.externalId, message));
       return { success: true };
     }
