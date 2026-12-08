@@ -37,6 +37,8 @@ Setup: From the repo root, run `make slack-app` and open the printed link to cre
 
 The bot scope list lives in [slack-app-manifest.yml](slack-app-manifest.yml). An existing install picks up a new scope only after you add it under OAuth & Permissions and reinstall the app. To answer DMs, an existing install also needs the `message.im` and `message.mpim` bot events under Event Subscriptions, the `im:history` and `mpim:history` scopes, and the Messages tab enabled under App Home and not read-only, then a reinstall.
 
+To acknowledge a message with an emoji instead of a reply (the agent's `react` tool), an existing install also needs the `reactions:write` scope, then a reinstall. Without it the tool fails with a message naming the scope.
+
 To work in Slack Code channels, an existing install also needs the `code_channels:manage`, `channels:history` and `groups:history` scopes, the `message.session` and `agent_session_stopped` bot events, and code channels enabled, then a reinstall. See [docs/SLACK-CODE.md](../docs/SLACK-CODE.md).
 
 Block Kit forms (a message with `input` blocks and a submit button, sent through `post_to_slack`) need Interactivity switched on under Interactivity & Shortcuts; an existing install has to do that by hand. A submit closes the form and reaches the agent as a message from whoever clicked, in the form's thread. With Socket Mode on, which is what message events rely on, those clicks arrive over the socket and Slack doesn't take a Request URL. `POST /api/chat/plugins/slack/interactions` is the Request URL for an app with Socket Mode off (`https://<your-node>.ts.net/api/chat/plugins/slack/interactions`) and needs `SLACK_SIGNING_SECRET`.

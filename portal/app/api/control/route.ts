@@ -30,7 +30,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { sendMessage, replyInThread, uploadFile, recordOutboundSlackThread, isSlackConfigured, listChannels } from "@/lib/slack";
+import { sendMessage, replyInThread, uploadFile, recordOutboundSlackThread, isSlackConfigured, listChannels, addReaction } from "@/lib/slack";
 import { normalizeBlocks, withAttribution } from "@/lib/slack-blocks";
 import { sendTelegramMessage, isTelegramConfigured } from "@/lib/telegram";
 import { createAgentActivity } from "@/lib/linear";
@@ -59,6 +59,7 @@ interface ControlRequest {
     | "notify"
     | "email_team"
     | "reply"
+    | "react"
     | "run"
     | "schedule"
     | "update_schedule"
@@ -83,6 +84,14 @@ interface ControlRequest {
    * sender. Ignored for non-email channels, which have no CC concept.
    */
   replyAll?: boolean;
+
+  // --- react fields ---
+  /**
+   * Emoji name for `react`, without colons ("eyes", "white_check_mark").
+   * Lands on the message the run is handling, resolved from `replyTarget` —
+   * so, like `reply`, the agent cannot choose what it reacts to.
+   */
+  emoji?: string;
 
   // --- notify fields ---
   channel?: NotificationChannel;
@@ -263,6 +272,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executeEmailTeam(req);
     case "reply":
       return executeReply(req);
+    case "react":
+      return executeReact(req);
     case "run":
       return executeRun(req, portalOwner);
     case "schedule":
@@ -362,6 +373,48 @@ async function executeReply(req: ControlRequest): Promise<Record<string, unknown
     default:
       return { success: false, error: `reply not supported for channel: ${target.channel}` };
   }
+}
+
+/**
+ * React to the message the run is handling (the `react` tool).
+ *
+ * The acknowledgement an assistant would give with a nod: it says "seen, and
+ * being dealt with" without adding a message to the thread. Same destination
+ * rule as `executeReply` — the target is harness-injected, refreshed to the
+ * newest message in the conversation, so a run can only ever react to what was
+ * said to it.
+ *
+ * Nothing is recorded as an assistant turn: a reaction is not a message, and
+ * replayed history should not grow a turn that nobody can read back.
+ *
+ * Slack only. The other channels have no reaction the bot can place that the
+ * person would see in the same way, and silently doing nothing would read as
+ * success; a run on one of them answers with words instead.
+ */
+async function executeReact(req: ControlRequest): Promise<Record<string, unknown>> {
+  if (!req.replyTarget || !req.emoji) {
+    return { success: false, error: "react requires `replyTarget` and `emoji`" };
+  }
+  const target = freshestReplyTarget(req.replyTarget);
+  if (target.channel !== "slack") {
+    return {
+      success: false,
+      error: `react is Slack-only; this conversation is on ${target.channel}. Reply instead.`,
+    };
+  }
+  if (!isSlackConfigured()) return { success: false, error: "slack is not configured" };
+  const ts = target.slack?.messageTs;
+  if (!ts) {
+    return {
+      success: false,
+      error:
+        "reply target has no slack.messageTs, so there is no message to react to. Reply instead.",
+    };
+  }
+  const emoji = req.emoji.replace(/:/g, "").trim();
+  if (!emoji) return { success: false, error: "react requires a non-empty `emoji` name" };
+  await addReaction(target.slack!.channel, ts, emoji);
+  return { success: true, emoji };
 }
 
 /**
