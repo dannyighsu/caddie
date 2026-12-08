@@ -11,10 +11,19 @@
  * nowhere — because there is no event to hang a trigger on.
  *
  * So the plumbing here does not decide anything. It answers "which code-channel
- * sessions are still open, how long since each one was touched, and which branch
- * is its work on" — and the judgment (read the PR, is this genuinely done, write
- * the closing report) stays with the agent, which is the part that needs reading
- * comprehension rather than a threshold.
+ * sessions are still open, how long since each one was touched, which branch is
+ * its work on, and is one of them executing a turn right now" — and the
+ * judgment (read the PR, is this genuinely done, write the closing report) stays
+ * with the agent, which is the part that needs reading comprehension rather than
+ * a threshold.
+ *
+ * That last question is here because leaving it out made the report actively
+ * misleading. `profile`, `executor` and `branch` are all written when a run
+ * *finishes*, so a session part-way through a long first turn reported all three
+ * null — identical to a session whose container never picked it up. Both states
+ * were read off `branch: null`, and the two call for opposite actions. (`repo`
+ * is the exception that doesn't help: it is written when the session opens, so
+ * it is set in both cases.)
  *
  * Pure on purpose, as ./session-entry and ./session-branch are: the rules worth
  * testing are the external-id shape and the idle arithmetic, and they are
@@ -71,6 +80,18 @@ export interface SessionSummary {
   lastActivityAt: string;
   /** Whole days since `lastActivityAt`, floored. */
   idleDays: number;
+  /**
+   * The turn executing right now, when one is.
+   *
+   * Present or absent is the distinction the rest of this summary cannot draw.
+   * `profile`, `executor` and `branch` are all written when a run *finishes* —
+   * `branch` by ./session-branch's rule, from the work tree the runner observed
+   * — so a session in the middle of its first turn reports them null and reads
+   * exactly like a session that never started. One of those wants reopening and
+   * the other wants leaving alone, and guessing from `branch: null` gets it
+   * wrong in whichever direction the reader was already leaning.
+   */
+  activeRun?: ActiveRun;
 }
 
 /**
@@ -133,6 +154,54 @@ export function idleDays(lastActivityAt: string, now: Date): number {
   const ms = now.getTime() - last;
   if (ms <= 0) return 0;
   return Math.floor(ms / 86_400_000);
+}
+
+/** As much of a ledger row as these rules need. */
+export interface ActiveRunRecord {
+  /** The ledger run id — what `view_run` takes once there is a transcript. */
+  id: string;
+  /** When the run opened its ledger row, i.e. when the turn started. */
+  created_at: string;
+}
+
+/** A turn still executing, as the agent is told about it. */
+export interface ActiveRun {
+  /** The ledger run id. */
+  runId: string;
+  /** When the turn started. */
+  startedAt: string;
+  /**
+   * Whole minutes the turn has been executing, floored.
+   *
+   * Minutes rather than the days `idleDays` uses: a stalled channel is read
+   * against a threshold in days, but a turn in flight is read against how long
+   * a comparable turn takes, which is minutes. A cloud run sends no progress
+   * home, so this is elapsed time and nothing more — it is not evidence the
+   * turn is wedged, however large it gets.
+   */
+  runningForMinutes: number;
+}
+
+/**
+ * What to report about a session's in-flight turn, or undefined when there
+ * isn't one.
+ *
+ * Floored and clamped at zero for the same reasons `idleDays` is: a run begun
+ * while the sweep was running would otherwise report negative elapsed time,
+ * which reads as a broken report rather than the harmless race it is.
+ */
+export function activeRunFor(
+  record: ActiveRunRecord | undefined,
+  now: Date
+): ActiveRun | undefined {
+  if (!record) return undefined;
+  const started = new Date(record.created_at).getTime();
+  const ms = Number.isFinite(started) ? now.getTime() - started : 0;
+  return {
+    runId: record.id,
+    startedAt: record.created_at,
+    runningForMinutes: ms > 0 ? Math.floor(ms / 60_000) : 0,
+  };
 }
 
 /**

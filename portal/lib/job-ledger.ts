@@ -314,6 +314,53 @@ export async function listRuns(
   return res.rows.map(rowToJobRun);
 }
 
+/**
+ * The run in flight for each of the given conversations, keyed by external id.
+ *
+ * A conversation's turns are ledgered as `inbound` runs carrying the external
+ * id in their replay envelope, so this is the only place that knows a turn is
+ * executing *right now* for a given conversation. The conversation row itself
+ * cannot say: its `profile`, `executor` and `branch` are written when a run
+ * finishes, which is what made an in-flight session indistinguishable from one
+ * that never started (./session-sweep).
+ *
+ * Oldest row wins per conversation. A lane runs one turn at a time (AGENTS.md),
+ * so there should only ever be one; if a stale row has somehow outlived its
+ * lease without being reaped, the older one is the turn that actually holds the
+ * lane, and reporting the newer would understate how long the session has been
+ * working.
+ *
+ * Leases are deliberately *not* filtered on here. `reapOrphans` is the single
+ * detector for a crashed or hung run, and duplicating its threshold would mean
+ * two definitions of "still running" that drift apart; a run past its lease is
+ * reported as active until the reaper flips it, which is the same answer
+ * `listRuns({ status: "active" })` gives.
+ */
+export async function runningRunsByExternalId(
+  externalIds: string[]
+): Promise<Map<string, { id: string; created_at: string }>> {
+  const byExternalId = new Map<string, { id: string; created_at: string }>();
+  if (externalIds.length === 0) return byExternalId;
+  await ensureSchema();
+  const res = await getPool().query(
+    `SELECT id, created_at, envelope->'params'->>'externalId' AS external_id
+       FROM job_runs
+      WHERE status = 'running'
+        AND source = 'inbound'
+        AND envelope->'params'->>'externalId' = ANY($1::text[])
+      ORDER BY created_at ASC`,
+    [externalIds]
+  );
+  for (const row of res.rows) {
+    if (!row.external_id || byExternalId.has(row.external_id)) continue;
+    byExternalId.set(row.external_id, {
+      id: String(row.id),
+      created_at: new Date(row.created_at).toISOString(),
+    });
+  }
+  return byExternalId;
+}
+
 export async function getRun(id: string): Promise<JobRun | null> {
   await ensureSchema();
   const res = await getPool().query(`SELECT * FROM job_runs WHERE id = $1`, [id]);
