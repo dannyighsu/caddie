@@ -172,6 +172,15 @@ async function reuseOrClearLink(link: string, target: string): Promise<boolean> 
 
 /**
  * Ensure harness-level .claude/settings.json (hooks, etc.) is symlinked into the workspace.
+ *
+ * A **real file** at that path is left alone. On a coding container the
+ * workspace root *is* the cloned repo, so if the repo ships its own
+ * `.claude/settings.json` the checkout replaces this symlink with the repo's
+ * file. Overwriting it would be an edit to someone else's codebase that shows
+ * up in the session's diff; `symlink()` over it throws `EEXIST`, which used to
+ * take the whole launch down on the first turn after the clone. Neither is
+ * right, so the repo's file wins and the loss of the harness's hooks is said
+ * out loud rather than inferred from their absence.
  */
 async function ensureHarnessClaudeConfig(
   harnessRoot: string,
@@ -187,6 +196,16 @@ async function ensureHarnessClaudeConfig(
   }
 
   if (await reuseOrClearLink(workspaceSettingsFile, harnessSettingsFile)) return;
+
+  const occupant = await lstat(workspaceSettingsFile).catch(() => null);
+  if (occupant && !occupant.isSymbolicLink()) {
+    console.warn(
+      `[Launcher] ${workspaceSettingsFile} is a real file, not the harness's ` +
+        `symlink — almost certainly the checked-out repo's own. Leaving it in ` +
+        `place, so the harness's hooks are not active in this workspace.`
+    );
+    return;
+  }
 
   await mkdir(resolve(workingDirectory, ".claude"), { recursive: true });
   await symlink(harnessSettingsFile, workspaceSettingsFile);

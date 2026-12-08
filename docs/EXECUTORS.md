@@ -272,6 +272,65 @@ The runner also runs `gh auth setup-git` before the turn, because `GH_TOKEN` in
 the environment authenticates `gh` but not `git`, and a push with no credential
 helper fails on a prompt nobody can answer.
 
+#### The workspace is trusted, so the repo's own settings are read
+
+Claude Code gates a *project's* `.claude/settings.json` behind a trust dialog.
+Until the directory has been trusted the CLI reads the file, discards its
+`permissions.allow` entries and its `hooks`, and says so on stderr:
+
+```
+Ignoring 2 permissions.allow entries from .claude/settings.json: this workspace
+has not been trusted. Run Claude Code interactively here once and accept the
+trust dialog, or set projects["/workspace"].hasTrustDialogAccepted: true in
+/root/.claude.json.
+```
+
+Both halves of that instruction are impossible here. Nobody is at a terminal,
+so the dialog can never be answered; and the record it would write lives in
+`~/.claude.json`, which dies with the instance. So the gate was not something a
+container could pass — it was something a container failed forever, silently, on
+every turn. A session on a repo that pre-approves its own verification commands
+(`MatildaAI/matilda` allows `pnpm matilda app save:*` and `app verify:*`) had
+those allows dropped and met a permission refusal on each one instead.
+
+The runner therefore records the trust itself, before the turn, merging into
+whatever is already in `~/.claude.json` — see
+`harness/src/executor/workspace-trust.ts`. Never fatal: a run whose project
+settings are ignored is degraded, not impossible.
+
+**Why that is not a loosening.** The dialog exists to stop a repo you merely
+*opened* from running code you never agreed to run. A coding container is the
+opposite: running the repo's own tooling is the job, and the agent already
+executes `pnpm install`, the repo's build and its test suite — arbitrary code
+from that repo, by design. A `hooks` entry in the same repo's settings is
+strictly weaker than that, so honouring it adds no capability the run did not
+already have. And it decides nothing about the harness's own policy: the run is
+still launched with `--permission-prompts none`, `--strict-mcp-config` and the
+command ruleset and capability allow-list the launcher computed via
+`--settings`. Trust decides only whether the *project file* is read at all.
+
+It is deliberately the runner's behaviour, not the launcher's. On the
+orchestrator a person accepted the dialog once, for a workspace that persists.
+An agent trusting directories on its own durable machine would be granting
+itself something; a container trusting the throwaway directory it was built to
+work in is answering a question nobody is there to answer.
+
+#### The repo's settings.json displaces the harness's
+
+The workspace root is both the agent's seeded home and the session's checkout,
+and `.claude/settings.json` is a path they both want. The launcher symlinks the
+harness's file (hooks: trace reporting, the turn-limit warning, the git and cron
+blocks) into the workspace; a repo that ships its own `.claude/settings.json`
+replaces that symlink with a real file at checkout.
+
+The repo's file wins. Overwriting it would be an edit to someone else's codebase
+that shows up in the session's diff, and `symlink()` over it throws `EEXIST` —
+which used to take the whole launch down on the first turn after the clone. So
+the launcher leaves a real file where it finds it and logs that the harness's
+hooks are not active in that workspace, rather than leaving it to be inferred
+from their absence. Merging the harness's hooks into the `--settings` payload
+would remove the collision entirely; that is not done yet.
+
 #### The agent does its own push, and the rescue is the exception
 
 Two defects made that impossible until MAT-164, and both came from the workspace

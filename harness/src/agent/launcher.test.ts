@@ -1504,6 +1504,45 @@ describe("skill mounting", () => {
     expect(mockFs.unlink).toHaveBeenCalledWith(LINK);
     expect(mockFs.symlink).toHaveBeenCalledWith(AGENT_SKILLS, LINK);
   });
+
+  // agentDir is "/agent", so harnessRoot is "/" — see createLauncher above.
+  const HARNESS_SETTINGS = "/.claude/settings.json";
+  const WORKSPACE_SETTINGS = "/workspace/.claude/settings.json";
+
+  it("symlinks the harness's settings into an empty workspace", async () => {
+    mockFs.lstat.mockImplementation(async (p: any) =>
+      String(p) === HARNESS_SETTINGS
+        ? ({ isSymbolicLink: () => false } as any)
+        : Promise.reject(new Error("ENOENT"))
+    );
+
+    await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+    expect(mockFs.symlink).toHaveBeenCalledWith(HARNESS_SETTINGS, WORKSPACE_SETTINGS);
+  });
+
+  it("leaves the checked-out repo's own settings.json alone, and still launches", async () => {
+    // A coding container clones the repo *at* the workspace root, so a repo
+    // that ships .claude/settings.json replaces the harness's symlink with a
+    // real file. symlink() over it throws EEXIST, which used to take the whole
+    // launch down on the first turn after the clone (MAT-146's session).
+    mockFs.lstat.mockImplementation(async (p: any) => {
+      const path = String(p);
+      if (path === HARNESS_SETTINGS) return { isSymbolicLink: () => false } as any;
+      if (path === WORKSPACE_SETTINGS) return { isSymbolicLink: () => false } as any;
+      throw new Error("ENOENT");
+    });
+    mockFs.symlink.mockImplementation(async (_t: any, link: any) => {
+      if (String(link) === WORKSPACE_SETTINGS) throw new Error("EEXIST");
+    });
+
+    const result = await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+    expect(result.success).toBe(true);
+    expect(mockFs.symlink).not.toHaveBeenCalledWith(HARNESS_SETTINGS, WORKSPACE_SETTINGS);
+    // The repo's file is the repo's: never unlinked, never written through.
+    expect(mockFs.unlink).not.toHaveBeenCalledWith(WORKSPACE_SETTINGS);
+  });
 });
 
 describe("config journal", () => {

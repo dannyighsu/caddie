@@ -75,6 +75,7 @@ import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
+import { trustWorkspace } from "./workspace-trust.js";
 import { writeSeededGitExclude } from "./seeded-paths.js";
 
 export interface RunnerConfig {
@@ -295,6 +296,21 @@ export function createRunner(config: RunnerConfig) {
       if (controlUrl) process.env.CADDIE_CONTROL_URL = controlUrl;
       // After materializeEnv, which is what puts GH_TOKEN in `process.env`.
       await setupGitCredential();
+      // Answer the trust dialog nobody is here to answer, so the repo cloned
+      // into the workspace gets its own `.claude/settings.json` honoured
+      // instead of silently discarded. Never fatal: a run whose project
+      // settings are ignored is degraded, not impossible, and refusing to
+      // start is the worse of the two. See ./workspace-trust.ts.
+      try {
+        if (await trustWorkspace({ workspace, home })) {
+          console.log(`[Runner] Recorded trust for ${workspace}`);
+        }
+      } catch (err) {
+        console.warn(
+          `[Runner] Could not record workspace trust, so the repo's own ` +
+            `.claude/settings.json will be ignored: ${(err as Error).message}`
+        );
+      }
       // Keep the agent's seeded home out of the checkout's `git status`, so the
       // session's own `git add -A` is as safe as the runner's. A no-op when the
       // workspace isn't a repo, which is every run that isn't a coding session.
