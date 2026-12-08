@@ -57,10 +57,12 @@ import type { ControlCall, ControlResult } from "./protocol.js";
 /**
  * The control actions a cloud run may ask the orchestrator to perform.
  *
- * Deliberately the two that cannot name their own destination:
+ * Deliberately the three that cannot name their own destination:
  *
  * - `reply` answers the conversation the run is handling, and the destination
  *   is supplied here, not by the caller.
+ * - `react` marks that same conversation's newest message with an emoji —
+ *   strictly less than `reply` (no content of its own), same injected target.
  * - `email_team` reaches the team roster, which the portal resolves.
  *
  * Everything else stays refused at placement (`control-api` in
@@ -72,7 +74,7 @@ import type { ControlCall, ControlResult } from "./protocol.js";
  * this list is a decision about what a container may make the orchestrator do,
  * so make it on purpose.
  */
-export const BROKERED_ACTIONS = ["reply", "email_team"] as const;
+export const BROKERED_ACTIONS = ["reply", "react", "email_team"] as const;
 
 export type BrokeredAction = (typeof BROKERED_ACTIONS)[number];
 
@@ -89,10 +91,12 @@ export function isBrokeredAction(action: string): action is BrokeredAction {
  * this action has no business setting cannot be smuggled in alongside a
  * legitimate `reply`.
  *
- * `replyTarget` is absent from `reply` on purpose — see `authorizeControlCall`.
+ * `replyTarget` is absent from `reply` and `react` on purpose — see
+ * `authorizeControlCall`.
  */
 const ALLOWED_FIELDS: Record<BrokeredAction, readonly string[]> = {
   reply: ["message", "replyAll"],
+  react: ["emoji"],
   email_team: ["to", "subject", "message", "html", "threadContext"],
 };
 
@@ -270,14 +274,14 @@ export function authorizeControlCall(
     if (payload[field] !== undefined) request[field] = payload[field];
   }
 
-  if (call.action === "reply") {
+  if (call.action === "reply" || call.action === "react") {
     if (scope.replyTarget === undefined) {
       return {
         refused: refusal(
           call.callId,
           409,
-          "This run has no conversation to reply to, so `reply` cannot be " +
-            "brokered. Its final text is delivered instead."
+          `This run has no conversation to ${call.action === "react" ? "react to" : "reply to"}, so ` +
+            `\`${call.action}\` cannot be brokered. Its final text is delivered instead.`
         ),
       };
     }

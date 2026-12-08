@@ -68,8 +68,11 @@ export interface ReplyTarget {
   externalId: string;
   /** Email: the inbound message to reply to (preserves In-Reply-To threading). */
   email?: { messageId: string };
-  /** Slack: the channel and thread to reply in. */
-  slack?: { channel: string; threadTs: string };
+  /**
+   * Slack: the channel and thread to reply in, plus the ts of the message
+   * itself — `react` needs the message, not the thread it sits in.
+   */
+  slack?: { channel: string; threadTs: string; messageTs?: string };
   /** Telegram: the chat and (optionally) the message to reply to. */
   telegram?: { chatId: string; replyToMessageId?: number };
   /** Linear: the agent session to post the response into. */

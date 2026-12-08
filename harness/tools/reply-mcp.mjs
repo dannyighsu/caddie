@@ -75,7 +75,43 @@ const tools = [
       required: ["message"],
     },
   },
+  {
+    name: "react",
+    description:
+      "Put an emoji reaction on the message you are currently handling — a silent acknowledgement, in place of a reply. " +
+      "Like `reply`, you do not choose what it lands on: the harness supplies the message, so it can only ever mark what was said to you. " +
+      "Use it when the person needs to know you have seen their message and acted, but a message of your own would add nothing they can't already see — " +
+      "most of all when the substance is somewhere they are already looking, e.g. you opened a coding session and its own channel or thread carries the work. " +
+      "A reaction is not a reply: if you have information of your own to give — something that happened, a decision, a question, anything not visible where you sent the work — call `reply` as well, or instead. " +
+      "Slack only (it is what Slack reactions are); on any other channel this fails and you should reply with words. " +
+      "`emoji` is a Slack emoji name without colons, e.g. \"eyes\", \"white_check_mark\", \"rocket\". Reacting twice with the same emoji is not an error.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        emoji: {
+          type: "string",
+          description:
+            "Slack emoji name, without colons — \"white_check_mark\", \"eyes\", \"rocket\". Must be an emoji that exists in the workspace.",
+        },
+      },
+      required: ["emoji"],
+    },
+  },
 ];
+
+/**
+ * Read the harness-injected destination. Shared by both tools: neither lets the
+ * agent name the conversation it acts on.
+ */
+function replyTarget() {
+  const raw = process.env.CADDIE_REPLY_TARGET;
+  if (!raw) return { error: "missing" };
+  try {
+    return { target: JSON.parse(raw) };
+  } catch {
+    return { error: "malformed" };
+  }
+}
 
 async function handleReply(args) {
   const { message, replyAll } = args;
@@ -89,8 +125,8 @@ async function handleReply(args) {
 
   // The reply target is injected by the harness (not agent-supplied), so a reply
   // can only land in the conversation this run is handling.
-  const rawTarget = process.env.CADDIE_REPLY_TARGET;
-  if (!rawTarget) {
+  const { target, error } = replyTarget();
+  if (error === "missing") {
     return {
       content: [
         {
@@ -103,10 +139,7 @@ async function handleReply(args) {
       isError: true,
     };
   }
-  let replyTarget;
-  try {
-    replyTarget = JSON.parse(rawTarget);
-  } catch {
+  if (error) {
     return {
       content: [{ type: "text", text: "Reply target is malformed." }],
       isError: true,
@@ -116,7 +149,7 @@ async function handleReply(args) {
   const res = await fetch(CONTROL_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "reply", replyTarget, message, replyAll }),
+    body: JSON.stringify({ action: "reply", replyTarget: target, message, replyAll }),
   });
 
   const result = await res.json();
@@ -133,8 +166,60 @@ async function handleReply(args) {
   };
 }
 
+async function handleReact(args) {
+  const { emoji } = args;
+
+  if (!emoji) {
+    return {
+      content: [{ type: "text", text: "Nothing done: `react` needs an `emoji` name, e.g. \"white_check_mark\"." }],
+      isError: true,
+    };
+  }
+
+  const { target, error } = replyTarget();
+  if (error === "missing") {
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            "This run has no conversation to react to — `react` doesn't apply here (e.g. a " +
+            "portal or scheduled run). Say it in your final message instead.",
+        },
+      ],
+      isError: true,
+    };
+  }
+  if (error) {
+    return {
+      content: [{ type: "text", text: "Reply target is malformed." }],
+      isError: true,
+    };
+  }
+
+  const res = await fetch(CONTROL_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "react", replyTarget: target, emoji }),
+  });
+
+  const result = await res.json();
+
+  if (!result.success) {
+    return {
+      content: [{ type: "text", text: `Failed to react: ${result.error ?? "unknown error"}` }],
+      isError: true,
+    };
+  }
+
+  return {
+    content: [{ type: "text", text: `Reacted with :${result.emoji ?? emoji}:.` }],
+  };
+}
+
 const handlers = {
   reply: handleReply,
+  react: handleReact,
 };
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
