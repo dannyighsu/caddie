@@ -93,6 +93,42 @@ function currentMessageLabel(identity: ResolvedIdentity): string {
 }
 
 /**
+ * The attachments a prompt built from this input will name — the ones
+ * referenced by an `[attachment:<fileName>]` marker in the window it renders.
+ *
+ * The same answer is needed twice. The prompt names the files, and the *run*
+ * has to carry them when it executes somewhere that can't see this disk: an
+ * ephemeral container gets their bytes with the run request
+ * (`AgentInput.attachments`, ../../harness/src/executor/attachments.ts).
+ * Deriving both from one function is what keeps "named in the prompt" and
+ * "sent to the container" from drifting — a path in the prompt whose bytes
+ * stayed behind is exactly the bug this exists to prevent. Shipping the
+ * thread's whole history of uploads every turn would be bytes nobody asked for.
+ */
+export function promptAttachments(
+  input: Pick<InboundPromptInput, "messages" | "text" | "attachments" | "continuing">,
+): Attachment[] {
+  if (!input.attachments || input.attachments.length === 0) return [];
+  // A continuing turn renders no history (the engine holds the real thing), so
+  // only the current message can reference a file.
+  const recent = input.continuing
+    ? []
+    : input.messages.length > 0
+      ? input.messages.slice(-HISTORY_WINDOW)
+      : [];
+  return referencedAttachments(recent, input.text, input.attachments);
+}
+
+function referencedAttachments(
+  windowMessages: Pick<Message, "content">[],
+  currentText: string,
+  attachments: Attachment[],
+): Attachment[] {
+  const windowText = windowMessages.map((m) => m.content).join("\n") + "\n" + currentText;
+  return attachments.filter((a) => windowText.includes(`[attachment:${a.fileName}]`));
+}
+
+/**
  * Build a prompt that includes conversation history for context.
  * Keeps recent messages (last N exchanges) to avoid blowing up the prompt.
  *
@@ -129,13 +165,10 @@ function buildPromptWithHistory(
   // Filter attachments to only those referenced in the conversation window
   // or the current message. Messages store [attachment:<fileName>] markers.
   if (attachments && attachments.length > 0) {
-    const windowText = recent.map((m) => m.content).join("\n") + "\n" + currentText;
-    const referencedAttachments = attachments.filter((a) =>
-      windowText.includes(`[attachment:${a.fileName}]`)
-    );
+    const referenced = referencedAttachments(recent, currentText, attachments);
 
-    if (referencedAttachments.length > 0) {
-      const attachmentLines = referencedAttachments.map((a) => {
+    if (referenced.length > 0) {
+      const attachmentLines = referenced.map((a) => {
         if (a.isImage) {
           return `Attached image: ${a.fileName} — saved to ${a.filePath} (read this file to view the image)`;
         }

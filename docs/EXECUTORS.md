@@ -190,6 +190,45 @@ portal's transcript view and the next turn of the conversation working for a run
 that executed elsewhere. Conversations are **sticky**: `conversations.executor`
 records where the first run was placed and later turns are pinned to it.
 
+## Attachments: the files a message brought with it
+
+A message's uploads are downloaded by the channel that received them — Slack,
+email and Telegram all write into the orchestrator's
+`runs/<month>/<day>/artifacts/<scope>/` — and the prompt names each one by its
+absolute path there. On the persistent executor that path *is* the file. In a
+container it is a path on another machine's disk, so the run that was handed a
+screenshot opens nothing and reports that it couldn't see it. Which is the worst
+shape a failure can take: the person watched the upload succeed.
+
+So this turn's attachments travel with the run, for the same reason the
+transcript does. `AgentInput.attachments` states the files the prompt refers to;
+the dispatcher reads their bytes into the run request, the runner writes them
+into its own workspace and **rewrites the paths in the prompt** to point there
+(`harness/src/executor/attachments.ts`). Nothing above the dispatcher knows
+which executor the run landed on, and the agent is never told a path it cannot
+read.
+
+Four details carry the weight:
+
+- **Only the files this turn's prompt names.** The filter is the prompt's own
+  (`[attachment:<name>]` markers in the rendered window — `promptAttachments` in
+  `portal/lib/inbound-prompt.ts`), so a thread with thirty images does not
+  re-ship thirty files on every turn. Both halves read it from one function, so
+  "named in the prompt" and "sent to the container" cannot drift.
+- **Placement mirrors the orchestrator's layout**, under `runs/`. That is
+  already a seeded path (`harness/src/executor/seeded-paths.ts`), so a coding
+  session's `git status` stays clean and a stray screenshot can't be committed
+  into somebody else's repository. A file from outside the workspace goes to
+  `runs/attachments/`, and a placement that would escape the workspace root is
+  refused by the runner rather than trusted.
+- **A file that can't travel says so.** Over the per-file ceiling (10 MB), over
+  the per-turn total (25 MB), or unreadable, and it is named in the prompt as
+  absent *with the reason*, instead of being left as a path that will fail to
+  open. "I couldn't see that file, it was too large" is an answer; an ENOENT
+  mid-turn is a mystery.
+- **Nothing goes the other way.** An artifact a cloud run produces is still the
+  run's own problem — the branch, or `artifacts-publish`. This is inbound only.
+
 ## Resume
 
 `claude --resume <sessionId>` reads a JSONL file under

@@ -14,18 +14,23 @@
  * 2. **It brings the conversation with it.** `input.sessionId` means the agent
  *    expects to continue a conversation whose transcript is on this disk and
  *    not in the container. It travels in the request. See ./transcript.ts.
- * 3. **It brings the results home.** The finished run's transcript is written
+ * 3. **It brings this turn's attachments.** A message's files are on this
+ *    machine's disk and the prompt names them by absolute path. The bytes go
+ *    out with the run and the runner repoints the prompt, so a screenshot
+ *    someone dropped in a thread is readable in the container too. See
+ *    ./attachments.ts.
+ * 4. **It brings the results home.** The finished run's transcript is written
  *    back into the orchestrator's `~/.claude/projects`, which is what makes a
  *    cloud run visible to `introspect`, to the portal's transcript view, and to
  *    the next turn of the same conversation.
- * 4. **The state the container can't keep travels both ways.** `input.branch`
+ * 5. **The state the container can't keep travels both ways.** `input.branch`
  *    goes out, telling the turn which branch its work is on; `result.branch`
  *    comes back, read off the work tree by the runner. The caller persists it
  *    on the conversation, so recovering a session whose disk is gone doesn't
  *    depend on the agent recalling a branch name. See ./protocol.ts and
  *    MAT-164.
  *
- * 5. **It brokers the control API.** A container cannot reach `/api/control`,
+ * 6. **It brokers the control API.** A container cannot reach `/api/control`,
  *    and that API must not become reachable — it is unauthenticated and its
  *    actions include `run`, `schedule` and `purge`. So the poll carries the
  *    control channel: the run queues a `reply` or an `email_team` inside the
@@ -34,7 +39,7 @@
  *    `reply` is supplied *here*, from the orchestrator's own record, and never
  *    travels into the container. See ./control-broker.ts and MAT-161.
  *
- * 6. **It proxies this machine's MCP servers.** The same poll carries a second
+ * 7. **It proxies this machine's MCP servers.** The same poll carries a second
  *    kind of call: `tools/list` and `tools/call` from the container's stub
  *    server, resolved against the capability declarations *here* and executed
  *    with the install's own credentials. Which servers a run may reach is its
@@ -66,6 +71,7 @@ import {
   type McpProxyHost,
   type McpProxySession,
 } from "./mcp-proxy.js";
+import { collectAttachments } from "./attachments.js";
 import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
 import { exportSession, restoreSession } from "./transcript.js";
 
@@ -451,9 +457,29 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     // code.
     const { scope, input: dispatchInput } = withheldReplyTarget(input);
 
+    // The files this turn's prompt names travel with it. They were downloaded
+    // on this machine and the prompt points at them here, which is a path the
+    // container doesn't have — so the bytes go out and the runner repoints the
+    // prompt at its own copy. See ./attachments.ts.
+    const attachments = await collectAttachments(input.attachments ?? [], workspace);
+    if (attachments.length > 0) {
+      const carried = attachments.filter((a) => a.content !== undefined).length;
+      console.log(
+        `[RemoteExecutor] Sending ${carried}/${attachments.length} attachment(s) ` +
+          `to the container` +
+          (carried < attachments.length
+            ? `; withheld: ${attachments
+                .filter((a) => a.content === undefined)
+                .map((a) => `${a.fileName} (${a.unavailable})`)
+                .join(", ")}`
+            : "")
+      );
+    }
+
     const request: RunRequest = {
       input: serializeInput(dispatchInput),
       env,
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(input.sessionId
         ? {
             transcript:

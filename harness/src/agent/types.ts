@@ -301,6 +301,34 @@ export interface AgentInput {
    * `currentTime` header.
    */
   now?: Date;
+  /**
+   * The files this run's prompt refers to, as records rather than as the
+   * sentences naming them.
+   *
+   * The prompt already tells the agent where each attachment is (see
+   * `portal/lib/inbound-prompt.ts`), and on the orchestrator that is the whole
+   * story. It isn't when the run lands in a container: that path is on another
+   * machine's disk. So the caller states the files alongside the prompt, and
+   * the ephemeral dispatcher carries their bytes with the run and rewrites the
+   * paths to where they are in the container — see
+   * ../executor/attachments.ts. Supply only what the prompt references;
+   * a thread's whole history of uploads is not this turn's attachments.
+   *
+   * Ignored by a `persistent` run, which is already looking at the right disk.
+   */
+  attachments?: InboundAttachment[];
+}
+
+/**
+ * A file that arrived with an inbound message, already downloaded by the
+ * channel that received it. `path` is absolute on the machine that downloaded
+ * it, which is what makes it something the dispatcher has to translate rather
+ * than something a container can use.
+ */
+export interface InboundAttachment {
+  fileName: string;
+  mimeType: string;
+  path: string;
 }
 
 /**

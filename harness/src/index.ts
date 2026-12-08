@@ -53,6 +53,7 @@ export type {
   TrustTier,
   Grant,
   RunIdentity,
+  InboundAttachment,
 } from "./agent/types.js";
 export { DEFAULT_GRANT } from "./agent/types.js";
 export type { RuntimeFactory } from "./runtime/types.js";
@@ -132,6 +133,19 @@ export {
   projectDirFor,
   type SessionTranscript,
 } from "./executor/transcript.js";
+// This turn's inbound files, carried to a container that cannot see the disk
+// they were downloaded to.
+export {
+  collectAttachments,
+  materializeAttachments,
+  describeMissingAttachments,
+  rewriteAttachmentPaths,
+  placementFor,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_BYTES,
+  type WireAttachment,
+  type MaterializedAttachments,
+} from "./executor/attachments.js";
 export {
   serializeInput,
   reviveInput,

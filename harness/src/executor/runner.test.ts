@@ -11,7 +11,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { createRunner } from "./runner.js";
@@ -335,5 +335,93 @@ describe("the runner's control broker", () => {
     release();
     await settled(runner, runId);
     delete process.env.CADDIE_CONTROL_URL;
+  });
+});
+
+/**
+ * Inbound attachments. A message's files were downloaded on the orchestrator
+ * and the prompt names them by their path *there*; this container has no such
+ * path, so the bytes travel with the run and the prompt is repointed at the
+ * copy here. Without it, the one thing a person attached is the one thing the
+ * run can't see. See ./attachments.ts.
+ */
+describe("the runner's handling of this turn's attachments", () => {
+  /** Run one turn with these attachments, and return the input the launcher got. */
+  async function turnWith(attachments: RunRequest["attachments"]): Promise<AgentInput> {
+    let launched: AgentInput | undefined;
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        launch: async (received: AgentInput) => {
+          launched = received;
+          return ok("done");
+        },
+      },
+    });
+    const runId = runner.start({
+      input: serializeInput({
+        ...input,
+        prompt:
+          "Attached image: shot.png — saved to /home/d/.caddie/runs/a/shot.png " +
+          "(read this file to view the image)",
+        attachments: [
+          {
+            fileName: "shot.png",
+            mimeType: "image/png",
+            path: "/home/d/.caddie/runs/a/shot.png",
+          },
+        ],
+      }),
+      env: {},
+      attachments,
+    });
+    for (let i = 0; i < 200 && runner.status(runId!)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runner.status(runId!)?.status).toBe("done");
+    return launched!;
+  }
+
+  it("writes the file and points the prompt at it", async () => {
+    const launched = await turnWith([
+      {
+        fileName: "shot.png",
+        mimeType: "image/png",
+        hostPath: "/home/d/.caddie/runs/a/shot.png",
+        relPath: "runs/a/shot.png",
+        content: Buffer.from("png-bytes").toString("base64"),
+      },
+    ]);
+
+    const local = join(ws, "runs/a/shot.png");
+    expect(readFileSync(local, "utf-8")).toBe("png-bytes");
+    expect(launched.prompt).toContain(`saved to ${local}`);
+    // The orchestrator's path is gone from the prompt: leaving it is what makes
+    // a run report an attachment it "couldn't open".
+    expect(launched.prompt).not.toContain("/home/d/.caddie");
+    // And the record travels with the same answer as the prose.
+    expect(launched.attachments?.[0].path).toBe(local);
+  });
+
+  it("tells the run when a file could not travel, instead of leaving a dead path", async () => {
+    const launched = await turnWith([
+      {
+        fileName: "huge.mp4",
+        mimeType: "video/mp4",
+        hostPath: "/home/d/.caddie/runs/a/huge.mp4",
+        relPath: "runs/a/huge.mp4",
+        unavailable: "it is 40.0 MB, over the 10.0 MB limit",
+      },
+    ]);
+
+    expect(launched.prompt).toContain("huge.mp4: it is 40.0 MB");
+    expect(launched.prompt).toContain("do not exist here");
+  });
+
+  it("leaves a turn with no attachments untouched", async () => {
+    const launched = await turnWith(undefined);
+    expect(launched.prompt).toContain("/home/d/.caddie/runs/a/shot.png");
   });
 });
