@@ -59,8 +59,12 @@ rm -rf "mounts/$NAME" "mounts/.meta/$NAME.json"
 
 ## Contributing changes
 
-`git push` is blocked for the containing caddie repo. It **is** allowed inside a
-mount — `cd mounts/<name> && git push` or `git -C mounts/<name> push`.
+`git push` is blocked for exactly one repo: the live caddie checkout this run is
+executing from, identified by the repo it is rather than by the path you name it
+with. It **is** allowed inside a mount — `cd mounts/<name> && git push` or
+`git -C mounts/<name> push` — and anywhere else. A push the hook can't resolve
+to a repo at all is refused too, so run it from inside the checkout you mean or
+name that checkout with `git -C <path>`.
 
 **Default to a pull request.** Push directly to the default branch only when the
 user explicitly asks you to.

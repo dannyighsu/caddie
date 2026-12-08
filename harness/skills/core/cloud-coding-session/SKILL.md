@@ -40,6 +40,33 @@ gh repo clone <owner>/<repo> .          # the dot matters
 git checkout <task-branch> 2>/dev/null || git checkout -b <task-branch>
 ```
 
+**Then keep your own home out of the checkout.** The workspace root is also
+where your `config/`, `.claude/`, `runs/`, `mounts/` and the rest are seeded, so
+a fresh clone there sees all of it as untracked files of the repo's. Write them
+into `.git/info/exclude` — never a `.gitignore`, which would be a change to
+someone else's codebase and would show up in your diff:
+
+```bash
+cat >> .git/info/exclude <<'EOF'
+/.claude/
+/.rag/
+/.playwright-mcp/
+/.env*
+/config/
+/conversations/
+/jobs/
+/state/
+/mounts/
+/runs/
+/tickets/
+/outreach/
+EOF
+git status --short          # should now show only your own work
+```
+
+Do this on the turn that clones. Later turns get the same block from the runner,
+which writes it before the turn starts.
+
 Then install what the repo needs (`pnpm install`, `npm ci`, `uv sync` — whatever
 it uses) before you start reading code, since you'll want the tests.
 
@@ -80,19 +107,26 @@ git commit -m "<what changed>"   # WIP is fine; existing beats tidy
 git push -u origin <task-branch>
 ```
 
+**This push is expected to work.** Pushing your own clone is allowed — the only
+repo a push is refused for is the live caddie checkout the harness itself runs
+from, which is never the one in your workspace. If a push *is* refused, read the
+message: it names the repo it thinks you are pushing. Report that rather than
+retrying it in a loop, and never reach for `--force`.
+
 Then report: the branch, what you changed, what you ran, what's left.
 
 A turn that ends without a push has thrown its work away, and the next turn will
 not know. If there is genuinely nothing to commit, say that rather than
 skipping the check.
 
-**There is a backstop, and reaching it is a failure.** If a turn ends with an
-uncommitted or unpushed tree, the runner commits and pushes it for you and
+**There is a backstop, and reaching it is the exception.** If a turn ends with
+an uncommitted or unpushed tree, the runner commits and pushes it for you and
 appends a line to your answer saying it had to — so the work survives, but the
-person is told your account of the turn was wrong. Work left on the default
-branch goes to `wip/<lane>` instead, because nothing here pushes to `main`. Do
-the push yourself: a WIP commit you wrote has a message that means something,
-and a turn that reports what it actually did doesn't need correcting.
+person is told your account of the turn was wrong. It stages the repo's own
+files only, skipping your seeded home, and work left on the default branch goes
+to `wip/<lane>`, because nothing here pushes to `main`. Do the push yourself: a
+WIP commit you wrote has a message that means something, and a turn that reports
+what it actually did doesn't need correcting.
 
 ## Opening the pull request
 

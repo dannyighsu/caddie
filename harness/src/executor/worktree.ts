@@ -31,10 +31,15 @@
  * - **Never rewrite anything.** No amend, no force, no rebase. Only a commit on
  *   top and a fast-forward push. A rejected push is reported, not retried with
  *   force.
+ * - **Never commit the agent's own home.** In a container the workspace root is
+ *   both the checkout and the place the launcher seeds `config/`, `.claude/` and
+ *   the rest into, so what gets staged is narrowed to the repo's own files. See
+ *   `seeded-paths.ts`.
  */
 
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { isSeededPath } from "./seeded-paths.js";
 
 const exec = promisify(execFile);
 
@@ -89,6 +94,9 @@ function safeRef(label: string): string {
   return label.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 60) || "unknown";
 }
 
+/** How many paths to hand one `git add`, so a big tree can't overrun ARG_MAX. */
+const ADD_BATCH = 200;
+
 /** Run a git command in the workspace. Rejects on a non-zero exit. */
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await exec("git", args, {
@@ -117,6 +125,30 @@ async function isDefaultBranch(cwd: string, branch: string): Promise<boolean> {
   const head = await ask(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
   if (head) return head.replace(/^origin\//, "") === branch;
   return DEFAULT_BRANCHES.has(branch);
+}
+
+/**
+ * Stage what the turn left behind, minus the agent's own home, and say whether
+ * anything ended up in the index.
+ *
+ * `add -u` first, with no pathspec filtering at all: every change to a path the
+ * repo *already tracks* belongs to the repo, so a project with a `config/` or a
+ * `.claude/` of its own keeps its edits, and deletions are staged too. Then the
+ * new files, with the seeded paths dropped — `ls-files --others` rather than a
+ * bare `add -A`, because at the workspace root `-A` sweeps up the install's
+ * standing instructions, its mounted repos and its message history and commits
+ * them into somebody else's repository. See seeded-paths.ts.
+ */
+async function stageRepoChanges(workspace: string): Promise<boolean> {
+  await git(workspace, ["add", "-u", "--", "."]);
+
+  const others = (await ask(workspace, ["ls-files", "-z", "--others", "--exclude-standard"])) ?? "";
+  const newFiles = others.split("\0").filter((p) => p !== "" && !isSeededPath(p));
+  for (let i = 0; i < newFiles.length; i += ADD_BATCH) {
+    await git(workspace, ["add", "--", ...newFiles.slice(i, i + ADD_BATCH)]);
+  }
+
+  return ((await ask(workspace, ["diff", "--cached", "--name-only"])) ?? "") !== "";
 }
 
 /**
@@ -167,6 +199,23 @@ export async function secureWorkTree(
       };
     }
 
+    // Stage before deciding there is anything to commit, and let the index
+    // answer rather than inferring it from `status`: everything the turn left
+    // behind may be in the agent's seeded home, which shares the workspace root
+    // with the checkout and is not ours to commit.
+    const hasStaged = dirty ? await stageRepoChanges(workspace) : false;
+
+    // A turn that dirtied nothing but the seeded home has nothing of the repo's
+    // to keep. Say so rather than pushing a HEAD the remote already has and
+    // telling the person their account of the turn was wrong.
+    if (!hasStaged && !unpushed) {
+      return {
+        kind: "clean",
+        branch,
+        commit: (await ask(workspace, ["rev-parse", "--short", "HEAD"])) ?? undefined,
+      };
+    }
+
     const onDefault = branch === DETACHED || (await isDefaultBranch(workspace, branch));
 
     // Work on the default branch (or a detached HEAD) goes to a branch of its
@@ -183,8 +232,7 @@ export async function secureWorkTree(
     }
 
     let committed = false;
-    if (dirty) {
-      await git(workspace, ["add", "-A"]);
+    if (hasStaged) {
       await git(workspace, [
         "commit",
         "--no-verify",
