@@ -118,6 +118,8 @@ export interface TeamMemberInput {
   emails?: string[];
   slackId?: string | null;
   telegramId?: string | null;
+  /** Their GitHub login, without the `@`. Resolves a PR review comment's author. */
+  githubLogin?: string | null;
 }
 
 /**
@@ -146,9 +148,9 @@ export async function addTeamMember(
     const isOwner = input.isOwner === true || !others;
     if (isOwner) await client.query(`UPDATE team_members SET is_owner = false WHERE is_owner`);
     await client.query(
-      `INSERT INTO team_members (id, name, emails, slack_id, telegram_id, is_owner)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [id, fields.name, fields.emails, fields.slackId, fields.telegramId, isOwner]
+      `INSERT INTO team_members (id, name, emails, slack_id, telegram_id, github_login, is_owner)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, fields.name, fields.emails, fields.slackId, fields.telegramId, fields.githubLogin, isOwner]
     );
     return id;
   });
@@ -161,9 +163,10 @@ export async function updateTeamMember(id: string, input: TeamMemberInput): Prom
     await assertUnique(client, id, fields);
     const { rowCount } = await client.query(
       `UPDATE team_members
-       SET name = $2, emails = $3, slack_id = $4, telegram_id = $5, updated_at = now()
+       SET name = $2, emails = $3, slack_id = $4, telegram_id = $5, github_login = $6,
+           updated_at = now()
        WHERE id = $1`,
-      [id, fields.name, fields.emails, fields.slackId, fields.telegramId]
+      [id, fields.name, fields.emails, fields.slackId, fields.telegramId, fields.githubLogin]
     );
     if (!rowCount) throw new TeamRosterError(`No member with id "${id}".`);
     return id;
@@ -207,6 +210,7 @@ interface NormalizedFields {
   emails: string[];
   slackId: string | null;
   telegramId: string | null;
+  githubLogin: string | null;
 }
 
 function normalize(input: TeamMemberInput): NormalizedFields {
@@ -222,17 +226,21 @@ function normalize(input: TeamMemberInput): NormalizedFields {
     emails,
     slackId: input.slackId?.trim() || null,
     telegramId: input.telegramId?.trim() || null,
+    // A login pasted as `@danny` is the same person as `danny`, and GitHub's
+    // own URLs carry neither the `@` nor a case, so both come off here. Stored
+    // lowercased, which is what `resolveGitHubIdentity` looks up.
+    githubLogin: input.githubLogin?.trim().replace(/^@+/, "").toLowerCase() || null,
   };
 }
 
 /**
- * Every email, Slack id and Telegram id resolves a sender to exactly one
- * member, so none may belong to two. Runs under the table lock `write` takes,
- * so two concurrent edits can't both pass.
+ * Every email, Slack id, Telegram id and GitHub login resolves a sender to
+ * exactly one member, so none may belong to two. Runs under the table lock
+ * `write` takes, so two concurrent edits can't both pass.
  */
 async function assertUnique(client: PoolClient, id: string, f: NormalizedFields): Promise<void> {
   const { rows } = await client.query(
-    `SELECT id, name, emails, slack_id, telegram_id FROM team_members WHERE id <> $1`,
+    `SELECT id, name, emails, slack_id, telegram_id, github_login FROM team_members WHERE id <> $1`,
     [id]
   );
   for (const other of rows) {
@@ -243,6 +251,9 @@ async function assertUnique(client: PoolClient, id: string, f: NormalizedFields)
     }
     if (f.telegramId && other.telegram_id === f.telegramId) {
       throw new TeamRosterError(`Telegram id ${f.telegramId} already belongs to ${other.name}.`);
+    }
+    if (f.githubLogin && other.github_login === f.githubLogin) {
+      throw new TeamRosterError(`GitHub login ${f.githubLogin} already belongs to ${other.name}.`);
     }
   }
 }
@@ -277,6 +288,7 @@ function rowToMember(row: Record<string, unknown>): TeamMember {
     emails: row.emails as string[],
     slackId: (row.slack_id as string | null) ?? undefined,
     telegramId: (row.telegram_id as string | null) ?? undefined,
+    githubLogin: (row.github_login as string | null) ?? undefined,
     isOwner: row.is_owner as boolean,
   };
 }

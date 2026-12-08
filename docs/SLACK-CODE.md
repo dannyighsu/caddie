@@ -124,6 +124,7 @@ it, and whether it is executing a turn right now.
 | `channel` | What `close_session` takes |
 | `activeRun` | Present only while a turn is executing (`runId`, `startedAt`, `runningForMinutes`), read from the ledger rather than the conversation row. **Read it first.** Without it the report could not tell a session part-way through a long first turn from one whose container never picked it up |
 | `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. `null` **together with no `activeRun`** is the interesting case: a session that never put work anywhere is one no PR-driven trigger can ever fire for. `null` *with* an `activeRun` means only that the turn hasn't ended yet, and its work may already be pushed |
+| `repo` | The `owner/name` the work is on, recorded when the session was opened (`conversations.repo`). With the branch it is what routes a review comment back to this session — see [GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md). `null` means no review comment will ever reach it. Unlike `branch` this is written at open time, so it says nothing about whether the session ever ran |
 | `idleDays` | Whole days since `updated_at`, floored — a threshold in days is what a sweep actually asks about |
 | `turns`, `lastActivityAt`, `ticket`, `profile`, `executor` | Context for the report |
 

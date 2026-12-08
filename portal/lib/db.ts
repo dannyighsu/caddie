@@ -76,6 +76,23 @@ export interface Conversation {
    * first turn hasn't landed yet.
    */
   branch: string | null;
+  /**
+   * The `owner/name` of the repo a coding session's work is on, recorded when
+   * the session is opened.
+   *
+   * The branch alone is not enough to find a session. Branch names collide
+   * across repos — `main`, `fix-the-poller` and anything named after a ticket
+   * all do — so a GitHub webhook matching on branch could wake the wrong
+   * session, and the code-channel sweep had to brute-force a list of candidate
+   * repos to find a branch's PR. `(repo, branch)` is the pair that identifies
+   * the work. Matched case-insensitively: GitHub treats an owner and a repo
+   * name that way, and the column keeps the case the caller gave so the portal
+   * and `list_sessions` show `MatildaAI/matilda` rather than a flattened copy.
+   *
+   * Null for conversations that aren't coding sessions, and for sessions opened
+   * before this was recorded or without naming a repo.
+   */
+  repo: string | null;
   title: string | null;
   external_id: string | null;
   messages: Message[];
@@ -186,10 +203,23 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'conversations' AND column_name = 'repo'
+  ) THEN
+    ALTER TABLE conversations ADD COLUMN repo TEXT;
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_conversations_updated
   ON conversations(updated_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_external
   ON conversations(external_id) WHERE external_id IS NOT NULL;
+-- The GitHub webhook's lookup: which session owns this repo's branch. Both
+-- sides are lowercased, as the query is (see getSessionByRepoBranch).
+CREATE INDEX IF NOT EXISTS idx_conversations_repo_branch
+  ON conversations(lower(repo), lower(branch)) WHERE repo IS NOT NULL AND branch IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS app_settings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -292,11 +322,24 @@ CREATE TABLE IF NOT EXISTS team_members (
   emails TEXT[] NOT NULL DEFAULT '{}',
   slack_id TEXT UNIQUE,
   telegram_id TEXT UNIQUE,
+  -- Their GitHub login, without the at-sign. What a pull-request review comment
+  -- is resolved against; everyone else reviewing is a guest. See
+  -- lib/github-handler.ts.
+  github_login TEXT UNIQUE,
   is_owner BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_owner ON team_members(is_owner) WHERE is_owner;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'team_members' AND column_name = 'github_login'
+  ) THEN
+    ALTER TABLE team_members ADD COLUMN github_login TEXT UNIQUE;
+  END IF;
+END $$;
 `;
 
 let schemaEnsured = false;
@@ -328,6 +371,89 @@ export async function createConversation(
      RETURNING *`,
     [id, profile ?? null, title, externalId ?? null, threadContext ? JSON.stringify(threadContext) : null]
   );
+  return rowToConversation(result.rows[0]);
+}
+
+/**
+ * Register the conversation for a session the harness is opening, as the
+ * authority on what it is.
+ *
+ * `createConversation`'s `ON CONFLICT … DO UPDATE SET updated_at` keeps whatever
+ * row is already there, which is right for a thread two inbound messages race
+ * on — both are the same conversation and either description of it will do. It
+ * is wrong for a session, and that difference cost a session its entire run on
+ * 2026-12-08: Slack's origin context block reached the inbound path first, so
+ * the row for the new code channel was created from *that message* — titled
+ * after the context block, on no profile — and `open_session` adopted it. A
+ * conversation with no profile gets no executor, so the session never ran, and
+ * nothing said so.
+ *
+ * `open_session` created the channel moments earlier, so no legitimate earlier
+ * conversation for it can exist and there is nothing to preserve: the session's
+ * own title and profile are written whether the row is new or not. The guard in
+ * ./self-posts is what stops the racing message existing at all; this is what
+ * makes the session correct even if one ever does again.
+ *
+ * Only for a channel the harness just created. An inbound message still uses
+ * `createConversation`, where keeping the existing row is the right rule.
+ */
+export async function registerSessionConversation(input: {
+  externalId: string;
+  title: string;
+  profile: string;
+  /** The `owner/name` the session's work is on, when the brief named one. */
+  repo?: string;
+}): Promise<Conversation> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `INSERT INTO conversations (id, profile, title, external_id, repo, messages)
+     VALUES ($1, $2, $3, $4, $5, '[]'::jsonb)
+     ON CONFLICT (external_id) WHERE external_id IS NOT NULL DO UPDATE
+       SET profile = EXCLUDED.profile,
+           title = EXCLUDED.title,
+           repo = COALESCE(EXCLUDED.repo, conversations.repo),
+           updated_at = now()
+     RETURNING *`,
+    [uuid(), input.profile, input.title, input.externalId, input.repo ?? null]
+  );
+  return rowToConversation(result.rows[0]);
+}
+
+/**
+ * The open code-channel session whose work is on this repo and branch, or null.
+ *
+ * This is what a GitHub review comment is routed by: the PR carries a head
+ * branch and a repo, and the session that owns them is the one whose turn the
+ * feedback should be. Both halves are needed — branch names collide across
+ * repos — and both are compared lowercased, since GitHub does not distinguish
+ * `MatildaAI/matilda` from `matildaai/matilda` and a branch recorded off a work
+ * tree should not have to match a webhook's byte for byte.
+ *
+ * Restricted to **code-channel** conversations (the two-segment `slack:C123`
+ * shape; see ./session-sweep) because those are the sessions: a thread
+ * conversation that happens to have touched the same branch is not one, and
+ * waking it would put review feedback in somebody's DM.
+ *
+ * Most recently touched first, and only one is returned. Two live sessions on
+ * one repo and branch would be two agents in one branch's worth of work, which
+ * the lane gate exists to prevent; if it ever happens, the one being worked on
+ * is the better guess than the one that was abandoned.
+ */
+export async function getSessionByRepoBranch(
+  repo: string,
+  branch: string
+): Promise<Conversation | null> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT * FROM conversations
+      WHERE lower(repo) = lower($1)
+        AND lower(branch) = lower($2)
+        AND external_id ~ '^slack:[^:]+$'
+      ORDER BY updated_at DESC
+      LIMIT 1`,
+    [repo, branch]
+  );
+  if (result.rows.length === 0) return null;
   return rowToConversation(result.rows[0]);
 }
 
@@ -706,6 +832,7 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
     session_id: row.session_id as string | null,
     executor: (row.executor as string | null) ?? null,
     branch: (row.branch as string | null) ?? null,
+    repo: (row.repo as string | null) ?? null,
     title: row.title as string | null,
     external_id: (row.external_id as string | null) ?? null,
     messages: (typeof row.messages === "string"

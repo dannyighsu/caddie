@@ -7,7 +7,8 @@ TAILNET_PORT ?= 8443
 # is served to the tailnet + localhost only. Keep this list minimal — it is the
 # entire public attack surface.
 FUNNEL_PATHS := /api/telegram/webhook /api/chat/plugins/slack/interactions \
-                /api/chat/plugins/linear/webhook /api/chat/plugins/linear/oauth_redirect
+                /api/chat/plugins/linear/webhook /api/chat/plugins/linear/oauth_redirect \
+                /api/github/webhook
 
 # Stand up an install on this machine: host tools, dependencies, Postgres and
 # Redis, this machine's values, the vault's secrets, then `make doctor`.
@@ -213,13 +214,14 @@ rag-rebuild:
 	fi
 
 # Add a team member without a browser (the portal's /settings does the same):
-#   make team-add NAME="Alex" EMAIL="alex@example.com,alt@example.com" [SLACK=U0123] [TELEGRAM=123] [ID=alex] [OWNER=1]
+#   make team-add NAME="Alex" EMAIL="alex@example.com,alt@example.com" [SLACK=U0123] [TELEGRAM=123] [GITHUB=alexsmith] [ID=alex] [OWNER=1]
 # The first member added is the owner. Restart a running portal afterwards.
 team-add:
-	@test -n "$(NAME)" || { echo 'usage: make team-add NAME="Alex" EMAIL="alex@example.com" [SLACK=…] [TELEGRAM=…] [ID=…] [OWNER=1]'; exit 1; }
+	@test -n "$(NAME)" || { echo 'usage: make team-add NAME="Alex" EMAIL="alex@example.com" [SLACK=…] [TELEGRAM=…] [GITHUB=…] [ID=…] [OWNER=1]'; exit 1; }
 	cd portal && node --no-warnings scripts/team-add.ts --name "$(NAME)" \
 		$(if $(EMAIL),--email "$(EMAIL)") $(if $(SLACK),--slack "$(SLACK)") \
-		$(if $(TELEGRAM),--telegram "$(TELEGRAM)") $(if $(ID),--id "$(ID)") $(if $(OWNER),--owner)
+		$(if $(TELEGRAM),--telegram "$(TELEGRAM)") $(if $(GITHUB),--github "$(GITHUB)") \
+		$(if $(ID),--id "$(ID)") $(if $(OWNER),--owner)
 
 # Print a link that creates the Slack app from portal/slack-app-manifest.yml.
 # Comment lines are stripped to keep the URL short.

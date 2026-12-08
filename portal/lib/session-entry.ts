@@ -57,6 +57,41 @@ export function resolveSessionProfile(
   };
 }
 
+/**
+ * A repo reference as it is stored on a session and matched against a webhook:
+ * `owner/name`, with anything around it stripped off.
+ *
+ * Briefs name a repo in every shape people write it — a clone URL, a GitHub
+ * page, a bare `owner/name`, sometimes with a `.git` on the end — and the thing
+ * a webhook delivers is `repository.full_name`. So one shape is chosen and
+ * everything is reduced to it. The case the caller gave is kept, since that is
+ * what `list_sessions` and the portal show; matching is case-insensitive in SQL
+ * (see `getSessionByRepoBranch`), which is how GitHub treats it.
+ *
+ * Returns undefined for anything that isn't recognizably one repo, rather than
+ * guessing: a session with no repo recorded is a session a webhook won't match,
+ * which is a dull failure. A session recorded against the *wrong* repo could
+ * put one PR's review feedback into another's lane.
+ */
+export function normalizeRepo(input: string | undefined): string | undefined {
+  const raw = (input ?? "").trim();
+  if (!raw) return undefined;
+  const path = raw
+    // git@github.com:owner/name.git
+    .replace(/^[a-z0-9._-]+@[^:]+:/i, "")
+    // https://github.com/owner/name, with any /tree/..., /pull/... after it
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+    .replace(/^[^/]*github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  const parts = path.split("/").filter(Boolean);
+  if (parts.length < 2) return undefined;
+  const [owner, name] = parts;
+  const ok = /^[A-Za-z0-9._-]+$/;
+  if (!ok.test(owner) || !ok.test(name)) return undefined;
+  return `${owner}/${name}`;
+}
+
 /** The conversation key for a Slack thread, as the inbound handler builds it. */
 export function sessionExternalId(channel: string, threadTs: string): string {
   return `slack:${channel}:${threadTs}`;

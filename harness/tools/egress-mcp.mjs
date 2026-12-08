@@ -158,6 +158,11 @@ const tools = [
           description:
             "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one channel however often a session is opened for it. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
         },
+        repo: {
+          type: "string",
+          description:
+            "The repo the work is on, as 'owner/name' (e.g. 'MatildaAI/matilda'); a GitHub URL is accepted too. Recorded on the session next to its branch, which is what lets a review comment on its pull request come back to it as a turn — so a session opened without this hears nothing when its PR is reviewed. Pass it whenever the brief names one repo. Leave unset for work that spans several, or none.",
+        },
         codeChannel: {
           type: "boolean",
           description:
@@ -195,7 +200,7 @@ const tools = [
     description:
       "List the CODING SESSIONS whose Slack Code channels are still open — the sessions you have opened and not closed. " +
       "Slack never archives a code channel itself and `close_session` is a deliberate call, so finished sessions sit in everyone's sidebar until something notices them; this is how you find out which ones exist. " +
-      "Each result has: channel (what close_session takes), channelName, ticket, conversationId, title, profile, executor, branch, turns, createdAt, lastActivityAt and idleDays. " +
+      "Each result has: channel (what close_session takes), channelName, ticket, conversationId, title, profile, executor, repo, branch, turns, createdAt, lastActivityAt and idleDays. " +
       "**Read `activeRun` before anything else.** When it is present the session is executing a turn right now (`runId`, `startedAt`, `runningForMinutes`), and `profile`/`executor`/`branch` may still be null simply because all three are written when a run finishes — so a session mid-first-turn looks exactly like one that never started. A session with `activeRun` is working: do not call it dead, do not reopen it, and do not archive it. `runningForMinutes` is elapsed time only — a cloud run reports no progress home, so a long turn is normal and is never by itself evidence of a hang. " +
       "`branch` is next: a session with a branch has work you can look up a PR for (`gh pr list --head <branch>`). `branch: null` AND no `activeRun` is the case nothing else will ever catch — a session that put work nowhere and is not working now. Note the branch is recorded when a turn ends, so a running session's work may already be pushed under a branch this does not yet name; check the remote (`git ls-remote --heads <remote>`) before concluding nothing was produced. " +
       "This decides nothing — whether a session is finished means reading its PR and its last turns, and that is yours to judge. A session whose channel could not be read is still listed, marked `slackUnknown`, so a transient Slack failure never hides a stalled session. " +
@@ -764,6 +769,7 @@ async function handleOpenSession(args) {
     ...(channel && { slackChannel: channel }),
     ...(args.title && { title: args.title }),
     ...(args.ticket && { ticket: args.ticket }),
+    ...(args.repo && { repo: args.repo }),
     ...(args.codeChannel !== undefined && { codeChannel: args.codeChannel }),
     ...(originMessageTs && { originMessageTs }),
   });

@@ -18,6 +18,17 @@
  * off, so the brief holds the first place in line and a message that arrives
  * meanwhile queues behind it. See ./lane-gate.
  *
+ * Opening a code channel also has to keep the channel's own bootstrap out of
+ * the channel's inbound path, because a code channel takes every message in it
+ * as a turn. Two posts go in here (the opening brief, and Slack's own origin
+ * context block) and both came back as turns until the guard in ./self-posts
+ * existed — the context block attributed to the person who asked, and early
+ * enough to create the conversation row itself and leave the session with no
+ * profile and no run. So: the echo is expected before the channel is created,
+ * the channel is muted from the moment it has an id until its session is
+ * registered, and the registration is authoritative
+ * (`registerSessionConversation`). See ./self-posts for the whole account.
+ *
  * The rules live in ./session-entry, which is pure and tested. This file is the
  * part that talks to Slack, the database and the launcher.
  */
@@ -36,8 +47,7 @@ import {
   channelState,
 } from "./slack";
 import {
-  createConversation,
-  getConversationByExternalId,
+  registerSessionConversation,
   appendMessages,
   getSetting,
   listCodeChannelConversations,
@@ -46,6 +56,7 @@ import { getAgentConfig } from "./harness";
 import { handleInboundMessage } from "./messaging";
 import { portalIdentity, type UserId } from "./identity";
 import {
+  normalizeRepo,
   resolveSessionProfile,
   sessionExternalId,
   sessionTitle,
@@ -67,6 +78,7 @@ import {
 } from "./session-sweep";
 import { runningRunsByExternalId } from "./job-ledger";
 import { claimLane } from "./lane-gate";
+import { beginBootstrap, endBootstrap, expectOriginEcho } from "./self-posts";
 import { randomUUID } from "node:crypto";
 
 export interface OpenSlackSessionInput {
@@ -80,6 +92,14 @@ export interface OpenSlackSessionInput {
   title?: string;
   /** The team member the session's runs are attributed to. */
   portalOwner: UserId;
+  /**
+   * The repo the session's work is on, as `owner/name` or any URL that names
+   * one. Recorded on the conversation next to the branch, which is what lets a
+   * GitHub review comment find this session again — on `(repo, branch)`, since
+   * branch names collide across repos. Normalized by `normalizeRepo`; one that
+   * isn't recognizably a repo is left unrecorded rather than guessed at.
+   */
+  repo?: string;
   /**
    * The ticket this session is for, e.g. `MAT-161`. Given one, the session gets
    * its own Slack Code channel named for the ticket instead of a thread. Omitted,
@@ -108,6 +128,8 @@ export type OpenSlackSessionResult =
       externalId: string;
       profile: string;
       executor: string;
+      /** The repo recorded on the session, when the brief named one. */
+      repo?: string;
       requiresMention: boolean;
       /** Code channel only: its display name, the ticket it is for, and who was invited. */
       channelName?: string;
@@ -145,6 +167,11 @@ export async function openSlackSession(
   const check = resolveSessionProfile(agent, input.profile);
   if (!check.ok) return { success: false, error: check.error };
 
+  const repo = normalizeRepo(input.repo);
+  if (input.repo && !repo) {
+    console.warn(`[Sessions] "${input.repo}" isn't a repo reference; opening the session without one`);
+  }
+
   // Every session gets a code channel of its own, ticket or not; a thread is
   // what `codeChannel: false` asks for. A code channel that can't be created is
   // a reason to fall back, not to fail: the session still opens, in a thread,
@@ -171,6 +198,7 @@ export async function openSlackSession(
       sessionId: route.sessionId,
       profile: check.profile,
       executor: check.executor,
+      repo,
     });
     if (opened.success) return opened;
     fellBackToThread = opened.error;
@@ -221,10 +249,16 @@ export async function openSlackSession(
   // already carries the profile. A reply that arrives while the first turn is
   // still going finds it too, and is refused by the lane rather than starting a
   // second run in the same container.
+  // Registered as the authority, as the code-channel path is: the seed post
+  // that names this thread was made a line ago, so a row already under this key
+  // is something that raced us rather than a conversation worth preserving.
   const externalId = sessionExternalId(channel, threadTs);
-  const existing = await getConversationByExternalId(externalId);
-  const conversation =
-    existing ?? (await createConversation(sessionTitle(input.task, input.title), externalId, check.profile));
+  const conversation = await registerSessionConversation({
+    externalId,
+    title: sessionTitle(input.task, input.title),
+    profile: check.profile,
+    ...(repo && { repo }),
+  });
 
   // The brief's place in the lane queue, taken synchronously — no `await`
   // between the conversation existing and this — so a reply that arrives while
@@ -278,6 +312,7 @@ export async function openSlackSession(
     externalId,
     profile: check.profile,
     executor: check.executor,
+    ...(repo && { repo }),
     requiresMention: mustMention,
     ...(fellBackToThread && { fellBackToThread }),
   };
@@ -310,8 +345,17 @@ async function openCodeChannelSession(opts: {
   sessionId: string;
   profile: string;
   executor: string;
+  /** Normalized `owner/name`, or undefined when the brief named no repo. */
+  repo?: string;
 }): Promise<OpenSlackSessionResult> {
-  const { input, name, ticket, sessionId, profile, executor } = opts;
+  const { input, name, ticket, sessionId } = opts;
+
+  // Slack renders the origin link as a message *in the new channel*, quoting the
+  // asking message and attributed to its author — so it is expected here, before
+  // the create call, rather than recognized afterwards. The echo can be in
+  // flight before `created.channelId` exists, which is the one race the
+  // channel-scoped mute below cannot close on its own. See ./self-posts.
+  expectOriginEcho(input.origin);
 
   // The origin link is what gets the requester invited (Slack invites the origin
   // message's author itself) and what lets the closing report be shared back on
@@ -326,6 +370,36 @@ async function openCodeChannelSession(opts: {
     return { success: false, error: codeChannelRefusal(created.code, created.needed, ticket) };
   }
   const channel = created.channelId;
+
+  // Mute the channel synchronously — no `await` between learning its id and
+  // this — so anything Slack has already written into it loses the race instead
+  // of winning it. Lifted once the session's conversation is registered and its
+  // lane claimed, below; it also expires on its own, so a failed open costs a
+  // couple of muted minutes rather than a permanently deaf channel.
+  beginBootstrap(channel);
+  try {
+    return await finishCodeChannelSession({ ...opts, channel });
+  } finally {
+    endBootstrap(channel);
+  }
+}
+
+/**
+ * The rest of opening a code channel, with the channel muted for its duration.
+ * Split out so `beginBootstrap`/`endBootstrap` wrap every path out of it,
+ * including the failure returns — a channel left muted by an early return would
+ * swallow the person's first real message.
+ */
+async function finishCodeChannelSession(opts: {
+  input: OpenSlackSessionInput;
+  name: string;
+  ticket?: string;
+  profile: string;
+  executor: string;
+  repo?: string;
+  channel: string;
+}): Promise<OpenSlackSessionResult> {
+  const { input, name, ticket, profile, executor, repo, channel } = opts;
 
   // Slack invites the bot as part of creation, and the origin author if there
   // was an origin. Neither covers the person this session is *for*, so invite
@@ -378,10 +452,17 @@ async function openCodeChannelSession(opts: {
   // message in the channel run the session's profile rather than
   // SLACK_CODE_CHANNEL_PROFILE, which is the install's default for a channel
   // Slack opened and knows nothing about this one.
+  // Written as the authority, not adopted: we created this channel moments ago,
+  // so a row already there is the artifact of a message that raced us, and
+  // keeping its title and its empty profile is what left a session unpinned and
+  // unrun. See `registerSessionConversation`.
   const externalId = codeChannelExternalId(channel);
-  const existing = await getConversationByExternalId(externalId);
-  const conversation =
-    existing ?? (await createConversation(sessionTitle(name, input.title), externalId, profile));
+  const conversation = await registerSessionConversation({
+    externalId,
+    title: sessionTitle(name, input.title),
+    profile,
+    ...(repo && { repo }),
+  });
 
   // Synchronously, as in the thread path: this is a channel the person can
   // already see and type in, and everything below here awaits. The brief holds
@@ -437,6 +518,7 @@ async function openCodeChannelSession(opts: {
     externalId,
     profile,
     executor,
+    ...(repo && { repo }),
     // Slack delivers every message in a code channel, mention or not.
     requiresMention: false,
     channelName: name,
