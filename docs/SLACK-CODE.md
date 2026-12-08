@@ -116,13 +116,14 @@ an archived channel can be reopened and the session resumes.
 A deliberate call needs something to prompt it, and the agent has no other way
 to see a channel it has forgotten about. `list_sessions` is that: every
 code-channel conversation that is still open, least recently touched first,
-with the branch its work is on and how many whole days since anything happened
-in it.
+with the branch its work is on, how many whole days since anything happened in
+it, and whether it is executing a turn right now.
 
 | Field | Why the sweep needs it |
 |---|---|
 | `channel` | What `close_session` takes |
-| `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. **`null` is the interesting case**: a session that never put work anywhere is one no PR-driven trigger can ever fire for |
+| `activeRun` | Present only while a turn is executing (`runId`, `startedAt`, `runningForMinutes`), read from the ledger rather than the conversation row. **Read it first.** Without it the report could not tell a session part-way through a long first turn from one whose container never picked it up |
+| `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. `null` **together with no `activeRun`** is the interesting case: a session that never put work anywhere is one no PR-driven trigger can ever fire for. `null` *with* an `activeRun` means only that the turn hasn't ended yet, and its work may already be pushed |
 | `idleDays` | Whole days since `updated_at`, floored — a threshold in days is what a sweep actually asks about |
 | `turns`, `lastActivityAt`, `ticket`, `profile`, `executor` | Context for the report |
 
@@ -137,6 +138,23 @@ says is not a code channel is dropped (`record_type` is the authority on what
 can be archived). A channel that cannot be read at all is **kept**, marked
 `slackUnknown` — a transient `conversations.info` failure must not make a real
 stalled session disappear from the report.
+
+One cross-check that can only *widen* it: the ledger is asked which of the
+surviving conversations has an `inbound` run still `running`, and the answer
+becomes `activeRun`. This is the one thing the conversation row cannot say.
+`profile`, `executor` and `branch` are all written when a run **finishes** —
+`branch` from the work tree the runner observed, by `lib/session-branch.ts`'s
+rule — so a session in the middle of its first turn reported all three null and
+was indistinguishable from a session that never ran. Those two states call for
+opposite actions (leave it alone; reopen it), and the report was being read off
+`branch: null` to choose between them. A ledger that cannot be reached degrades
+to the previous behaviour — no `activeRun` anywhere — rather than failing the
+call.
+
+`runningForMinutes` is elapsed time and nothing else. A cloud run sends no
+progress back to the orchestrator, so there is no signal here for whether a turn
+is working or wedged, and a long one is normal. The same caveat `list_runs`
+carries.
 
 The filter on `minIdleDays` is applied before Slack is asked about each channel,
 so a sweep for week-old sessions doesn't spend a `conversations.info` on every

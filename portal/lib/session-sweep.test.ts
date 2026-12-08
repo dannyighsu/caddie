@@ -1,10 +1,12 @@
 /**
  * The rules behind sweeping finished code channels.
  *
- * What's under test is the pair of things a sweep gets wrong in a way nobody
- * notices: which conversations are code channels at all (a thread *inside* one
- * is not a second session, and reporting it would offer to archive a channel
- * twice), and the idle arithmetic the agent reads against a day threshold.
+ * What's under test is the things a sweep gets wrong in a way nobody notices:
+ * which conversations are code channels at all (a thread *inside* one is not a
+ * second session, and reporting it would offer to archive a channel twice), the
+ * idle arithmetic the agent reads against a day threshold, and what it is told
+ * about a turn still executing — the field that separates a session working on
+ * its first turn from one that never started, which otherwise look identical.
  *
  * Run: node --test --experimental-strip-types lib/session-sweep.test.ts
  */
@@ -18,6 +20,7 @@ import {
   idleDays,
   summarizeSession,
   sortByIdle,
+  activeRunFor,
   type SessionRecord,
 } from "./session-sweep.ts";
 
@@ -165,4 +168,61 @@ test("an active session is filtered out of a sweep that asked for stalled ones",
     summarizeSession(row({ id: "stale", external_id: "slack:CBBB", updated_at: "2026-11-08T16:00:00Z" }), NOW)!,
   ];
   assert.deepEqual(sortByIdle(sessions, 7).map((s) => s.conversationId), ["stale"]);
+});
+
+
+// --- A turn still executing ---
+//
+// `profile`, `executor` and `branch` are all written when a run finishes, so a
+// session mid-first-turn reports all three null and reads exactly like a
+// session whose container never picked it up. These two states call for
+// opposite actions — leave it alone, or reopen it — so the report has to say
+// which one it is rather than leaving it to be guessed off `branch: null`.
+
+test("no in-flight run means no activeRun field at all", () => {
+  // Absent rather than `activeRun: null`: the session genuinely is not running,
+  // and an explicit null invites the same "is this nothing or is this unknown"
+  // misreading the field exists to end.
+  assert.equal(activeRunFor(undefined, NOW), undefined);
+});
+
+test("an in-flight run reports its id, start and elapsed minutes", () => {
+  const active = activeRunFor(
+    { id: "run-1", created_at: "2026-12-08T15:39:00Z" },
+    NOW
+  );
+  assert.deepEqual(active, {
+    runId: "run-1",
+    startedAt: "2026-12-08T15:39:00Z",
+    runningForMinutes: 21,
+  });
+});
+
+test("elapsed minutes are floored, not rounded", () => {
+  // 20m 59s is not 21 minutes. The agent reads this against how long a
+  // comparable turn took, and rounding up overstates a young run.
+  const active = activeRunFor(
+    { id: "run-1", created_at: "2026-12-08T15:39:01Z" },
+    NOW
+  );
+  assert.equal(active?.runningForMinutes, 20);
+});
+
+test("a run that started this instant reports zero, not a negative age", () => {
+  // A turn begun while the report was being assembled. Clamped for the same
+  // reason idleDays is: a negative age reads as a broken report.
+  const active = activeRunFor(
+    { id: "run-1", created_at: "2026-12-08T16:00:30Z" },
+    NOW
+  );
+  assert.equal(active?.runningForMinutes, 0);
+});
+
+test("an unparseable start time still reports the run as active", () => {
+  // The fact worth reporting is that a turn is executing. Losing that because
+  // the timestamp was malformed would put the session straight back into the
+  // ambiguity this field removes.
+  const active = activeRunFor({ id: "run-1", created_at: "not a date" }, NOW);
+  assert.equal(active?.runId, "run-1");
+  assert.equal(active?.runningForMinutes, 0);
 });

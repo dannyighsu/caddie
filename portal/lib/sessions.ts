@@ -61,9 +61,11 @@ import {
   summarizeSession,
   sortByIdle,
   ticketFromChannelName,
+  activeRunFor,
   type SessionRecord,
   type SessionSummary,
 } from "./session-sweep";
+import { runningRunsByExternalId } from "./job-ledger";
 import { claimLane } from "./lane-gate";
 import { randomUUID } from "node:crypto";
 
@@ -469,6 +471,15 @@ async function openCodeChannelSession(opts: {
  * A channel that can't be read at all is **kept**, with `slackUnknown`. A
  * transient `conversations.info` failure must not make a real stalled session
  * vanish from the report — that is the failure this exists to prevent.
+ *
+ * One cross-check that can only *add* information: the ledger is asked which of
+ * these conversations has a turn executing right now, and the answer goes on the
+ * summary as `activeRun`. Without it the report could not distinguish a session
+ * part-way through a long first turn from one whose container never picked it up
+ * — both show `profile`/`executor`/`branch` null, because all three are written
+ * when a run finishes. A ledger that can't be reached degrades to the old
+ * behaviour rather than failing the call: no `activeRun` on any session, which
+ * is what the report said before this existed.
  */
 export async function listSlackSessions(input: {
   minIdleDays?: number;
@@ -509,7 +520,30 @@ export async function listSlackSessions(input: {
     });
   }
 
-  return { success: true, count: sessions.length, sessions };
+  // Asked once for the whole report, and only for the sessions that survived
+  // the filters above. A ledger failure must not cost the caller the list:
+  // every other field is already gathered, and `activeRun` is additive.
+  //
+  // A session that calls this from inside its own code channel sees itself
+  // marked active, which is the true answer and not filtered out: the run
+  // asking is a turn executing in that conversation.
+  let running = new Map<string, { id: string; created_at: string }>();
+  try {
+    running = await runningRunsByExternalId(
+      sessions.map((s) => codeChannelExternalId(s.channel))
+    );
+  } catch (err) {
+    console.error(`[Sessions] Could not read in-flight runs for the session list:`, err);
+  }
+
+  return {
+    success: true,
+    count: sessions.length,
+    sessions: sessions.map((s) => {
+      const active = activeRunFor(running.get(codeChannelExternalId(s.channel)), now);
+      return active ? { ...s, activeRun: active } : s;
+    }),
+  };
 }
 
 /**
