@@ -591,3 +591,38 @@ describe("steering the turn in flight", () => {
     expect(runner.status(runId)?.result?.success).toBe(true);
   });
 });
+
+/**
+ * The trust gate. Claude Code discards a project's own `.claude/settings.json`
+ * until the directory has been trusted, and the only two ways to trust one —
+ * answer an interactive dialog, or have a record in `~/.claude.json` — are both
+ * unavailable in a container: nobody is at a terminal, and the home directory
+ * dies with the instance. So the runner records it, every run. See
+ * ./workspace-trust.ts for why that is the right answer rather than a
+ * loosening.
+ */
+describe("the runner's workspace trust", () => {
+  it("trusts the workspace before the turn starts", async () => {
+    let trustedAtLaunch: boolean | undefined;
+    await turn(async () => {
+      const config = JSON.parse(readFileSync(join(root, ".claude.json"), "utf-8"));
+      trustedAtLaunch = config.projects?.[ws]?.hasTrustDialogAccepted;
+      return ok("done");
+    });
+
+    // Before, not after: the CLI reads trust at startup, so a record written
+    // once the turn is already running is a record written too late.
+    expect(trustedAtLaunch).toBe(true);
+  });
+
+  it("runs the turn anyway when the trust record cannot be written", async () => {
+    // A container whose home is unwritable gets a degraded run — the repo's own
+    // settings are ignored — not no run at all.
+    mkdirSync(join(root, ".claude.json"), { recursive: true });
+
+    const result = await turn(async () => ok("done"));
+
+    expect(result.success).toBe(true);
+    expect(result.rawText).toContain("done");
+  });
+});
