@@ -744,9 +744,7 @@ async function handleOpenSession(args) {
     result.kind === "code-channel"
       ? `Session opened on profile "${result.profile}" (${result.executor}) in its own Slack Code channel ` +
         `${result.channel} — "${result.channelName}". Every message there is a turn, no mention needed.` +
-        (result.invited === false
-          ? " WARNING: the person could NOT be added to the channel, so they can't see it — tell them, and that it needs a `channels:manage` scope and a reinstall."
-          : "")
+        (result.inviteProblem ? ` WARNING: ${result.inviteProblem} Tell them.` : "")
       : `Session opened on profile "${result.profile}" (${result.executor}) in channel ${result.channel}, ` +
         `thread ${result.threadTs}.${mention}` +
         (result.fellBackToThread

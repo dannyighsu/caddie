@@ -47,6 +47,7 @@ import {
   decideSessionRoute,
   codeChannelSeedPost,
   codeChannelRefusal,
+  codeChannelInviteProblem,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
 import { claimLane } from "./lane-gate";
@@ -95,6 +96,8 @@ export type OpenSlackSessionResult =
       channelName?: string;
       ticket?: string;
       invited?: boolean;
+      /** Set when the explicit invite didn't go through, saying why and what it means. */
+      inviteProblem?: string;
       /** Set when a code channel was wanted but couldn't be created, and why. */
       fellBackToThread?: string;
     }
@@ -296,12 +299,17 @@ async function openCodeChannelSession(opts: {
   // was an origin. Neither covers the person this session is *for*, so invite
   // them explicitly; `already_in_channel` comes back as success.
   const memberSlackId = slackIdForMember(input.portalOwner);
-  const invite = memberSlackId ? await inviteToChannel(channel, [memberSlackId]) : { ok: false };
-  if (!invite.ok) {
-    console.warn(
-      `[Sessions] Could not add ${input.portalOwner} to ${channel}` +
-        (memberSlackId ? "" : " (no Slack id on the roster)"),
-    );
+  const invite: { ok: boolean; code?: string; needed?: string } = memberSlackId
+    ? await inviteToChannel(channel, [memberSlackId])
+    : { ok: false, code: "no_slack_id" };
+  // Why it failed is carried out to the caller rather than flattened to a
+  // boolean: the agent tells the person what to do about it, and the causes
+  // need different things done.
+  const inviteProblem = invite.ok
+    ? undefined
+    : codeChannelInviteProblem(invite.code, invite.needed, Boolean(input.origin));
+  if (inviteProblem) {
+    console.warn(`[Sessions] Could not add ${input.portalOwner} to ${channel}: ${inviteProblem}`);
   }
 
   const body = codeChannelSeedPost({ task: input.task, profile, ticket });
@@ -396,6 +404,7 @@ async function openCodeChannelSession(opts: {
     channelName: name,
     ...(ticket && { ticket }),
     invited: invite.ok,
+    ...(inviteProblem && { inviteProblem }),
   };
 }
 
