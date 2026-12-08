@@ -34,12 +34,31 @@ export interface CapabilityDefinition {
    * Omit for a capability that runs anywhere, which is nearly all of them.
    */
   requirements?: CapabilityRequirement[];
-  /** MCP server config. Omit for flag-only capabilities (e.g., chrome). */
-  server?: {
-    command: string;
-    args: string[];
-    env?: Record<string, string>;
-  };
+  /**
+   * MCP server config. Omit for flag-only capabilities (e.g., chrome).
+   *
+   * Two transports. A **local** server names a `command` and `args`; a
+   * **hosted** one sets `"transport": "http"` and names a `url` with the
+   * `headers` it authenticates by, and is dialed directly rather than wrapped
+   * in a local proxy process. See MCPServerConfig in ../runtime/types.ts for
+   * why the wrapper is gone.
+   */
+  server?: CapabilityServer;
+}
+
+export type CapabilityServer = CapabilityStdioServer | CapabilityHttpServer;
+
+export interface CapabilityStdioServer {
+  transport?: "stdio";
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+export interface CapabilityHttpServer {
+  transport: "http";
+  url: string;
+  headers?: Record<string, string>;
 }
 
 const ENV_VAR_PATTERN = /\$\{([^}]+)\}/g;
@@ -76,6 +95,13 @@ function resolveEnvRecord(
     resolved[key] = resolveEnvVars(value, missingVars, provided);
   }
   return resolved;
+}
+
+/** Narrow a capability's declared server to the hosted kind. */
+export function isHttpCapabilityServer(
+  server: CapabilityServer
+): server is CapabilityHttpServer {
+  return server.transport === "http";
 }
 
 /**
@@ -149,18 +175,32 @@ export async function resolveCapabilities(
       }
 
       const missingVars = new Set<string>();
-      const server = {
-        command: resolveEnvVars(def.server.command, missingVars, provided),
-        args: def.server.args.map((a) => {
-          const resolved = resolveEnvVars(a, missingVars, provided);
-          // Resolve relative paths against the capabilities directory
-          if (resolved.startsWith("./") || resolved.startsWith("../")) {
-            return resolve(capabilitiesDir, resolved);
+      // A hosted server resolves its url and headers; the credential is in a
+      // header, so the same missing-variable rule covers it and an
+      // unconnected Linear is an absent capability rather than one mounted
+      // with an empty bearer token.
+      const server: MCPServerConfig = isHttpCapabilityServer(def.server)
+        ? {
+            transport: "http",
+            url: resolveEnvVars(def.server.url, missingVars, provided),
+            headers: def.server.headers
+              ? resolveEnvRecord(def.server.headers, missingVars, provided)
+              : undefined,
           }
-          return resolved;
-        }),
-        env: def.server.env ? resolveEnvRecord(def.server.env, missingVars, provided) : undefined,
-      };
+        : {
+            command: resolveEnvVars(def.server.command, missingVars, provided),
+            args: def.server.args.map((a) => {
+              const resolved = resolveEnvVars(a, missingVars, provided);
+              // Resolve relative paths against the capabilities directory
+              if (resolved.startsWith("./") || resolved.startsWith("../")) {
+                return resolve(capabilitiesDir, resolved);
+              }
+              return resolved;
+            }),
+            env: def.server.env
+              ? resolveEnvRecord(def.server.env, missingVars, provided)
+              : undefined,
+          };
 
       // A capability whose credentials are unset is NOT mounted. Mounting it
       // anyway would hand the agent tools that authenticate with an empty

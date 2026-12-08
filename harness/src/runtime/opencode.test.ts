@@ -234,6 +234,43 @@ describe("OpenCodeRuntime", () => {
       expect(config.mcp.servers.reply.codemode).toBe(false);
     });
 
+    it("mounts a hosted MCP server as a remote server with its headers", () => {
+      const config = buildConfig(
+        input({
+          mcpServers: {
+            linear: {
+              transport: "http",
+              url: "https://mcp.linear.app/mcp",
+              headers: { Authorization: "Bearer tok" },
+            },
+          },
+        })
+      );
+      expect(config.mcp.servers.linear).toMatchObject({
+        type: "remote",
+        url: "https://mcp.linear.app/mcp",
+        headers: { Authorization: "Bearer tok" },
+        enabled: true,
+        codemode: false,
+      });
+      expect(config.mcp.servers.linear.command).toBeUndefined();
+      expect(config.mcp.servers.linear.environment).toBeUndefined();
+    });
+
+    it("turns OAuth auto-detection off on a hosted server, which a headless run cannot finish", () => {
+      const config = buildConfig(
+        input({
+          mcpServers: {
+            linear: { transport: "http", url: "https://mcp.linear.app/mcp" },
+          },
+        })
+      );
+      // opencode starts a dynamic client registration flow on a 401. There is
+      // nobody to complete it, so a rejected token must fail rather than hang
+      // — which is the whole of MAT-169.
+      expect(config.mcp.servers.linear.oauth).toBe(false);
+    });
+
     it("omits the mcp block entirely when nothing is mounted", () => {
       expect(buildConfig(input()).mcp).toBeUndefined();
     });

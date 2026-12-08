@@ -48,6 +48,7 @@ import { spawn } from "child_process";
 import { mkdirSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
+import { isHttpServer } from "./types.js";
 import type {
   AgentRuntime,
   AgentRuntimeInput,
@@ -393,15 +394,29 @@ export class OpenCodeRuntime implements AgentRuntime {
   private buildConfig(input: AgentRuntimeInput): Record<string, unknown> {
     const mcp: Record<string, unknown> = {};
     for (const [name, server] of Object.entries(input.mcpServers ?? {})) {
-      mcp[name] = {
-        type: "local",
-        command: [server.command, ...server.args],
-        environment: server.env ?? {},
-        // Code Mode is opencode's default and reaches a server's tools through
-        // one code-execution tool, which no per-tool permission rule can name.
-        // Direct tools are what make `buildPermissions` enforceable.
-        codemode: false,
-      };
+      // Code Mode is opencode's default and reaches a server's tools through
+      // one code-execution tool, which no per-tool permission rule can name.
+      // Direct tools are what make `buildPermissions` enforceable — on both
+      // transports.
+      mcp[name] = isHttpServer(server)
+        ? {
+            type: "remote",
+            url: server.url,
+            headers: server.headers ?? {},
+            // opencode auto-detects OAuth on a 401 and starts a dynamic
+            // client registration flow. A headless run cannot finish one, so
+            // a rejected token would hang instead of failing. These servers
+            // authenticate by header; there is nothing to negotiate.
+            oauth: false,
+            enabled: true,
+            codemode: false,
+          }
+        : {
+            type: "local",
+            command: [server.command, ...server.args],
+            environment: server.env ?? {},
+            codemode: false,
+          };
     }
 
     const permissions = buildPermissions(input);

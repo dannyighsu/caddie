@@ -14,14 +14,49 @@ import { v4 as uuid } from "uuid";
 import { commandPolicyFor, type CommandPolicy } from "../policy/command-policy.js";
 import { ClaudeCodeStreamSession, resultToOutput } from "./claude-code-session.js";
 import { DEFAULT_GRANT } from "../agent/types.js";
+import { isHttpServer } from "./types.js";
 import type {
   AgentRuntime,
   AgentRuntimeInput,
   AgentRuntimeOutput,
   AgentRuntimeSession,
   AgentRuntimeSessionInput,
+  MCPServerConfig,
   SessionExitReason,
 } from "./types.js";
+
+/**
+ * The `--mcp-config` payload for a run: one entry per mounted capability, in
+ * Claude Code's own `mcpServers` shape.
+ *
+ * `type` is written explicitly on both kinds. For a hosted server it is
+ * mandatory — the CLI reads a typeless entry as stdio and skips an entry that
+ * has a `url` but no `type` — and writing it on stdio too keeps the two
+ * branches symmetrical rather than relying on the default.
+ *
+ * Values are already resolved by the capability resolver, so nothing here
+ * depends on the CLI's own `${VAR}` expansion. That matters for a hosted
+ * server: the CLI deliberately expands a denylisted credential variable to
+ * empty inside a remote `url` or `headers`, which would mount the capability
+ * with a blank bearer token. The harness skips an unresolvable capability
+ * instead.
+ */
+export function mcpConfigFor(
+  servers: Record<string, MCPServerConfig>
+): Record<string, unknown> {
+  const config: Record<string, unknown> = {};
+  for (const [name, server] of Object.entries(servers)) {
+    config[name] = isHttpServer(server)
+      ? { type: "http", url: server.url, headers: server.headers }
+      : {
+          type: "stdio",
+          command: server.command,
+          args: server.args,
+          env: server.env,
+        };
+  }
+  return config;
+}
 
 /**
  * What the agent's process inherits from the host. An allowlist, not a copy of
@@ -198,15 +233,10 @@ export class ClaudeCodeRuntime implements AgentRuntime {
       // If MCP servers are configured, write a temp config file
       if (input.mcpServers && Object.keys(input.mcpServers).length > 0) {
         mcpConfigPath = join(tmpdir(), `harness-mcp-${uuid()}.json`);
-        const mcpConfig: Record<string, unknown> = {};
-        for (const [name, config] of Object.entries(input.mcpServers)) {
-          mcpConfig[name] = {
-            command: config.command,
-            args: config.args,
-            env: config.env,
-          };
-        }
-        await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcpConfig }));
+        await writeFile(
+          mcpConfigPath,
+          JSON.stringify({ mcpServers: mcpConfigFor(input.mcpServers) })
+        );
         args.push("--mcp-config", mcpConfigPath);
       }
 
@@ -259,11 +289,10 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
     if (input.mcpServers && Object.keys(input.mcpServers).length > 0) {
       mcpConfigPath = join(tmpdir(), `harness-mcp-${uuid()}.json`);
-      const mcpConfig: Record<string, unknown> = {};
-      for (const [name, config] of Object.entries(input.mcpServers)) {
-        mcpConfig[name] = { command: config.command, args: config.args, env: config.env };
-      }
-      await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcpConfig }));
+      await writeFile(
+        mcpConfigPath,
+        JSON.stringify({ mcpServers: mcpConfigFor(input.mcpServers) })
+      );
       args.push("--mcp-config", mcpConfigPath);
     }
 
