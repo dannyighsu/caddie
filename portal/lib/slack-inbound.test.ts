@@ -15,6 +15,7 @@ import {
   createMessageClaims,
   decideDirectMessage,
   isCodeChannelInfo,
+  threadContextLine,
   type SlackMessageEvent,
 } from "./slack-inbound.ts";
 
@@ -262,4 +263,31 @@ test("outside a code channel each thread is its own conversation, as before", ()
     conversationThreadTs: "111.1",
     replyThreadTs: "111.1",
   });
+});
+
+test("threadContextLine quotes the agent's own message as its own", () => {
+  assert.equal(
+    threadContextLine({ text: "Done — PR #12 fixes the redirect", fromAgent: true }),
+    '[In a thread, replying to your earlier message: "Done — PR #12 fixes the redirect"]',
+  );
+});
+
+test("threadContextLine attributes a person's message to someone else", () => {
+  assert.match(
+    threadContextLine({ text: "fix the login bug", fromAgent: false }),
+    /^\[In a thread, replying to an earlier message from someone else: "fix the login bug"\]$/,
+  );
+});
+
+test("threadContextLine flattens and truncates a long parent", () => {
+  const line = threadContextLine({ text: `## Summary\n\n${"word ".repeat(200)}`, fromAgent: true });
+  assert.ok(!line.includes("\n"));
+  assert.ok(line.includes("## Summary word"));
+  assert.ok(line.endsWith('…"]'));
+  assert.ok(line.length < 400);
+});
+
+test("threadContextLine still says it's threaded when the parent is unreadable or empty", () => {
+  assert.match(threadContextLine(undefined), /In a thread/);
+  assert.equal(threadContextLine({ text: "  ", fromAgent: false }), "[In a thread, replying to an earlier message from someone else]");
 });
