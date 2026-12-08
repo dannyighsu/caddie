@@ -125,6 +125,16 @@ To publish an install that already runs, run `make vault-push
 PROJECT=caddie-<install>` once. From then on a new machine is a token and `make
 setup`.
 
+**A project several installs share** holds only what every one of them
+should have, so it is pushed by name: `make vault-push PROJECT=<project>
+ONLY="NAME NAME …"`, with the vault names (`AGENT__<NAME>` for the agent's).
+Never push it whole: that publishes one install's identity — its Slack app,
+its Google account, its persona, `PUBLIC_URL` — and every other install's
+next pull takes it, and then both answer the same messages. Each install
+adds its own identity by hand, and `make doctor` names what's missing. The
+ephemeral executor's `EXECUTOR_*` is never shared: the runner's image carries
+the install's own persona and skills.
+
 ## 1. Host tools
 
 ```bash
