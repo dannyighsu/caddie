@@ -235,16 +235,173 @@ describe("createRemoteDispatcher", () => {
     expect(svc.headers[0]["x-caddie-lane"]).toBe("slack-C123--ts-9.9");
   });
 
-  it("reports a busy lane as a waiting turn, not as a crash", async () => {
-    // One container per lane, one workspace per container: the runner refuses a
-    // second concurrent run rather than corrupting the first one's clone.
-    const fetchImpl = (async () =>
-      new Response(JSON.stringify({ error: "busy" }), { status: 409 })) as unknown as typeof fetch;
-    const result = await dispatcher(fetchImpl).launch({ ...input, lane: "conv-42" });
+  /**
+   * A busy lane (MAT-177).
+   *
+   * One container per lane, one workspace per container: the runner refuses a
+   * second concurrent *run* rather than corrupting the first one's clone, and
+   * that is still true. What used to happen next was the bug — `failed()`
+   * recorded a failure and delivered nothing, so the person who sent the
+   * message got silence while the code's own comment claimed they had been
+   * told their earlier turn was still working.
+   *
+   * Every test below is a form of "the message must not disappear". Either it
+   * reaches the turn in flight, or the result says `laneBusy` so the caller
+   * holds it and runs it next.
+   */
+  describe("a message for a lane that is mid-turn", () => {
+    /**
+     * A runner that is busy with `busyRunId` and answers a steer with
+     * `steerStatus`/`steerBody`.
+     */
+    function busyService(opts: {
+      busyRunId?: string;
+      steerStatus?: number;
+      steerBody?: unknown;
+    }) {
+      const steers: Array<{ path: string; body: unknown }> = [];
+      let posts = 0;
+      const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+        const path = String(url).replace("https://runner.test", "");
+        if (path === "/run" && init?.method === "POST") {
+          posts++;
+          return new Response(
+            JSON.stringify({
+              error: "busy",
+              ...(opts.busyRunId ? { runId: opts.busyRunId } : {}),
+            }),
+            { status: 409 }
+          );
+        }
+        if (path.endsWith("/steer")) {
+          steers.push({ path, body: JSON.parse(String(init?.body)) });
+          return new Response(JSON.stringify(opts.steerBody ?? { steered: true, runId: "run-9" }), {
+            status: opts.steerStatus ?? 200,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof fetch;
+      return { steers, fetchImpl, posts: () => posts };
+    }
+
+    it("folds the message into the turn already running", async () => {
+      const svc = busyService({ busyRunId: "run-9" });
+      const result = await dispatcher(svc.fetchImpl).launch({
+        ...input,
+        lane: "conv-42",
+        steerPrompt: "and also check the migration",
+      });
+
+      // Sent to the run that holds the lane, not to a new one.
+      expect(svc.steers).toHaveLength(1);
+      expect(svc.steers[0].path).toBe("/run/run-9/steer");
+      // The continuing form of the message, not the history-laden cold prompt.
+      expect(svc.steers[0].body).toEqual({ prompt: "and also check the migration" });
+
+      // And the result says the message joined a turn someone else owns: no
+      // text of its own, so the answer is not delivered twice.
+      expect(result.success).toBe(true);
+      expect(result.steered).toBe(true);
+      expect(result.rawText).toBe("");
+      expect(result.laneBusy).toBeUndefined();
+    });
+
+    it("falls back to the full prompt when no steering form was supplied", async () => {
+      const svc = busyService({ busyRunId: "run-9" });
+      await dispatcher(svc.fetchImpl).launch({ ...input, lane: "conv-42" });
+      expect(svc.steers[0].body).toEqual({ prompt: "fix the bug" });
+    });
+
+    it("holds the message when the runner refuses the steer", async () => {
+      // The turn was finishing as the message landed. Not a drop: the caller's
+      // floor runs it as the conversation's next turn.
+      const svc = busyService({
+        busyRunId: "run-9",
+        steerStatus: 409,
+        steerBody: { steered: false, reason: "that run has already finished" },
+      });
+      const result = await dispatcher(svc.fetchImpl).launch({ ...input, lane: "conv-42" });
+
+      expect(result.success).toBe(false);
+      expect(result.laneBusy).toBe(true);
+      expect(result.steered).toBeUndefined();
+      expect(result.error).toContain("conv-42");
+      expect(result.error).toContain("already finished");
+      expect(result.error).toContain("next turn");
+    });
+
+    it("holds the message when the container predates the steer endpoint", async () => {
+      // An install whose image is older than this change. The floor is the
+      // behaviour that build supports, and it must not read as a crash.
+      const svc = busyService({ busyRunId: "run-9", steerStatus: 404, steerBody: {} });
+      const result = await dispatcher(svc.fetchImpl).launch({ ...input, lane: "conv-42" });
+
+      expect(result.laneBusy).toBe(true);
+      expect(result.error).toContain("no steer endpoint");
+    });
+
+    it("holds the message when the 409 doesn't say which run holds the lane", async () => {
+      const svc = busyService({});
+      const result = await dispatcher(svc.fetchImpl).launch({ ...input, lane: "conv-42" });
+
+      expect(svc.steers).toHaveLength(0);
+      expect(result.laneBusy).toBe(true);
+      expect(result.error).toContain("still running an earlier turn");
+    });
+
+    it("never starts a second run in the lane's one clone", async () => {
+      // The invariant this change does *not* lift. Whatever happens to the
+      // message, the lane runs one run at a time.
+      const svc = busyService({ busyRunId: "run-9" });
+      await dispatcher(svc.fetchImpl).launch({ ...input, lane: "conv-42" });
+      expect(svc.posts()).toBe(1);
+    });
+  });
+
+  it("tells the caller the lane is claimed, once per run", async () => {
+    // What orders two messages that arrive in the same second: the caller
+    // releases the next one as soon as this run owns the lane, rather than
+    // after the whole turn. See portal/lib/lane-gate.ts.
+    const svc = service(() => ({ status: "done", result: okResult }));
+    const dispatched: string[] = [];
+    await createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
+      workspace: ORCHESTRATOR,
+      home,
+      pollIntervalMs: 0,
+      onDispatched: (lane) => dispatched.push(lane),
+      fetchImpl: svc.fetchImpl,
+      sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+    }).launch({ ...input, lane: "conv-42" });
+
+    expect(dispatched).toEqual(["conv-42"]);
+  });
+
+  it("tells the caller the lane is claimed even when the run never started", async () => {
+    // A hook that only fired on success would wedge every later message in the
+    // conversation behind a run that never got off the ground.
+    const fetchImpl = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as unknown as typeof fetch;
+    const dispatched: string[] = [];
+    const result = await createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
+      workspace: ORCHESTRATOR,
+      home,
+      pollIntervalMs: 0,
+      onDispatched: (lane) => dispatched.push(lane),
+      fetchImpl,
+      sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+    }).launch({ ...input, lane: "conv-42" });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain("conv-42");
-    expect(result.error).toContain("still running an earlier turn");
+    expect(dispatched).toEqual(["conv-42"]);
   });
 
   it("returns a failed result when the executor is unreachable", async () => {
@@ -556,6 +713,112 @@ describe("dispatcher and runner together", () => {
     expect(await readFile(resolve(containerAgentDir, ".env"), "utf-8")).toBe(
       'ANTHROPIC_API_KEY="sk-x"\n'
     );
+  });
+
+  /**
+   * The test that would have caught MAT-177, end to end: a second message for a
+   * lane that is mid-turn, through a real runner and a real dispatcher.
+   *
+   * Before the fix this ended with the second message's run marked failed and
+   * nothing delivered anywhere — the message was gone, and the person was left
+   * waiting for a reply that was never coming. What it must end with instead is
+   * the message inside the turn that holds the lane.
+   */
+  it("puts a second message into the turn in flight rather than dropping it", async () => {
+    const sentToSession: string[] = [];
+    let finishTurn!: () => void;
+    const turnDone = new Promise<AgentResult>(
+      (r) => (finishTurn = () => r({ ...okResult, rawText: "fixed it" }))
+    );
+    let turnStarted!: () => void;
+    const started = new Promise<void>((r) => (turnStarted = r));
+    let busy = false;
+
+    const session = {
+      sessionId: "sess-live",
+      get busy() {
+        return busy;
+      },
+      get closed() {
+        return false;
+      },
+      async send(prompt: string) {
+        sentToSession.push(prompt);
+        if (busy) return { steered: true, result: await turnDone };
+        busy = true;
+        turnStarted();
+        const result = await turnDone;
+        busy = false;
+        return { steered: false, result };
+      },
+      async close() {},
+    };
+
+    const runner = createRunner({
+      agentDir: resolve(home, "steer-agent"),
+      workspace: CONTAINER,
+      home,
+      launcher: {
+        launch: async () => okResult,
+        launchSession: async () => session as never,
+      },
+    });
+
+    // Routes like containers/runner/server.mjs, 409 body and steer route
+    // included.
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const parsed = new URL(String(url));
+      const path = parsed.pathname;
+      if (path === "/run" && init?.method === "POST") {
+        const runId = runner.start(JSON.parse(String(init.body)) as RunRequest);
+        if (!runId) {
+          const busyRunId = runner.busyRunId();
+          return new Response(
+            JSON.stringify({ error: "busy", ...(busyRunId ? { runId: busyRunId } : {}) }),
+            { status: 409 }
+          );
+        }
+        return new Response(JSON.stringify({ runId }), { status: 200 });
+      }
+      if (path.endsWith("/steer") && init?.method === "POST") {
+        const runId = path.slice("/run/".length, -"/steer".length);
+        const outcome = runner.steer(runId, JSON.parse(String(init.body)).prompt);
+        return new Response(JSON.stringify(outcome), { status: outcome.steered ? 200 : 409 });
+      }
+      const runId = path.slice("/run/".length);
+      const status = parsed.searchParams.get("awaitControl")
+        ? await runner.statusAwait(runId, 25)
+        : runner.status(runId);
+      return status
+        ? new Response(JSON.stringify(status), { status: 200 })
+        : new Response("gone", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const remote = dispatcher(fetchImpl);
+    // The first message claims the lane.
+    const first = remote.launch({ ...input, lane: "conv-42", prompt: "fix the bug" });
+    await started;
+
+    // The second arrives while that turn is working. This is the 409.
+    const second = await remote.launch({
+      ...input,
+      lane: "conv-42",
+      prompt: "cold prompt with history",
+      steerPrompt: "and also check the migration",
+    });
+
+    // It did not fail, and it did not start a run of its own.
+    expect(second.success).toBe(true);
+    expect(second.steered).toBe(true);
+    expect(second.rawText).toBe("");
+    // It is in the turn that holds the lane, as the continuing form of the
+    // message rather than the cold prompt.
+    expect(sentToSession).toEqual(["fix the bug", "and also check the migration"]);
+
+    // And the turn it joined answers once, to whoever started it.
+    finishTurn();
+    const result = await first;
+    expect(result.rawText).toBe("fixed it");
   });
 });
 
