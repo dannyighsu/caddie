@@ -435,6 +435,14 @@ step 6. From the vault, `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` and
 `LINEAR_WEBHOOK_SECRET` fill in the app; Connect is still a person's click, once
 per install.
 
+GitHub is one webhook and one env var, and it makes a review comment on a
+coding session's pull request start a turn of that session. Set
+`GITHUB_WEBHOOK_SECRET` in `.env.local` and register an **organization**
+webhook pointing at `<PUBLIC_URL>/api/github/webhook` — org-level, so it covers
+every repo in the org at once. It comes in through Funnel, so it needs step 6,
+and creating it needs org admin. The whole of it, including the reviewer's trust
+tier, is [GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md).
+
 ## 9. Optional: workspace search
 
 Workspace search lets the agent search every conversation it has had and the

@@ -1,6 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert";
 import {
+  normalizeRepo,
   resolveSessionProfile,
   sessionExternalId,
   sessionTitle,
@@ -330,4 +331,37 @@ describe("codeChannelInviteProblem", () => {
   test("an unknown code is quoted rather than swallowed", () => {
     assert.match(codeChannelInviteProblem("some_new_code", undefined, false), /`some_new_code`/);
   });
+});
+
+// --- normalizeRepo ---
+
+test("a repo is reduced to owner/name from however it was written", () => {
+  assert.equal(normalizeRepo("MatildaAI/matilda"), "MatildaAI/matilda");
+  assert.equal(normalizeRepo("  MatildaAI/matilda  "), "MatildaAI/matilda");
+  assert.equal(normalizeRepo("https://github.com/MatildaAI/matilda"), "MatildaAI/matilda");
+  assert.equal(normalizeRepo("https://github.com/MatildaAI/matilda.git"), "MatildaAI/matilda");
+  assert.equal(normalizeRepo("git@github.com:MatildaAI/matilda.git"), "MatildaAI/matilda");
+  assert.equal(normalizeRepo("github.com/dannyighsu/caddie"), "dannyighsu/caddie");
+});
+
+test("a URL deeper than the repo still names the repo", () => {
+  assert.equal(normalizeRepo("https://github.com/MatildaAI/matilda/pull/72"), "MatildaAI/matilda");
+  assert.equal(
+    normalizeRepo("https://github.com/MatildaAI/matilda/tree/mat-161-broker"),
+    "MatildaAI/matilda"
+  );
+});
+
+test("the case the caller gave is kept — matching is case-insensitive in SQL", () => {
+  assert.equal(normalizeRepo("matildaai/MATILDA"), "matildaai/MATILDA");
+});
+
+test("anything that isn't recognizably one repo is left unrecorded rather than guessed", () => {
+  // A session recorded against the wrong repo could route one PR's review
+  // feedback into another's lane, so a miss is the safe answer.
+  assert.equal(normalizeRepo(undefined), undefined);
+  assert.equal(normalizeRepo(""), undefined);
+  assert.equal(normalizeRepo("matilda"), undefined);
+  assert.equal(normalizeRepo("the matilda repo"), undefined);
+  assert.equal(normalizeRepo("https://github.com/MatildaAI"), undefined);
 });

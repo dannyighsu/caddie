@@ -158,6 +158,11 @@ const tools = [
           description:
             "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one channel however often a session is opened for it. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
         },
+        repo: {
+          type: "string",
+          description:
+            "The repo the work is on, as 'owner/name' (e.g. 'MatildaAI/matilda'); a GitHub URL is accepted too. Recorded on the session next to its branch, which is what lets a review comment on its pull request come back to it as a turn — so a session opened without this hears nothing when its PR is reviewed. Pass it whenever the brief names one repo. Leave unset for work that spans several, or none.",
+        },
         codeChannel: {
           type: "boolean",
           description:
@@ -763,6 +768,7 @@ async function handleOpenSession(args) {
     ...(channel && { slackChannel: channel }),
     ...(args.title && { title: args.title }),
     ...(args.ticket && { ticket: args.ticket }),
+    ...(args.repo && { repo: args.repo }),
     ...(args.codeChannel !== undefined && { codeChannel: args.codeChannel }),
     ...(originMessageTs && { originMessageTs }),
   });

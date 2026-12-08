@@ -461,11 +461,11 @@ Memory.
 
 | Reachable from | How | What's exposed |
 |---|---|---|
-| **Public internet** | Tailscale **Funnel** on `:443` | Only the ingress webhooks: `/api/telegram/webhook`, `/api/chat/plugins/slack/interactions`, `/api/chat/plugins/linear/webhook`, and the Linear install redirect `/api/chat/plugins/linear/oauth_redirect` |
+| **Public internet** | Tailscale **Funnel** on `:443` | Only the ingress webhooks: `/api/telegram/webhook`, `/api/chat/plugins/slack/interactions`, `/api/chat/plugins/linear/webhook`, `/api/github/webhook`, and the Linear install redirect `/api/chat/plugins/linear/oauth_redirect` |
 | **Your tailnet + this machine** | Tailscale **Serve** on `:8443` | The full control plane — dashboards, control API, all other endpoints |
 | **This machine only** | direct | `http://localhost:3000` |
 
-Third-party services (Telegram, Slack, Linear) can only reach those paths.
+Third-party services (Telegram, Slack, Linear, GitHub) can only reach those paths.
 Every other route — the dashboards, the control API, agent config, settings — is
 invisible to the public internet and reachable only from devices on your
 Tailscale network (at `https://<node>.<tailnet>.ts.net:8443`) or locally. The

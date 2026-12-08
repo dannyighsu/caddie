@@ -3,7 +3,7 @@
  * browser. `make team-add` wraps this; /settings does the same and more.
  *
  *   node scripts/team-add.ts --name Alex --email alex@example.com[,alt@example.com]
- *     [--slack U0123] [--telegram 123456] [--id alex] [--owner]
+ *     [--slack U0123] [--telegram 123456] [--github alexsmith] [--id alex] [--owner]
  *
  * The first member added becomes the owner. A running portal keeps its own
  * copy of the roster, so restart it afterwards.
@@ -20,13 +20,14 @@ const { values } = parseArgs({
     email: { type: "string", multiple: true },
     slack: { type: "string" },
     telegram: { type: "string" },
+    github: { type: "string" },
     id: { type: "string" },
     owner: { type: "boolean" },
   },
 });
 
 if (!values.name) {
-  console.error("Usage: team-add --name <name> --email <a@x>[,<b@y>] [--slack <id>] [--telegram <id>] [--id <id>] [--owner]");
+  console.error("Usage: team-add --name <name> --email <a@x>[,<b@y>] [--slack <id>] [--telegram <id>] [--github <login>] [--id <id>] [--owner]");
   process.exit(1);
 }
 
@@ -40,6 +41,7 @@ try {
     emails: (values.email ?? []).flatMap((e) => e.split(",")),
     slackId: values.slack,
     telegramId: values.telegram,
+    githubLogin: values.github,
     isOwner: values.owner,
   });
   console.log(`Added ${member.name} (${member.id})${member.isOwner ? " as the owner" : ""}.`);

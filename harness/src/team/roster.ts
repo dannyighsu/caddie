@@ -22,6 +22,12 @@ export interface TeamMember {
   emails: string[];
   slackId?: string;
   telegramId?: string;
+  /**
+   * Their GitHub login, without the `@`. What a pull-request review comment is
+   * resolved against, so a reviewer on the roster gets a team-tier turn and
+   * everyone else is a guest. Unset for members who don't review code.
+   */
+  githubLogin?: string;
   /** The member portal runs are attributed to and failure alerts go to. */
   isOwner: boolean;
 }
@@ -52,7 +58,7 @@ export function teamMemberLabel(roster: TeamMember[], id: string): string {
 /** Map from a channel identifier to member id, for sender resolution. */
 export function teamLookup(
   roster: TeamMember[],
-  field: "emails" | "slackId" | "telegramId"
+  field: "emails" | "slackId" | "telegramId" | "githubLogin"
 ): Map<string, string> {
   const map = new Map<string, string>();
   for (const member of roster) {

@@ -123,6 +123,7 @@ in it.
 |---|---|
 | `channel` | What `close_session` takes |
 | `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. **`null` is the interesting case**: a session that never put work anywhere is one no PR-driven trigger can ever fire for |
+| `repo` | The `owner/name` the work is on, recorded when the session was opened (`conversations.repo`). With the branch it is what routes a review comment back to this session — see [GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md). `null` means no review comment will ever reach it |
 | `idleDays` | Whole days since `updated_at`, floored — a threshold in days is what a sweep actually asks about |
 | `turns`, `lastActivityAt`, `ticket`, `profile`, `executor` | Context for the report |
 

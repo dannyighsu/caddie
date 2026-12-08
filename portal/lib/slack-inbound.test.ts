@@ -33,6 +33,10 @@ const im = (over: Partial<SlackMessageEvent> = {}): SlackMessageEvent => ({
 const mpim = (over: Partial<SlackMessageEvent> = {}): SlackMessageEvent =>
   im({ channel_type: "mpim", channel: "G024BE91L", ...over });
 
+/** A message in a Slack Code channel, where every message is a turn. */
+const codeChannelMessage = (over: Partial<SlackMessageEvent> = {}): SlackMessageEvent =>
+  im({ channel_type: "channel", channel: "C0CQKFE3WP7", ...over });
+
 test("a 1:1 DM is answered without a mention", () => {
   assert.deepEqual(decideDirectMessage(im(), BOT), {
     action: "handle",
@@ -290,4 +294,35 @@ test("threadContextLine flattens and truncates a long parent", () => {
 test("threadContextLine still says it's threaded when the parent is unreadable or empty", () => {
   assert.match(threadContextLine(undefined), /In a thread/);
   assert.equal(threadContextLine({ text: "  ", fromAgent: false }), "[In a thread, replying to an earlier message from someone else]");
+});
+
+// --- the harness's own traffic (see ./self-posts) ---
+
+test("a message the caller flags as our own traffic is skipped, whoever it looks like it is from", () => {
+  // A code channel's origin context block: a human `user`, no `bot_id`, text
+  // that reads like a question. Only the caller's registry can tell.
+  const event = codeChannelMessage({
+    text: "<https://x.slack.com/archives/D1/p1765240662338|Context> from <#D1>:\n> fix the poller",
+  });
+  const decision = decideDirectMessage(event, BOT, {
+    codeChannel: true,
+    selfTraffic: "Slack's origin context block",
+  });
+  assert.equal(decision.action, "skip");
+  assert.match((decision as { reason: string }).reason, /our own traffic: Slack's origin context block/);
+});
+
+test("the same message with no self-traffic verdict is a turn", () => {
+  const event = codeChannelMessage({ text: "changes requested — have a look" });
+  assert.equal(decideDirectMessage(event, BOT, { codeChannel: true }).action, "handle");
+  assert.equal(
+    decideDirectMessage(event, BOT, { codeChannel: true, selfTraffic: null }).action,
+    "handle",
+  );
+});
+
+test("the self-traffic check runs before every other rule", () => {
+  // A 1:1 DM is otherwise always answered; this one is still skipped.
+  const decision = decideDirectMessage(im(), BOT, { selfTraffic: "our own post" });
+  assert.equal(decision.action, "skip");
 });

@@ -104,6 +104,7 @@ function row(over: Partial<SessionRecord> = {}): SessionRecord {
     profile: "coding",
     executor: "ephemeral",
     branch: "mat-161-control-broker",
+    repo: "MatildaAI/matilda",
     created_at: "2026-11-20T10:00:00Z",
     updated_at: "2026-12-01T16:00:00Z",
     messages: [{}, {}, {}],
@@ -120,6 +121,13 @@ test("a session summary carries the channel, the branch and the idle age", () =>
   assert.equal(summary.ticket, "MAT-161");
   assert.equal(summary.turns, 3);
   assert.equal(summary.idleDays, 7);
+});
+
+test("the summary carries the repo, so nothing downstream has to guess it", () => {
+  // The sweep job used to try a hard-coded list of candidate repos to find a
+  // branch's PR, which a branch name present in two of them made a coin toss.
+  assert.equal(summarizeSession(row(), NOW)!.repo, "MatildaAI/matilda");
+  assert.equal(summarizeSession(row({ repo: null }), NOW)!.repo, null);
 });
 
 test("a session with no branch is still reported — it is the one nothing else catches", () => {

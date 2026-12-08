@@ -7,8 +7,8 @@
  * the env allowlist in harness/src/runtime/claude-code.ts).
  *
  *   GET                                  → { members }
- *   POST   { name, id?, emails, slackId?, telegramId?, isOwner? }  add
- *   PATCH  { id, name, emails, slackId?, telegramId? }             edit
+ *   POST   { name, id?, emails, slackId?, telegramId?, githubLogin?, isOwner? }  add
+ *   PATCH  { id, name, emails, slackId?, telegramId?, githubLogin? }            edit
  *   PATCH  { id, makeOwner: true }                                 hand over ownership
  *   DELETE ?id=<id>                                                remove
  */
@@ -49,6 +49,7 @@ export async function POST(request: NextRequest) {
       emails: body.emails,
       slackId: body.slackId,
       telegramId: body.telegramId,
+      githubLogin: body.githubLogin,
       isOwner: body.isOwner === true,
     })
   );
@@ -64,6 +65,7 @@ export async function PATCH(request: NextRequest) {
       emails: body.emails,
       slackId: body.slackId,
       telegramId: body.telegramId,
+      githubLogin: body.githubLogin,
     })
   );
 }
