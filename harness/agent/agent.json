@@ -25,6 +25,7 @@
       "addCapabilities": ["web-search"],
       "skills": ["cloud-coding-session"],
       "systemPrompt": "CODING.md",
+      "proxyCapabilities": ["linear"],
       "enableChrome": false,
       "grant": "user",
       "executor": "ephemeral"

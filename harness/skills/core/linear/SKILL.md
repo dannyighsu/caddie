@@ -44,9 +44,11 @@ hand it off exactly as you would from any other channel:
    names it. If nothing does and it isn't obvious, ask in a `reply` with the
    likeliest candidates. Don't guess.
 2. **Open a session** with `open_session`, passing the issue identifier as the
-   `ticket` so the work gets its own channel named for it. The session can't
-   read Linear, so the brief has to carry the ask inline: what the issue wants,
-   the repo, the branch and PR convention (identifier in both, lowercase first:
+   `ticket` so the work gets its own channel named for it. A session can read
+   Linear through the proxied capability, but write the brief as though it
+   can't — a stale or unavailable server shouldn't cost it the task — so carry
+   the ask inline: what the issue wants, the repo, the branch and PR
+   convention (identifier in both, lowercase first:
    `eng-123-short-description`, so Linear's GitHub integration links them back),
    what done looks like, and any decision you are deliberately leaving open.
 3. **`reply` into the session** saying where the work went and what the brief
@@ -63,9 +65,21 @@ question costs the asker.
 
 ## Changing the issue
 
-Leave status, assignee and priority alone unless you're asked to change them,
-or the team guidance says to. The GitHub integration already moves an issue
-when its PR opens and merges, so a manual change only fights it.
+**Status you do own, once work is actually happening on the issue.** Move it to
+In Progress when execution starts, and to In Review once the pull request is up
+— and when the work takes more than one PR, hold In Review until the last one is
+open. That is guidance, not a state machine: you know whether the board is
+telling the truth, so use your judgement about when each move is right, and
+don't close an issue, since review is someone else's call. A coding session you
+opened for a ticket owns these moves for its own work (it has Linear through the
+proxied capability — see `CODING.md`), so don't race it; move the status
+yourself only for work you are doing in this run, or when the session couldn't.
+
+**Assignee and priority stay alone** unless you're asked to change them, or the
+team guidance says to. The GitHub integration also moves an issue of its own
+accord when a PR opens and merges; where it and your move agree, the duplicate
+is harmless, and where the multi-PR case means they disagree, yours is the one
+that reflects the work.
 
 **Never set `delegate`** — not on yourself, not from any channel. It is
 Linear's "agent, work on this" field rather than a record of who picked
