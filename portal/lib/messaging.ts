@@ -255,6 +255,10 @@ export async function handleInboundMessage(
   // read by the `finally` that releases the one and drains the other.
   let laneTicket: LaneTicket | undefined = opts.laneTicket;
   let laneOf: string | undefined;
+  // Set when this call ended by holding its own message. There is then nothing
+  // of ours that finished, so draining the conversation would only retry the
+  // message we just held against a lane that is still busy.
+  let heldOwnMessage = false;
   // Whether anything actually reached the person. A failed run that delivered
   // nothing is the silence MAT-177 is about, and the only case worth telling
   // the default channel about — a run that failed and said so has already told
@@ -550,6 +554,7 @@ export async function handleInboundMessage(
         console.log(`[Messaging] ${traceName}: ${note}`);
         await finishSkipped(runId!, false, note);
         await completeTrace(traceId, { success: true });
+        heldOwnMessage = true;
         holdTurn(externalId, {
           label: `${traceName}: ${text.substring(0, 60)}`,
           run: () => handleInboundMessage(params, { replayOf: opts.replayOf }),
@@ -743,7 +748,7 @@ export async function handleInboundMessage(
     // is held is that this very run was holding the lane, so this is the
     // prompt trigger; ./pending-turns also has a timer for the holder that
     // isn't a run in this process.
-    if (laneOf) void drainPendingTurns(externalId);
+    if (laneOf && !heldOwnMessage) void drainPendingTurns(externalId);
   }
 }
 

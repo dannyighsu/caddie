@@ -54,21 +54,22 @@ test("held messages run oldest first — they are turns of one conversation", as
 test("a held message that finds the lane busy again is held again, not lost", async () => {
   // What the real path does: the held run re-enters `handleInboundMessage`,
   // which holds it a second time if the lane is still mid-turn.
-  const attempts: number[] = [];
   let tries = 0;
   const run = async () => {
     tries++;
-    attempts.push(tries);
-    if (tries === 1) {
-      holdTurn(CONV, { label: "retry", run, expired: never });
-    }
+    if (tries === 1) holdTurn(CONV, { label: "retry", run, expired: never });
   };
   holdTurn(CONV, { label: "retry", run, expired: never });
 
   await drainPendingTurns(CONV);
-  // The re-hold landed in the same drain, so it ran without waiting for the
-  // backstop timer.
-  assert.deepEqual(attempts, [1, 2]);
+  // Attempted once and still held — a drain that picked its own output back up
+  // would retry in a tight loop for as long as the lane stayed busy. The next
+  // drain (the backstop timer, or the turn ahead of it finishing) takes it.
+  assert.equal(tries, 1);
+  assert.equal(heldTurnCount(CONV), 1);
+
+  await drainPendingTurns(CONV);
+  assert.equal(tries, 2);
   assert.equal(heldTurnCount(CONV), 0);
 });
 

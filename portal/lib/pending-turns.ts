@@ -117,10 +117,17 @@ export function holdTurn(
 /**
  * Run everything held for this conversation, oldest first.
  *
- * Serialized per conversation: a second call while a drain is running returns
- * immediately, and the running drain picks up anything added meanwhile. A held
- * message that finds the lane busy again is held again by the same path that
- * held it the first time, so this does not need to know about that.
+ * Takes the queue as a **batch**, and leaves anything held *during* the drain
+ * for the next one. That matters more than it looks: a held message that finds
+ * the lane busy again is held again by the same path that held it the first
+ * time, and a drain that kept picking its own output back up would retry it in
+ * a tight loop — hammering the executor for as long as the lane stayed busy.
+ * Re-held messages wait for the backstop timer instead, which is the pause this
+ * situation calls for.
+ *
+ * Serialized per conversation on top of that: a second call while a drain is
+ * running returns immediately, since both of this module's triggers can land on
+ * one conversation at once.
  *
  * Never throws. A held message whose run fails has already reported that
  * failure the way any other turn does.
@@ -133,9 +140,8 @@ export async function drainPendingTurns(
   if (!queue || queue.draining) return;
   queue.draining = true;
   try {
-    for (;;) {
-      const next = queue.held.shift();
-      if (!next) break;
+    const batch = queue.held.splice(0);
+    for (const next of batch) {
       const waited = now() - next.heldAt;
       if (waited > HOLD_CEILING_MS) {
         console.error(
