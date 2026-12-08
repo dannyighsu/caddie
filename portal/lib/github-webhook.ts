@@ -30,7 +30,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
  * body, keyed with the webhook secret. Compared in constant time.
  *
  * A missing header, a malformed one, or an unset secret all fail. The last is
- * deliberate: an install with no `GITHUB_WEBHOOK_SECRET` must reject deliveries
+ * deliberate: an install with no webhook secret must reject deliveries
  * rather than accept every one, since this endpoint is reachable from the
  * internet by design and its payload starts an agent turn.
  */
@@ -49,7 +49,7 @@ export function verifySignature(
 }
 
 /**
- * The repos this install accepts deliveries from, from `GITHUB_WEBHOOK_REPOS`:
+ * The repos this install accepts deliveries from, from Settings → GitHub:
  * a comma-separated list of `owner/name`, or `owner/*` for a whole org. Unset
  * means no allowlist — every repo the webhook is registered on is accepted,
  * which is the sensible default for an org-level webhook the owner installed.

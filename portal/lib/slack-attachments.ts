@@ -18,6 +18,8 @@ import { runArtifactsDir } from "./harness";
 import type { Attachment } from "./messaging";
 import { isViewableImage, mimeFromFileName, safeAttachmentName } from "./mime";
 import { fileLabel, fileMimeType, type SlackFile } from "./slack-files";
+import { readIntegration } from "./integration-store";
+import { SLACK } from "./slack-settings";
 
 /**
  * Where a Slack conversation's inbound files live: a thread's, or a whole code
@@ -44,7 +46,7 @@ export async function downloadSlackFiles(
   const failed: { file: SlackFile; reason: string }[] = [];
   if (files.length === 0) return { saved, failed };
 
-  const token = process.env.SLACK_BOT_TOKEN;
+  const token = (await readIntegration(SLACK))?.botToken;
   if (!token) {
     return { saved, failed: files.map((file) => ({ file, reason: "Slack is not configured" })) };
   }

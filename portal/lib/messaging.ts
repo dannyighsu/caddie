@@ -31,8 +31,7 @@ import {
   createTraceId,
   createTrace,
   completeTrace,
-  getTraceUrl,
-  isTracingEnabled,
+  traceUrlFor,
 } from "./tracing";
 import {
   beginRun,
@@ -669,7 +668,7 @@ export async function handleInboundMessage(
     // agent already delivered (or deliberately stayed silent) via `reply()`, and
     // the final text is trace-only — so we send nothing here.
     if (deliveryMode === "auto" && rawText) {
-      const traceUrl = isTracingEnabled() ? getTraceUrl(traceId) : null;
+      const traceUrl = await traceUrlFor(traceId).catch(() => null);
       const traceLink = traceUrl ? `\n${traceUrl}` : "";
       await replyFn(rawText + traceLink);
       delivered = true;

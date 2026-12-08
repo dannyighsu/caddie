@@ -6,7 +6,9 @@
  * secret per value. The secret's name says where it lands on the machine:
  *
  *   AGENT__<NAME>                    harness/agent/.env, as <NAME>
- *   ARTIFACTS_* / LINEAR_* (below)   the portal's app_settings, in Postgres
+ *   SETTINGS (below): ARTIFACTS_*,   the portal's app_settings, in Postgres
+ *     LINEAR_*, SLACK_*, LANGFUSE_*,
+ *     GITHUB_WEBHOOK_*
  *   PERSONA_MD, GOOGLE_TOKENS_JSON,  a file (FILES below)
  *     PRE_RUN
  *   anything else, <NAME>            portal/.env.local, as <NAME>
@@ -31,7 +33,8 @@ export const AGENT_PREFIX = "AGENT__";
 /**
  * Settings the portal keeps in app_settings rather than the environment, by
  * vault name. Each group is written whole or not at all, through the same
- * validation as the Settings page.
+ * validation as the Settings page; a field the Settings page marks optional
+ * may be absent from the vault.
  */
 export const SETTINGS: Record<string, Record<string, string>> = {
   artifacts_config: {
@@ -47,6 +50,25 @@ export const SETTINGS: Record<string, Record<string, string>> = {
     LINEAR_CLIENT_ID: "clientId",
     LINEAR_CLIENT_SECRET: "clientSecret",
     LINEAR_WEBHOOK_SECRET: "webhookSecret",
+  },
+  // lib/slack-settings.ts. SLACK_SIGNING_SECRET and SLACK_CODE_CHANNEL_PROFILE are optional.
+  slack_config: {
+    SLACK_BOT_TOKEN: "botToken",
+    SLACK_APP_TOKEN: "appToken",
+    SLACK_SIGNING_SECRET: "signingSecret",
+    SLACK_CODE_CHANNEL_PROFILE: "codeChannelProfile",
+  },
+  // lib/langfuse-settings.ts. LANGFUSE_BASE_URL is optional.
+  langfuse_config: {
+    LANGFUSE_PUBLIC_KEY: "publicKey",
+    LANGFUSE_SECRET_KEY: "secretKey",
+    LANGFUSE_BASE_URL: "baseUrl",
+  },
+  // lib/github-settings.ts. GITHUB_WEBHOOK_REPOS is optional. GITHUB_TOKEN
+  // isn't here: the harness reads it too, so it stays in the environment.
+  github_config: {
+    GITHUB_WEBHOOK_SECRET: "webhookSecret",
+    GITHUB_WEBHOOK_REPOS: "webhookRepos",
   },
 };
 

@@ -6,7 +6,7 @@
  * for how the session is found and why this is delivery rather than triage.
  *
  * Register it as an **organization** webhook, which covers every repo in the
- * org including ones added later, with `GITHUB_WEBHOOK_SECRET` as the secret and
+ * org including ones added later, with the webhook secret from Settings → GitHub and
  * these events: "Pull request reviews", "Pull request review comments" and
  * "Issue comments". The URL is `<PUBLIC_URL>/api/github/webhook`, and the path
  * has to be in `ALLOWED_PUBLIC_API_PATHS` in portal/middleware.ts or it 404s on
@@ -21,21 +21,23 @@ import { NextRequest, NextResponse } from "next/server";
 import { classifyEvent, createDeliveryGate, repoAllowed, verifySignature } from "@/lib/github-webhook";
 import { handleGitHubReview } from "@/lib/github-handler";
 import { pullRequestBranch } from "@/lib/github";
+import { GITHUB } from "@/lib/github-settings";
+import { readIntegration } from "@/lib/integration-store";
 
 /** Deliveries already accepted. See `createDeliveryGate` for why this exists. */
 const firstDelivery = createDeliveryGate();
 
 export async function POST(request: NextRequest) {
-  const secret = process.env.GITHUB_WEBHOOK_SECRET?.trim();
-  if (!secret) {
+  const settings = await readIntegration(GITHUB);
+  if (!settings) {
     // Not configured is not the same as forged: say so, so a misconfigured
     // install is diagnosable from GitHub's own delivery log.
-    console.warn("[GitHub] GITHUB_WEBHOOK_SECRET is not set; refusing the delivery");
+    console.warn("[GitHub] No webhook secret in Settings → GitHub; refusing the delivery");
     return NextResponse.json({ error: "Not configured" }, { status: 503 });
   }
 
   const rawBody = await request.text();
-  if (!verifySignature(rawBody, request.headers.get("x-hub-signature-256"), secret)) {
+  if (!verifySignature(rawBody, request.headers.get("x-hub-signature-256"), settings.webhookSecret)) {
     console.warn("[GitHub] Invalid webhook signature");
     return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
   }
@@ -49,8 +51,8 @@ export async function POST(request: NextRequest) {
 
   const event = request.headers.get("x-github-event");
   const repo = (payload as { repository?: { full_name?: string } })?.repository?.full_name;
-  if (!repoAllowed(repo, process.env.GITHUB_WEBHOOK_REPOS)) {
-    console.warn(`[GitHub] Ignoring delivery from ${repo ?? "an unnamed repo"} (not in GITHUB_WEBHOOK_REPOS)`);
+  if (!repoAllowed(repo, settings.webhookRepos)) {
+    console.warn(`[GitHub] Ignoring delivery from ${repo ?? "an unnamed repo"} (not in the repos in Settings → GitHub)`);
     return NextResponse.json({ status: "ignored" }, { status: 200 });
   }
 

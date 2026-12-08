@@ -31,9 +31,9 @@ Open `http://localhost:3000`. The agent page shows conversations, config editing
 
 ### Slack
 
-Connects via Socket Mode (outbound WebSocket -- no public URL or tunnel needed). New threads start a conversation on the default profile; replies in the same thread continue it with session resumption. In channels and group DMs, the agent answers only when @mentioned, including in thread replies; in 1:1 DMs, it answers every message, no mention needed. A top-level DM starts its own thread. The bot must be a member of a channel or group DM to hear it. A Slack Code channel is the exception: every message there reaches the agent without a mention, and a new one starts on `SLACK_CODE_CHANNEL_PROFILE` (see [docs/SLACK-CODE.md](../docs/SLACK-CODE.md)).
+Connects via Socket Mode (outbound WebSocket -- no public URL or tunnel needed). New threads start a conversation on the default profile; replies in the same thread continue it with session resumption. In channels and group DMs, the agent answers only when @mentioned, including in thread replies; in 1:1 DMs, it answers every message, no mention needed. A top-level DM starts its own thread. The bot must be a member of a channel or group DM to hear it. A Slack Code channel is the exception: every message there reaches the agent without a mention, and a new one starts on the code channel profile in Settings → Slack (see [docs/SLACK-CODE.md](../docs/SLACK-CODE.md)).
 
-Setup: From the repo root, run `make slack-app` and open the printed link to create the app (rename it in the prefilled manifest if you like). Install it to the workspace and copy the Bot User OAuth Token (`xoxb-...`) into `SLACK_BOT_TOKEN`; the app asks you to choose a channel at install because the manifest includes incoming webhooks. Under Basic Information, generate an App-Level Token (`xapp-...`) with the `connections:write` scope and put it in `SLACK_APP_TOKEN`. Connection starts automatically when the server boots.
+Setup: From the repo root, run `make slack-app` and open the printed link to create the app (rename it in the prefilled manifest if you like). Install it to the workspace and enter the Bot User OAuth Token (`xoxb-...`) as the bot token in Settings → Slack; the app asks you to choose a channel at install because the manifest includes incoming webhooks. Under Basic Information, generate an App-Level Token (`xapp-...`) with the `connections:write` scope and enter it as the app-level token. Saving connects Socket Mode, and it reconnects on its own when the server boots or the tokens change. From the vault these are `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`, which `make vault-pull` writes there.
 
 The bot scope list lives in [slack-app-manifest.yml](slack-app-manifest.yml). An existing install picks up a new scope only after you add it under OAuth & Permissions and reinstall the app. To answer DMs, an existing install also needs the `message.im` and `message.mpim` bot events under Event Subscriptions, the `im:history` and `mpim:history` scopes, and the Messages tab enabled under App Home and not read-only, then a reinstall.
 
@@ -41,7 +41,7 @@ To acknowledge a message with an emoji instead of a reply (the agent's `react` t
 
 To work in Slack Code channels, an existing install also needs the `code_channels:manage`, `channels:history` and `groups:history` scopes, plus `channels:manage`, `groups:write` and `groups:write.invites` so the agent can invite the person a session was opened for into its channel, the `message.session` and `agent_session_stopped` bot events, and code channels enabled, then a reinstall. See [docs/SLACK-CODE.md](../docs/SLACK-CODE.md).
 
-Block Kit forms (a message with `input` blocks and a submit button, sent through `post_to_slack`) need Interactivity switched on under Interactivity & Shortcuts; an existing install has to do that by hand. A submit closes the form and reaches the agent as a message from whoever clicked, in the form's thread. With Socket Mode on, which is what message events rely on, those clicks arrive over the socket and Slack doesn't take a Request URL. `POST /api/chat/plugins/slack/interactions` is the Request URL for an app with Socket Mode off (`https://<your-node>.ts.net/api/chat/plugins/slack/interactions`) and needs `SLACK_SIGNING_SECRET`.
+Block Kit forms (a message with `input` blocks and a submit button, sent through `post_to_slack`) need Interactivity switched on under Interactivity & Shortcuts; an existing install has to do that by hand. A submit closes the form and reaches the agent as a message from whoever clicked, in the form's thread. With Socket Mode on, which is what message events rely on, those clicks arrive over the socket and Slack doesn't take a Request URL. `POST /api/chat/plugins/slack/interactions` is the Request URL for an app with Socket Mode off (`https://<your-node>.ts.net/api/chat/plugins/slack/interactions`) and needs the signing secret in Settings → Slack.
 
 ### Control API
 
@@ -105,9 +105,7 @@ curl localhost:3000/api/control
 | `REDIS_URL` | yes | Redis connection string |
 | `WORKSPACE_DIR` | no | The agent's working directory. Defaults to `~/.caddie` |
 | `AGENT_NAME` | no | What the portal and alerts call the agent. Defaults to `Caddie` |
-| `SLACK_BOT_TOKEN` | for Slack | Bot token for sending messages (xoxb-...) |
-| `SLACK_APP_TOKEN` | for Slack | App-level token for Socket Mode (xapp-...) |
-| `SLACK_SIGNING_SECRET` | for the HTTP Request URL | Verifies Slack interactions; unused with Socket Mode on |
-| `LANGFUSE_SECRET_KEY` | for tracing | Langfuse secret key |
-| `LANGFUSE_PUBLIC_KEY` | for tracing | Langfuse public key |
-| `LANGFUSE_BASE_URL` | for tracing | Defaults to `https://us.cloud.langfuse.com` |
+
+Slack, Langfuse and the GitHub webhook aren't configured here: their credentials
+are in the portal's Settings page (`app_settings` in Postgres), and take effect
+without a restart.
