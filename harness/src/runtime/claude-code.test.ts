@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { delimiter, join } from "path";
-import { ClaudeCodeRuntime, DEFAULT_TIMEOUT_MS, agentBaseEnv } from "./claude-code.js";
+import { ClaudeCodeRuntime, DEFAULT_TIMEOUT_MS, agentBaseEnv, mcpConfigFor } from "./claude-code.js";
 import { commandPolicyFor } from "../policy/command-policy.js";
 import { DEFAULT_GRANT } from "../agent/types.js";
 
@@ -445,5 +445,69 @@ describe("ClaudeCodeRuntime", () => {
       expect(out.error).toBeUndefined();
       expect(out.usage).toBeUndefined();
     });
+  });
+});
+
+describe("mcpConfigFor", () => {
+  it("writes a local server as an explicitly typed stdio entry", () => {
+    const config = mcpConfigFor({
+      reply: { command: "node", args: ["reply.js"], env: { CADDIE_WORKSPACE: "/ws" } },
+    });
+    expect(config.reply).toEqual({
+      type: "stdio",
+      command: "node",
+      args: ["reply.js"],
+      env: { CADDIE_WORKSPACE: "/ws" },
+    });
+  });
+
+  it("writes a hosted server as an http entry with its url and headers", () => {
+    const config = mcpConfigFor({
+      linear: {
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        headers: { Authorization: "Bearer tok" },
+      },
+    });
+    // `type` is not optional here: the CLI reads a typeless entry as stdio and
+    // skips one that has a url but no type.
+    expect(config.linear).toEqual({
+      type: "http",
+      url: "https://mcp.linear.app/mcp",
+      headers: { Authorization: "Bearer tok" },
+    });
+  });
+
+  it("gives a hosted server no command, args or env to spawn with", () => {
+    const entry = mcpConfigFor({
+      linear: { transport: "http", url: "https://mcp.linear.app/mcp" },
+    }).linear as Record<string, unknown>;
+    expect(entry.command).toBeUndefined();
+    expect(entry.args).toBeUndefined();
+    expect(entry.env).toBeUndefined();
+  });
+
+  it("carries the credential resolved rather than as a ${VAR} for the CLI to expand", () => {
+    // Claude Code expands denylisted credential variables to empty inside a
+    // remote url or headers, which would mount the capability with a blank
+    // bearer token. The resolver substitutes first; an unresolvable capability
+    // is skipped instead.
+    const entry = mcpConfigFor({
+      linear: {
+        transport: "http",
+        url: "https://mcp.linear.app/mcp",
+        headers: { Authorization: "Bearer real-token" },
+      },
+    }).linear as { headers: Record<string, string> };
+    expect(entry.headers.Authorization).not.toContain("${");
+  });
+
+  it("mixes both transports in one config", () => {
+    const config = mcpConfigFor({
+      reply: { command: "node", args: [] },
+      linear: { transport: "http", url: "https://mcp.linear.app/mcp" },
+    });
+    expect((config.reply as any).type).toBe("stdio");
+    expect((config.linear as any).type).toBe("http");
   });
 });

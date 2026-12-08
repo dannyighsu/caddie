@@ -8,10 +8,46 @@
 
 import type { CommandPolicy } from "../policy/command-policy.js";
 
-export interface MCPServerConfig {
+/**
+ * A capability's MCP server as the runtime mounts it. Two transports, because
+ * servers come in two kinds and wrapping one in the other is what MAT-169 was:
+ *
+ * - **stdio** — a local process the runtime spawns and speaks to over its pipes.
+ * - **http** — a hosted server the runtime dials directly over streamable HTTP,
+ *   authenticating with a header.
+ *
+ * Both runtimes speak remote MCP natively, so a hosted server is never wrapped
+ * in a local proxy process (`mcp-remote` and the like). A proxy whose job is to
+ * negotiate OAuth cannot complete that negotiation in a headless run: it sits
+ * in it until the connect timeout and takes the capability down with it, and a
+ * capability that fails to connect is indistinguishable from one that was never
+ * configured. Dial the endpoint instead.
+ */
+export type MCPServerConfig = MCPStdioServerConfig | MCPHttpServerConfig;
+
+/** A local server process, spoken to over stdio. */
+export interface MCPStdioServerConfig {
+  transport?: "stdio";
   command: string;
   args: string[];
   env?: Record<string, string>;
+}
+
+/**
+ * A hosted server, dialed over streamable HTTP. `headers` carries the
+ * credential already resolved — the harness substitutes `${VAR}` itself rather
+ * than leaving it to the runtime, so a missing credential skips the capability
+ * instead of mounting it with a literal `${VAR}` as its bearer token.
+ */
+export interface MCPHttpServerConfig {
+  transport: "http";
+  url: string;
+  headers?: Record<string, string>;
+}
+
+/** Narrow a server config to the hosted kind. */
+export function isHttpServer(server: MCPServerConfig): server is MCPHttpServerConfig {
+  return server.transport === "http";
 }
 
 export interface AgentRuntimeInput {

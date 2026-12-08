@@ -238,6 +238,39 @@ Capabilities are MCP server configurations. Each is a JSON file in `harness/capa
 }
 ```
 
+### Hosted MCP capability
+
+A server that already runs somewhere is dialed directly, over streamable HTTP,
+with the credential in a header:
+
+```json
+{
+  "name": "linear",
+  "description": "Linear workspace access through Linear's hosted MCP",
+  "server": {
+    "transport": "http",
+    "url": "https://mcp.linear.app/mcp",
+    "headers": {
+      "Authorization": "Bearer ${LINEAR_ACCESS_TOKEN}"
+    }
+  }
+}
+```
+
+**Never wrap one in a local proxy process.** Both runtimes speak remote MCP
+natively (`type: "http"` for Claude Code, `type: "remote"` for opencode), and a
+proxy like `mcp-remote` exists to negotiate OAuth for clients that don't — a
+negotiation a headless run cannot complete. It sits in it until the connect
+timeout and the capability goes silently absent, which is what MAT-169 was.
+`harness/src/capability/shipped-transports.test.ts` asserts no shipped
+capability reintroduces one.
+
+The same `${ENV_VAR}` rule applies to `url` and `headers`, so an unconnected
+hosted capability is an absent one rather than one mounted with an empty bearer
+token. The substitution happens here rather than in the runtime deliberately:
+Claude Code expands a denylisted credential variable to *empty* inside a remote
+`url` or `headers`, which would mount the capability broken.
+
 `${ENV_VAR}` references are resolved from `process.env` at runtime. A capability with an unresolved reference is **skipped** — not mounted with a blank value — so a missing credential costs you that capability rather than giving the agent a tool that fails at first use. The run proceeds, and the launcher logs which variable was missing. `HARNESS_ROOT` and `CADDIE_WORKSPACE` (the workspace path, for state like a search index) are supplied by the launcher, not read from the environment.
 
 A capability can also list `"disallowedTools"`: tools its server exposes that no run may call, by the server's own tool name. They're removed from the run with `--disallowedTools`. Use it when a third-party server bundles writes alongside the reads you want, as `local-rag` does.
@@ -290,6 +323,7 @@ see [PERMISSIONS.md](docs/PERMISSIONS.md).
 | `google-calendar` | Google | Calendar read/write |
 | `google-gmail` | Google | Gmail search and read, plus attachment download — the agent's inbox |
 | `notion` | `NOTION_INTERNAL_TOKEN` | Notion workspace access |
+| `linear` | Settings → Linear | Linear issues, projects and documents through Linear's hosted MCP, as the agent's own app user |
 
 There is also a `google-calendar` **resolver** (`harness/resolvers/`), which is a
 different thing: it pre-fetches events into `{{calendarEvents}}` before the run
