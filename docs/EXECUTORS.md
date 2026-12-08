@@ -208,7 +208,7 @@ into its own workspace and **rewrites the paths in the prompt** to point there
 which executor the run landed on, and the agent is never told a path it cannot
 read.
 
-Four details carry the weight:
+Five details carry the weight:
 
 - **Only the files this turn's prompt names.** The filter is the prompt's own
   (`[attachment:<name>]` markers in the rendered window — `promptAttachments` in
@@ -226,6 +226,13 @@ Four details carry the weight:
   absent *with the reason*, instead of being left as a path that will fail to
   open. "I couldn't see that file, it was too large" is an answer; an ENOENT
   mid-turn is a mystery.
+- **A mid-turn message carries them too.** A steer is a message like any
+  other, and a person who attaches a screenshot while the agent is working has
+  attached a screenshot. So `POST /run/{runId}/steer` takes the same cargo as
+  `POST /run`, and the runner materializes and repoints the injected text
+  before the engine sees it. Carrying them only on the cold-run path left the
+  one case the feature is most often used for — "look at this" — still naming a
+  path on another machine.
 - **Nothing goes the other way.** An artifact a cloud run produces is still the
   run's own problem — the branch, or `artifacts-publish`. This is inbound only.
 

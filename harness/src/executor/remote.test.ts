@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "child_process";
 import { mkdtemp, mkdir, rm, writeFile, readFile } from "fs/promises";
 import { tmpdir } from "os";
-import { resolve } from "path";
+import { dirname, resolve } from "path";
 import { createRemoteDispatcher, describeExecutorRefusal } from "./remote.js";
 import { createRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
@@ -11,6 +11,7 @@ import { serializeInput } from "./protocol.js";
 import type { ControlCall, ControlResult } from "./protocol.js";
 import type { McpProxyHost } from "./mcp-proxy.js";
 import type { RunRequest, RunStatus } from "./protocol.js";
+import type { WireAttachment } from "./attachments.js";
 import type { AgentInput, AgentResult } from "../agent/types.js";
 
 const policy: SecretPolicy = {
@@ -782,7 +783,11 @@ describe("dispatcher and runner together", () => {
       }
       if (path.endsWith("/steer") && init?.method === "POST") {
         const runId = path.slice("/run/".length, -"/steer".length);
-        const outcome = runner.steer(runId, JSON.parse(String(init.body)).prompt);
+        const body = JSON.parse(String(init.body)) as {
+          prompt: string;
+          attachments?: WireAttachment[];
+        };
+        const outcome = await runner.steer(runId, body.prompt, body.attachments ?? []);
         return new Response(JSON.stringify(outcome), { status: outcome.steered ? 200 : 409 });
       }
       const runId = path.slice("/run/".length);
@@ -799,12 +804,18 @@ describe("dispatcher and runner together", () => {
     const first = remote.launch({ ...input, lane: "conv-42", prompt: "fix the bug" });
     await started;
 
-    // The second arrives while that turn is working. This is the 409.
+    // The second arrives while that turn is working, with a screenshot on it —
+    // the shape that was still broken after MAT-177: the message reached the
+    // turn, but named a file on a disk the container has never had.
+    const shot = resolve(home, "runs", "2026-12", "8_tuesday", "artifacts", "shot.png");
+    await mkdir(dirname(shot), { recursive: true });
+    await writeFile(shot, "png-bytes");
     const second = await remote.launch({
       ...input,
       lane: "conv-42",
       prompt: "cold prompt with history",
-      steerPrompt: "and also check the migration",
+      steerPrompt: `and also check the migration\nAttached image: shot.png — saved to ${shot} (read this)`,
+      attachments: [{ fileName: "shot.png", mimeType: "image/png", path: shot }],
     });
 
     // It did not fail, and it did not start a run of its own.
@@ -813,7 +824,15 @@ describe("dispatcher and runner together", () => {
     expect(second.rawText).toBe("");
     // It is in the turn that holds the lane, as the continuing form of the
     // message rather than the cold prompt.
-    expect(sentToSession).toEqual(["fix the bug", "and also check the migration"]);
+    expect(sentToSession[0]).toBe("fix the bug");
+    expect(sentToSession[1]).toContain("and also check the migration");
+
+    // And the file it brought is a file: written into the container's
+    // workspace, with the injected text repointed at it rather than at the
+    // orchestrator's path.
+    const named = /saved to (\S+) \(read/.exec(sentToSession[1])![1];
+    expect(named).not.toBe(shot);
+    expect(await readFile(named, "utf-8")).toBe("png-bytes");
 
     // And the turn it joined answers once, to whoever started it.
     finishTurn();

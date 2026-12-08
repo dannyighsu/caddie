@@ -367,7 +367,9 @@ export function codeChannelInviteProblem(
       case "no_slack_id":
         return "their roster entry has no Slack id, so there was nobody to invite — add it in the portal's team settings";
       case "missing_scope":
-        return `the Slack app is missing the ${needed ?? "channels:manage"} scope; add it and reinstall`;
+        return `the Slack app is missing the ${
+          needed ?? "channels:manage / groups:write"
+        } scope; add it and reinstall`;
       case "cant_invite":
       case "cant_invite_self":
         return "Slack wouldn't accept the invite for that user";

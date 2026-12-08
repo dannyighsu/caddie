@@ -33,7 +33,8 @@
  *
  * Three things travel, not one. The run itself (`input`), the environment it
  * may have (`env`), and the state the container cannot reconstruct: the session
- * transcript, the inbound files the prompt names, and — for a coding session —
+ * transcript, the inbound files the prompt names (on a steer as well as on a
+ * run — a mid-turn message carries uploads too), and — for a coding session —
  * the branch its work is on. The last
  * two are a **round trip**. They go out on every turn and come home in the
  * result, because the container is the thing that changes them and the
@@ -127,6 +128,18 @@ export interface RunBusy {
 export interface SteerRequest {
   /** The message to inject into the turn in flight. */
   prompt: string;
+  /**
+   * The inbound files *this message* names, with their bytes — the same cargo
+   * `RunRequest.attachments` carries, for the same reason.
+   *
+   * A steer is a message like any other and can arrive with a screenshot on
+   * it. Its paths are the orchestrator's, so without this the run is handed a
+   * path to a disk it cannot see — which is exactly the failure attachments on
+   * `POST /run` were added to end, reappearing on the one route that happens to
+   * be how a mid-turn message travels. The runner materializes them and
+   * rewrites the injected text before it reaches the engine.
+   */
+  attachments?: WireAttachment[];
 }
 
 /**

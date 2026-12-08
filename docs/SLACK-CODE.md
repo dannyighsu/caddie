@@ -83,9 +83,10 @@ Two things are ours rather than Slack's:
 - **The person has to be invited.** `agents.conversations.create` has no invite
   argument, and the automatic invite only covers an origin message's author, so
   the member the session was opened for is invited with
-  `conversations.invite` — which needs `channels:manage`. Without that scope the
-  channel exists and they cannot see it, which is worse than a thread, so the
-  tool result says so loudly.
+  `conversations.invite` — which needs `channels:manage` for a public channel
+  and `groups:write` / `groups:write.invites` for a private one, and a code
+  channel is private. Without those scopes the channel exists and they cannot
+  see it, which is worse than a thread, so the tool result says so loudly.
 - **The profile is the session's, not the install's.** The conversation is
   registered on `open_session`'s profile before the first turn, so
   `SLACK_CODE_CHANNEL_PROFILE` applies only to channels *Slack* opened — those
@@ -315,7 +316,7 @@ existing app needs:
 
 | Where in the app settings | Add |
 |---|---|
-| OAuth & Permissions, bot scopes | `code_channels:manage`, `channels:manage`, `channels:history`, `groups:history` |
+| OAuth & Permissions, bot scopes | `code_channels:manage`, `channels:manage`, `groups:write`, `groups:write.invites`, `channels:history`, `groups:history` |
 | Event Subscriptions, bot events | `message.session`, `agent_session_stopped` |
 | App features | Code channels enabled (`features.code_channels.enabled` in the manifest) |
 

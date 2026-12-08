@@ -39,7 +39,7 @@ The bot scope list lives in [slack-app-manifest.yml](slack-app-manifest.yml). An
 
 To acknowledge a message with an emoji instead of a reply (the agent's `react` tool), an existing install also needs the `reactions:write` scope, then a reinstall. Without it the tool fails with a message naming the scope.
 
-To work in Slack Code channels, an existing install also needs the `code_channels:manage`, `channels:history` and `groups:history` scopes, the `message.session` and `agent_session_stopped` bot events, and code channels enabled, then a reinstall. See [docs/SLACK-CODE.md](../docs/SLACK-CODE.md).
+To work in Slack Code channels, an existing install also needs the `code_channels:manage`, `channels:history` and `groups:history` scopes, plus `channels:manage`, `groups:write` and `groups:write.invites` so the agent can invite the person a session was opened for into its channel, the `message.session` and `agent_session_stopped` bot events, and code channels enabled, then a reinstall. See [docs/SLACK-CODE.md](../docs/SLACK-CODE.md).
 
 Block Kit forms (a message with `input` blocks and a submit button, sent through `post_to_slack`) need Interactivity switched on under Interactivity & Shortcuts; an existing install has to do that by hand. A submit closes the form and reaches the agent as a message from whoever clicked, in the form's thread. With Socket Mode on, which is what message events rely on, those clicks arrive over the socket and Slack doesn't take a Request URL. `POST /api/chat/plugins/slack/interactions` is the Request URL for an app with Socket Mode off (`https://<your-node>.ts.net/api/chat/plugins/slack/interactions`) and needs `SLACK_SIGNING_SECRET`.
 

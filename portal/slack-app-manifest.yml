@@ -65,8 +65,12 @@ oauth_config:
       - code_channels:manage
       # Adding the person a session was opened for to its code channel.
       # `agents.conversations.create` has no invite argument, so this is the
-      # only way they can see a channel the agent opened.
+      # only way they can see a channel the agent opened. A code channel is
+      # private, so `conversations.invite` asks for the private-channel pair as
+      # well as the public one, and refuses with `missing_scope` without them.
       - channels:manage
+      - groups:write
+      - groups:write.invites
       # Receiving code channel messages (message.session).
       - channels:history
       - groups:history

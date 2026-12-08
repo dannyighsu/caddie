@@ -70,6 +70,7 @@ import {
   describeMissingAttachments,
   materializeAttachments,
   rewriteAttachmentPaths,
+  type WireAttachment,
 } from "./attachments.js";
 import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
@@ -472,9 +473,42 @@ export function createRunner(config: RunnerConfig) {
      * step. `session.busy` going false is what makes an injection a *new* turn
      * whose result nobody collects, and only an IO callback can flip it — so
      * reading it and writing the message without an `await` in between is what
-     * makes "steer, or refuse" an honest choice rather than a race.
+     * makes "steer, or refuse" an honest choice rather than a race. The files
+     * this message brought are written *before* that step and never inside it,
+     * which is why they are the only `await` here and why the run is looked up
+     * again afterwards: a turn can finish while bytes are hitting the disk.
      */
-    steer(runId: string, prompt: string): SteerResult {
+    async steer(
+      runId: string,
+      prompt: string,
+      attachments: WireAttachment[] = []
+    ): Promise<SteerResult> {
+      const existing = runs.get(runId);
+      if (!existing) {
+        return { steered: false, reason: "this container has no run by that id" };
+      }
+      if (existing.status.status !== "running") {
+        return { steered: false, reason: "that run has already finished" };
+      }
+
+      // The uploads this message came with. Same treatment as a run's (see
+      // `execute`): written into this workspace, and the text repointed at them,
+      // because the paths in it are the orchestrator's.
+      let message = prompt;
+      if (attachments.length > 0) {
+        const { paths, missing } = await materializeAttachments(attachments, workspace);
+        const note = describeMissingAttachments(missing);
+        message = rewriteAttachmentPaths(prompt, paths) + (note ? `\n\n---\n\n${note}` : "");
+        console.log(
+          `[Runner] Materialized ${paths.size}/${attachments.length} attachment(s) ` +
+            `for a steer of run ${runId}` +
+            (missing.length > 0
+              ? `; absent: ${missing.map((m) => m.fileName).join(", ")}`
+              : "")
+        );
+      }
+
+      // --- No `await` past this line. ---
       const tracked = runs.get(runId);
       if (!tracked) {
         return { steered: false, reason: "this container has no run by that id" };
@@ -506,7 +540,7 @@ export function createRunner(config: RunnerConfig) {
       // response open for the rest of the run. The rejection is already
       // reported through `execute`; swallow it so this doesn't surface as an
       // unhandled rejection.
-      void session.send(prompt).catch(() => {});
+      void session.send(message).catch(() => {});
       console.log(`[Runner] Steered run ${runId} with a message from the orchestrator`);
       return { steered: true, runId };
     },
