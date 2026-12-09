@@ -97,16 +97,53 @@ function loadManifest(root) {
     const where = `${MANIFEST} setup[${i}]`;
     if (typeof step === "string") step = { run: step };
     if (!isObject(step)) fail(`${where} must be a string or an object`);
-    only(step, ["name", "run", "cwd"], where);
+    only(step, ["name", "run", "cwd", "cache"], where);
     if (typeof step.run !== "string" || !step.run) fail(`${where}.run must be a command`);
     const cwd = resolve(root, step.cwd ?? ".");
     const rel = relative(root, cwd);
     if (rel.startsWith("..") || isAbsolute(rel)) fail(`${where}.cwd must be inside the repo`);
-    return { name: step.name ?? step.run, run: step.run, cwd };
+    const cache = step.cache === undefined ? null : checkCache(step.cache, services, `${where}.cache`);
+    return { name: step.name ?? step.run, run: step.run, cwd, cache };
   });
 
   const hash = createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 16);
   return { services, env, setup, hash };
+}
+
+/**
+ * A step's `cache`: what the step leaves behind, and what decides whether a
+ * snapshot of it is still the step's result. See "Kept snapshots" in
+ * docs/DEV-ENV.md.
+ */
+function checkCache(cache, services, where) {
+  if (!isObject(cache)) fail(`${where} must be an object`);
+  only(cache, ["key", "postgres", "minio"], where);
+  const names = (key) => {
+    const value = cache[key] ?? [];
+    if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v)) {
+      fail(`${where}.${key} must be a list of names`);
+    }
+    return value;
+  };
+  const key = names("key");
+  if (key.length === 0) {
+    fail(`${where}.key is required: the git pathspecs whose contents decide what the step produces`);
+  }
+  const postgres = names("postgres");
+  const minio = names("minio");
+  if (postgres.length + minio.length === 0) {
+    fail(`${where} keeps nothing: name the postgres databases or minio buckets the step fills`);
+  }
+  if (postgres.length && !services.postgres) fail(`${where}.postgres needs services.postgres`);
+  for (const db of postgres) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(db)) fail(`${where}.postgres: "${db}" is not a database name`);
+  }
+  for (const bucket of minio) {
+    if (!(services.minio?.buckets ?? []).includes(bucket)) {
+      fail(`${where}.minio: "${bucket}" is not one of services.minio.buckets`);
+    }
+  }
+  return { key, postgres, minio };
 }
 
 // ---------------------------------------------------------------------------
