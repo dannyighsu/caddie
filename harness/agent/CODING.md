@@ -63,9 +63,10 @@ on one.**
   what the next turn should do first — instead of promising a report.
 
 If you do leave a task uncollected, the runner spends a turn telling you to go
-and read it, and if that doesn't work it appends a note to your answer saying
-your account of the turn was incomplete. Collecting it yourself is cheaper and
-truer.
+and read it — at most twice per task per session — and if that doesn't work it
+appends a note to your answer saying your account of the turn was incomplete.
+A subagent's report reaching you as an `<agent-message>` from its id counts as
+collecting it. Collecting it yourself is cheaper and truer.
 
 ## When the work has a ticket, its status is yours to move
 

@@ -197,10 +197,18 @@ useful. "I'll let you know how it goes" is not — there is no later.
 
 **There is a backstop here too, and it costs a turn.** If you end a turn with a
 background task nobody collected, the runner sends you one more turn telling you
-to go and read it, and does that at most twice. If the work is still
-uncollected after that, or the run is out of time, it appends a note to your
-answer saying so — the same deal as the branch backstop: the work isn't lost,
-but the person is told your account of the turn was wrong.
+to go and read it — at most twice for any one task in the whole session, counted
+across container restarts. If the work is still uncollected after that, or the
+run is out of time, it appends a note to your answer saying so — the same deal
+as the branch backstop: the work isn't lost, but the person is told your account
+of the turn was wrong. It only asks about work the current turn started; a turn
+that answers a new message is not asked about an earlier one's.
+
+What counts as collected: reading the result (`BashOutput`, or a `Read` of the
+output file), its completion notification, stopping it (`TaskStop`), the engine
+answering `No task found` for it, or — for a subagent — its report arriving as
+an `<agent-message>` from its id (a `SubagentHandback`), or its own transcript
+showing it finished.
 
 ## Showing a UI change
 
