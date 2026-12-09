@@ -9,16 +9,29 @@
  * the branch it found in the work tree, which is what lets the conversation
  * hold the name instead of the agent remembering it (MAT-164).
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { createRunner as makeRunner, withinBudget } from "./runner.js";
+import { createRunner as makeRunner, withinBudget, commitIdentity } from "./runner.js";
 import { serializeInput } from "./protocol.js";
 import { transcriptPath } from "./transcript.js";
 import type { RunRequest } from "./protocol.js";
 import type { AgentInput, AgentResult } from "../agent/types.js";
+
+// With a token, the runner asks GitHub who it belongs to before every run; keep
+// a developer's ambient token from turning that into a network call here.
+const ambientTokens = { GH_TOKEN: process.env.GH_TOKEN, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+beforeAll(() => {
+  delete process.env.GH_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+});
+afterAll(() => {
+  for (const [name, value] of Object.entries(ambientTokens)) {
+    if (value !== undefined) process.env[name] = value;
+  }
+});
 
 const LANE = "conv-77";
 
@@ -1378,5 +1391,19 @@ describe("the transcript of a turn still in flight", () => {
     }
 
     expect(await runner.snapshot(runId!)).toBeNull();
+  });
+});
+
+describe("commitIdentity", () => {
+  it("uses the account's display name and its id-prefixed noreply address", () => {
+    expect(commitIdentity({ login: "octo", id: 42, name: "Octo Cat" })).toEqual({
+      name: "Octo Cat",
+      email: "42+octo@users.noreply.github.com",
+    });
+  });
+
+  it("falls back to the login when the account has no display name", () => {
+    expect(commitIdentity({ login: "octo", id: 42, name: null }).name).toBe("octo");
+    expect(commitIdentity({ login: "octo", id: 42, name: "  " }).name).toBe("octo");
   });
 });
