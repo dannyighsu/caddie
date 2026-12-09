@@ -45,8 +45,17 @@ them, and CI cannot build this image for the same reason.
 openssl rand -base64 32                         # the token; keep it, you need it twice
 cd containers/worker && pnpm install
 pnpm dlx wrangler secret put EXECUTOR_TOKEN     # must match the orchestrator's
+pnpm dlx wrangler r2 bucket create caddie-dev-env-cache     # once; dev-env's snapshots
+pnpm dlx wrangler r2 bucket lifecycle add caddie-dev-env-cache expire-snapshots snapshots/ --expire-days 14
 pnpm dlx wrangler deploy                        # wrangler builds the image itself
 ```
+
+The bucket has to exist before `wrangler deploy`, because `wrangler.toml` binds
+it. It holds the seeded-database snapshots `dev-env` restores instead of
+rebuilding (docs/DEV-ENV.md, "Kept snapshots"). The lifecycle rule clears out
+snapshots for keys nothing asks for any more. An install that would rather not
+have it can drop the `[[r2_buckets]]` block, and cloud runs then build their
+databases in full every time.
 
 `wrangler deploy` builds and pushes the image, so the Docker daemon has to be
 reachable by the user running it (`docker info` must work, not just

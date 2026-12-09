@@ -27,6 +27,20 @@
 
 import { Container, getContainer } from "@cloudflare/containers";
 
+// Outbound interception is delivered through this entrypoint: the runtime hands
+// a container's intercepted request to `ContainerProxy`, which looks up the
+// handler in `outboundByHost` below. Without the export, the cache host is
+// never intercepted and falls through to DNS, which has never heard of it.
+export { ContainerProxy } from "@cloudflare/containers";
+
+/**
+ * The host a container reaches the dev-env snapshot cache on. Not a real name:
+ * a plain-HTTP request to it never leaves Cloudflare, because `outboundByHost`
+ * hands it to `devEnvCache` in this Worker, which answers from the R2 binding.
+ * `DEV_ENV_CACHE_URL` in containers/Dockerfile names it to `dev-env`.
+ */
+const DEV_ENV_CACHE_HOST = "dev-env-cache.internal";
+
 export class CaddieRunner extends Container<Env> {
   defaultPort = 8080;
   // Max 6h. 15m is the figure the executor design is written around, and it is
@@ -46,6 +60,13 @@ export class CaddieRunner extends Container<Env> {
   // Empty only when the secret is unset, which the Worker's gate refuses
   // before any container is started.
   envVars = { EXECUTOR_TOKEN: this.env.EXECUTOR_TOKEN ?? "" };
+
+  // The dev-env snapshot cache (docs/DEV-ENV.md, "Kept snapshots"). Plain HTTP
+  // only, which is all `dev-env` speaks to it: intercepting HTTPS would mean
+  // every container trusting Cloudflare's CA for all of its traffic.
+  static outboundByHost = {
+    [DEV_ENV_CACHE_HOST]: (request: Request, env: Env) => devEnvCache(request, env),
+  };
 
   override onStart() {
     console.log("[CaddieRunner] container started");
@@ -94,8 +115,80 @@ interface LaneStop {
   at?: number;
 }
 
+/**
+ * `dev-env`'s snapshot cache, served to the containers from R2.
+ *
+ *   GET  /snapshots/<key>   the snapshot, or 404
+ *   HEAD /snapshots/<key>   whether there is one
+ *   PUT  /snapshots/<key>   keep one; 409 if the key already has one
+ *
+ * Write-once, because a key names *what produced* the snapshot (the repo
+ * contents and service builds that went into it), so a second snapshot for the
+ * same key is the same state and replacing it buys nothing but a window in
+ * which a reader gets half of each. The body streams to R2 at the length the
+ * request declares, so a snapshot is never held in the Worker's memory.
+ *
+ * Every container of this install can read and write here; the Worker cannot
+ * tell one lane from another's. That is the same trust as the install's
+ * workspace, and what is kept is test state built from repo code, never a
+ * secret. An install with no `DEV_ENV_CACHE` binding answers 503, which
+ * `dev-env` treats as no cache: it builds and keeps nothing.
+ */
+async function devEnvCache(request: Request, env: Env): Promise<Response> {
+  const bucket = env.DEV_ENV_CACHE;
+  if (!bucket) return new Response("no DEV_ENV_CACHE binding on this Worker\n", { status: 503 });
+
+  const match = /^\/snapshots\/([0-9a-f]{16,64})$/.exec(new URL(request.url).pathname);
+  if (!match) return new Response("not found\n", { status: 404 });
+  const key = `snapshots/${match[1]}`;
+
+  switch (request.method) {
+    case "GET": {
+      const object = await bucket.get(key);
+      if (!object) return new Response("no snapshot\n", { status: 404 });
+      return new Response(object.body, {
+        headers: { "content-length": String(object.size), "content-type": "application/octet-stream" },
+      });
+    }
+    case "HEAD": {
+      const object = await bucket.head(key);
+      return new Response(null, { status: object ? 200 : 404 });
+    }
+    case "PUT": {
+      const length = Number(request.headers.get("content-length"));
+      if (!request.body || !Number.isSafeInteger(length) || length <= 0) {
+        return new Response("a snapshot needs a body and its content-length\n", { status: 411 });
+      }
+      if (length > MAX_SNAPSHOT_BYTES) {
+        return new Response(`over the ${MAX_SNAPSHOT_BYTES}-byte cap\n`, { status: 413 });
+      }
+      if (await bucket.head(key)) return new Response("already kept\n", { status: 409 });
+      const { readable, writable } = new FixedLengthStream(length);
+      const [, put] = await Promise.all([
+        request.body.pipeTo(writable),
+        bucket.put(key, readable, { httpMetadata: { contentType: "application/octet-stream" } }),
+      ]);
+      return new Response(null, { status: put ? 201 : 409 });
+    }
+    default:
+      return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD, PUT" } });
+  }
+}
+
+/**
+ * A ceiling on one snapshot, so a manifest that names the wrong bucket can't
+ * fill R2. A seeded test database is tens of megabytes; this is ten times that.
+ */
+const MAX_SNAPSHOT_BYTES = 1024 * 1024 * 1024;
+
 interface Env {
   CADDIE_RUNNER: DurableObjectNamespace<CaddieRunner>;
+  /**
+   * Where `dev-env` keeps its snapshots. Optional: without it every snapshot
+   * request is a 503 and setup simply runs in full. See `[[r2_buckets]]` in
+   * wrangler.toml.
+   */
+  DEV_ENV_CACHE?: R2Bucket;
   /**
    * The bearer token the orchestrator presents, checked here and again inside
    * the container. Set with `wrangler secret put EXECUTOR_TOKEN`; it must match

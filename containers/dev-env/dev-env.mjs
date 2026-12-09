@@ -22,7 +22,16 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 const STATE = "/var/lib/dev-env";
@@ -30,6 +39,8 @@ const LOGS = "/var/log/dev-env";
 const ENV_FILE = join(STATE, "env.sh");
 const MANIFEST = ".caddie/dev-env.json";
 const IMAGE_POSTGRES = "/etc/dev-env/postgres-image";
+/** Where kept snapshots live — the Worker's R2-backed cache. Unset: no cache. */
+const CACHE_URL = process.env.DEV_ENV_CACHE_URL || null;
 
 class Refusal extends Error {}
 
@@ -97,16 +108,53 @@ function loadManifest(root) {
     const where = `${MANIFEST} setup[${i}]`;
     if (typeof step === "string") step = { run: step };
     if (!isObject(step)) fail(`${where} must be a string or an object`);
-    only(step, ["name", "run", "cwd"], where);
+    only(step, ["name", "run", "cwd", "cache"], where);
     if (typeof step.run !== "string" || !step.run) fail(`${where}.run must be a command`);
     const cwd = resolve(root, step.cwd ?? ".");
     const rel = relative(root, cwd);
     if (rel.startsWith("..") || isAbsolute(rel)) fail(`${where}.cwd must be inside the repo`);
-    return { name: step.name ?? step.run, run: step.run, cwd };
+    const cache = step.cache === undefined ? null : checkCache(step.cache, services, `${where}.cache`);
+    return { name: step.name ?? step.run, run: step.run, cwd, cache };
   });
 
   const hash = createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 16);
-  return { services, env, setup, hash };
+  return { root, services, env, setup, hash };
+}
+
+/**
+ * A step's `cache`: what the step leaves behind, and what decides whether a
+ * snapshot of it is still the step's result. See "Kept snapshots" in
+ * docs/DEV-ENV.md.
+ */
+function checkCache(cache, services, where) {
+  if (!isObject(cache)) fail(`${where} must be an object`);
+  only(cache, ["key", "postgres", "minio"], where);
+  const names = (key) => {
+    const value = cache[key] ?? [];
+    if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v)) {
+      fail(`${where}.${key} must be a list of names`);
+    }
+    return value;
+  };
+  const key = names("key");
+  if (key.length === 0) {
+    fail(`${where}.key is required: the git pathspecs whose contents decide what the step produces`);
+  }
+  const postgres = names("postgres");
+  const minio = names("minio");
+  if (postgres.length + minio.length === 0) {
+    fail(`${where} keeps nothing: name the postgres databases or minio buckets the step fills`);
+  }
+  if (postgres.length && !services.postgres) fail(`${where}.postgres needs services.postgres`);
+  for (const db of postgres) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(db)) fail(`${where}.postgres: "${db}" is not a database name`);
+  }
+  for (const bucket of minio) {
+    if (!(services.minio?.buckets ?? []).includes(bucket)) {
+      fail(`${where}.minio: "${bucket}" is not one of services.minio.buckets`);
+    }
+  }
+  return { key, postgres, minio };
 }
 
 // ---------------------------------------------------------------------------
@@ -308,33 +356,275 @@ function writeEnv(env) {
   writeFileSync(ENV_FILE, lines.join("\n"));
 }
 
-function runSetup(manifest) {
+/** Seconds since `start`, for the timing lines `up` and `setup` print. */
+function since(start) {
+  return `${((performance.now() - start) / 1000).toFixed(1)}s`;
+}
+
+// ---------------------------------------------------------------------------
+// Kept snapshots
+// ---------------------------------------------------------------------------
+//
+// A step with a `cache` section leaves state behind — a seeded database, the
+// objects it wrote — that is a function of the repo's code and the service
+// builds. So a container that has built it once can keep it, and every later
+// container whose key matches restores it in seconds instead of rebuilding.
+// The design and the key are the ones matilda's CI uses for the same database
+// (its verify.yml, "Restore the test database"); the difference is where the
+// snapshot lives, which here is R2 behind the Worker because a container's
+// disk does not outlive it. See "Kept snapshots" in docs/DEV-ENV.md.
+
+function log(message) {
+  console.log(`[dev-env] ${message}`);
+}
+
+/**
+ * The key a step's snapshot is kept under, or why it has none.
+ *
+ * What produced the state: the step's own command, the service builds it ran
+ * against (the Postgres image pin, MinIO's build, and the pg_dump that writes
+ * the dump), and the committed contents of the paths the manifest names — the
+ * same `git ls-files -s` CI hashes, so a key changes exactly when a blob it
+ * covers does.
+ *
+ * A tree with uncommitted changes under those paths gets no key at all. The
+ * index names the committed blobs, but the step runs against the working tree,
+ * so keeping that state under that key would hand the next container a
+ * database built from somebody's half-written migration.
+ */
+function snapshotKey(manifest, step) {
+  const pathspecs = step.cache.key;
+  const git = (args) => spawnSync("git", args, { cwd: manifest.root, encoding: "utf-8", maxBuffer: 256 * 1024 * 1024 });
+
+  const dirty = git(["status", "--porcelain", "--untracked-files=all", "--", ...pathspecs]);
+  if (dirty.status !== 0) return { reason: `git status failed: ${dirty.stderr.trim()}` };
+  if (dirty.stdout.trim()) return { reason: "the keyed paths have uncommitted changes" };
+
+  const files = git(["ls-files", "-s", "--", ...pathspecs]);
+  if (files.status !== 0) return { reason: `git ls-files failed: ${files.stderr.trim()}` };
+  if (!files.stdout.trim()) {
+    fail(`${MANIFEST}: the cache key of "${step.name}" matches no tracked file — check its pathspecs`);
+  }
+
+  const builds = [];
+  if (step.cache.postgres.length) {
+    builds.push(`postgres ${manifest.services.postgres.image}`);
+    builds.push(ok("pg_dump", ["--version"]) ?? "pg_dump unknown");
+  }
+  if (step.cache.minio.length) builds.push((ok("minio", ["--version"]) ?? "minio unknown").split("\n")[0]);
+
+  const input = [
+    "dev-env snapshot 1",
+    `run ${step.run}`,
+    `cwd ${relative(manifest.root, step.cwd) || "."}`,
+    `postgres ${step.cache.postgres.join(" ")}`,
+    `minio ${step.cache.minio.join(" ")}`,
+    ...builds,
+    files.stdout,
+  ].join("\n");
+  return { key: createHash("sha256").update(input).digest("hex").slice(0, 32) };
+}
+
+/** Run a command; refuse with its output if it fails. */
+function run(command, args, { env, cwd } = {}) {
+  const r = spawnSync(command, args, {
+    cwd,
+    encoding: "utf-8",
+    env: { ...process.env, ...env },
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (r.status !== 0) {
+    const out = (r.stderr || r.stdout || "").trim().split("\n").slice(-5).join("\n");
+    fail(`${command} ${args.join(" ")} exited ${r.status ?? r.signal}: ${out}`);
+  }
+  return r.stdout;
+}
+
+function postgresConnection(manifest) {
+  const config = manifest.services.postgres;
+  return {
+    args: ["-h", "127.0.0.1", "-p", "5432", "-U", config.user ?? "postgres", "--no-password"],
+    env: config.password ? { PGPASSWORD: config.password } : {},
+  };
+}
+
+const MC = { MC_CONFIG_DIR: join(STATE, "mc") };
+
+/**
+ * Fetch the snapshot for `key` into `file`. "hit", "miss", or — the cache being
+ * unreachable, unconfigured or failing — `unavailable` with why. Unavailable is
+ * never fatal: the step runs as it would have without a cache.
+ */
+function fetchSnapshot(key, file) {
+  const r = spawnSync(
+    "curl",
+    ["-sS", "--max-time", "600", "-o", file, "-w", "%{http_code}", `${CACHE_URL}/snapshots/${key}`],
+    { encoding: "utf-8" }
+  );
+  const code = r.stdout.trim();
+  if (r.status === 0 && code === "200") return { outcome: "hit" };
+  rmSync(file, { force: true });
+  if (r.status === 0 && code === "404") return { outcome: "miss" };
+  const why = r.status === 0 ? `HTTP ${code}` : (r.stderr || `curl exited ${r.status}`).trim();
+  return { outcome: "unavailable", why };
+}
+
+/** Put what a snapshot holds back where the step would have left it. */
+function restoreSnapshot(manifest, step, file) {
+  const dir = mkdtempSync(join(STATE, "restore-"));
+  try {
+    run("tar", ["-I", "zstd", "-xf", file, "-C", dir]);
+    const pg = postgresConnection(manifest);
+    for (const db of step.cache.postgres) {
+      // Serial, not `-j`: ParadeDB's index builds write `paradedb._typmod_cache`,
+      // and under a parallel restore they can do it before that table's own
+      // rows are copied in, which fails the copy on a duplicate key. Serial
+      // restores every table before any index is built. It costs a few seconds.
+      // `--create` drops and remakes the database from template0, as the dump
+      // records, so the image's init script's own objects in it don't collide.
+      run(
+        "pg_restore",
+        [...pg.args, "-d", "postgres", "--clean", "--if-exists", "--create", "--exit-on-error", join(dir, "postgres", `${db}.dump`)],
+        { env: pg.env }
+      );
+    }
+    for (const bucket of step.cache.minio) {
+      run("mc", ["rm", "--recursive", "--force", `local/${bucket}`], { env: MC });
+      run("mc", ["mirror", "--quiet", join(dir, "minio", bucket), `local/${bucket}`], { env: MC });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Snapshot what the step left and keep it under `key`. Taken straight after the
+ * step, before any test has written to the database. Best-effort: a snapshot
+ * that can't be kept costs the next container a rebuild, not this one its run.
+ */
+function keepSnapshot(manifest, step, key) {
+  const dir = mkdtempSync(join(STATE, "keep-"));
+  const file = `${dir}.tar.zst`;
+  try {
+    const pg = postgresConnection(manifest);
+    mkdirSync(join(dir, "postgres"));
+    for (const db of step.cache.postgres) {
+      run("pg_dump", [...pg.args, "-Fc", "-Z1", "-d", db, "-f", join(dir, "postgres", `${db}.dump`)], { env: pg.env });
+    }
+    for (const bucket of step.cache.minio) {
+      const into = join(dir, "minio", bucket);
+      mkdirSync(into, { recursive: true });
+      run("mc", ["mirror", "--quiet", `local/${bucket}`, into], { env: MC });
+    }
+    run("tar", ["-I", "zstd -T0", "-cf", file, "-C", dir, "."]);
+    const size = statSync(file).size;
+    const r = spawnSync(
+      "curl",
+      ["-sS", "--max-time", "600", "-o", "/dev/null", "-w", "%{http_code}", "-T", file, `${CACHE_URL}/snapshots/${key}`],
+      { encoding: "utf-8" }
+    );
+    const code = r.stdout.trim();
+    if (r.status === 0 && (code === "201" || code === "409")) {
+      return `${(size / 1024 / 1024).toFixed(1)} MB${code === "409" ? ", already kept by another container" : ""}`;
+    }
+    fail(r.status === 0 ? `the cache answered HTTP ${code}` : (r.stderr || `curl exited ${r.status}`).trim());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(file, { force: true });
+  }
+}
+
+/**
+ * Try to stand in for `step` with its kept snapshot. Returns whether it did,
+ * and — when it didn't but could keep one afterwards — the key to keep it under.
+ */
+function restoreInstead(manifest, step) {
+  if (!CACHE_URL) {
+    log(`snapshot: none — DEV_ENV_CACHE_URL is unset, so there is no cache to restore from`);
+    return { restored: false };
+  }
+  const { key, reason } = snapshotKey(manifest, step);
+  if (!key) {
+    log(`snapshot: not used — ${reason}`);
+    return { restored: false };
+  }
+  const start = performance.now();
+  const file = join(STATE, `snapshot-${key}.tar.zst`);
+  const fetched = fetchSnapshot(key, file);
+  if (fetched.outcome === "unavailable") {
+    log(`snapshot: cache unavailable (${fetched.why}) — running the step, keeping nothing`);
+    return { restored: false };
+  }
+  if (fetched.outcome === "miss") {
+    log(`snapshot: no snapshot for ${key} yet — running the step, then keeping one`);
+    return { restored: false, keep: key };
+  }
+  try {
+    restoreSnapshot(manifest, step, file);
+    log(`snapshot: restored ${key} in ${since(start)} instead of running the step`);
+    return { restored: true };
+  } catch (err) {
+    // A half-restored database is what the step starts from now, so the step
+    // has to be one that builds from anything — `fresh`, not `migrate`.
+    log(`snapshot: restoring ${key} failed (${err.message}) — running the step instead`);
+    return { restored: false };
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+function runSetup(manifest, { cache = true } = {}) {
+  const timings = [];
   for (const step of manifest.setup) {
     console.log(`\n[dev-env] setup: ${step.name}`);
+    const start = performance.now();
+    const plan = step.cache && cache ? restoreInstead(manifest, step) : { restored: false };
+    if (step.cache && !cache) log("snapshot: skipped (--no-cache)");
+    if (plan.restored) {
+      timings.push([`${step.name} (restored)`, since(start)]);
+      continue;
+    }
     const r = spawnSync("bash", ["-c", step.run], {
       cwd: step.cwd,
       stdio: "inherit",
       env: { ...process.env, ...manifest.env },
     });
+    timings.push([step.name, since(start)]);
+    console.log(`[dev-env] setup: ${step.name} — ${r.status === 0 ? "done" : "failed"} in ${since(start)}`);
     if (r.status !== 0) {
       fail(`setup step "${step.name}" exited ${r.status ?? r.signal} — fix it and run \`dev-env setup\``);
     }
+    if (plan.keep) {
+      const keepStart = performance.now();
+      try {
+        log(`snapshot: kept ${plan.keep} (${keepSnapshot(manifest, step, plan.keep)}) in ${since(keepStart)}`);
+      } catch (err) {
+        log(`snapshot: couldn't keep ${plan.keep} — ${err.message}`);
+      }
+      timings.push([`${step.name} (keeping its snapshot)`, since(keepStart)]);
+    }
   }
   writeFileSync(join(STATE, `setup-${manifest.hash}`), new Date().toISOString());
+  if (timings.length) {
+    console.log("\n[dev-env] setup timings:");
+    for (const [name, took] of timings) console.log(`[dev-env]   ${took.padStart(8)}  ${name}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
-async function up({ forceSetup }) {
+async function up({ forceSetup, cache }) {
   const root = repoRoot();
   const manifest = loadManifest(root);
   mkdirSync(STATE, { recursive: true });
 
+  const began = performance.now();
   for (const [name, config] of Object.entries(manifest.services)) {
+    const start = performance.now();
     const outcome = await SERVICES[name].up(config);
-    console.log(`[dev-env] ${name}: ${outcome}`);
+    console.log(`[dev-env] ${name}: ${outcome} in ${since(start)}`);
   }
 
   writeEnv(manifest.env);
@@ -342,11 +632,11 @@ async function up({ forceSetup }) {
 
   const stamp = join(STATE, `setup-${manifest.hash}`);
   if (forceSetup || !existsSync(stamp)) {
-    runSetup(manifest);
+    runSetup(manifest, { cache });
   } else {
     console.log("[dev-env] setup: already done on this container (`dev-env setup` to run it again)");
   }
-  console.log("\n[dev-env] ready.");
+  console.log(`\n[dev-env] ready in ${since(began)}.`);
 }
 
 async function status() {
@@ -356,23 +646,30 @@ async function status() {
   console.log(`env: ${existsSync(ENV_FILE) ? ENV_FILE : "not written"}`);
 }
 
-const USAGE = `usage: dev-env <up | setup | status | env>
+const USAGE = `usage: dev-env <up | setup | status | env> [--no-cache]
 
   up      start the services .caddie/dev-env.json asks for, write its env, and
           run its setup steps if they have not run on this container
   setup   run the setup steps again
   status  which services are up
-  env     print the variables every Bash command now sees`;
+  env     print the variables every Bash command now sees
+
+  --no-cache   (up, setup) run every step, even one a kept snapshot could
+               stand in for — for when a snapshot itself is suspect`;
 
 async function main(argv) {
-  const [command] = argv;
+  const [command, ...flags] = argv;
+  for (const flag of flags) {
+    if (flag !== "--no-cache" || !["up", "setup"].includes(command)) fail(`unknown argument "${flag}"\n\n${USAGE}`);
+  }
+  const cache = !flags.includes("--no-cache");
   switch (command) {
     case "up":
-      return up({ forceSetup: false });
+      return up({ forceSetup: false, cache });
     case "setup": {
       const manifest = loadManifest(repoRoot());
       writeEnv(manifest.env);
-      return runSetup(manifest);
+      return runSetup(manifest, { cache });
     }
     case "status":
       return status();

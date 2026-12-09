@@ -81,9 +81,13 @@ instead, and `dev-env` starts the ones the repo declares in
 test -f .caddie/dev-env.json && dev-env up
 ```
 
-On a fresh container that takes several minutes — matilda's is about seven,
-most of it seeding the test database — so run it in the background and read
-code while it works. Later calls on the same container take seconds.
+On a fresh container that takes about a minute when the repo's seeded database
+has a kept snapshot to restore, and about four when it has to be built — `up`
+prints each step's time, and says which happened. Run it in the background and
+read code while it works. Later calls on the same container take seconds. A
+snapshot is only used while the paths its key covers have no uncommitted
+changes, so `dev-env setup` after editing a migration builds in full, which is
+what you want.
 
 `up` starts the services (Postgres, Redis, object storage), writes the repo's
 test variables where every later Bash command picks them up, and runs the repo's

@@ -168,6 +168,10 @@ RUN ln -s /usr/local/lib/dev-env/dev-env.mjs /usr/local/bin/dev-env \
     && ln -s /etc/dev-env/bash-env.sh /etc/profile.d/dev-env.sh \
     && echo "${POSTGRES_IMAGE}" > /etc/dev-env/postgres-image
 ENV BASH_ENV=/etc/dev-env/bash-env.sh
+# Where `dev-env` keeps and restores setup snapshots. Not a real host: the
+# Worker intercepts plain-HTTP requests to it and answers from its R2 binding
+# (containers/worker/src/index.ts, docs/DEV-ENV.md "Kept snapshots").
+ENV DEV_ENV_CACHE_URL=http://dev-env-cache.internal
 
 WORKDIR /caddie
 
