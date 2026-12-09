@@ -165,11 +165,16 @@ const TICKET_KEY = /\b([A-Z][A-Z0-9]{1,5})-(\d{1,6})\b/;
 
 /**
  * Prefixes that match the shape of a ticket key but never are one. Without this
- * a brief mentioning `UTF-8` or `GPT-4` would open a channel titled after an
- * encoding. The cost of a miss either way is cosmetic — a channel named oddly,
- * or a session in a thread — so this is a short list of the ones that actually
- * turn up in a coding brief rather than an attempt at completeness. A caller
- * that knows can always pass `ticket` explicitly.
+ * a brief whose *title* is "Fix the UTF-8 handling" or "Swap the GPT-4 call"
+ * would open a channel titled after an encoding or a model.
+ *
+ * Scoping inference to the title and first line (see `detectTicket`) did not
+ * retire this list: it removed the lookalikes a brief *cites* in passing, and
+ * these are the ones people write in the subject line itself. The cost of a
+ * miss either way is cosmetic — a channel named oddly, or one named for the
+ * task — so this stays a short list of what actually turns up at the top of a
+ * coding brief rather than an attempt at completeness. A caller that knows can
+ * always pass `ticket` explicitly.
  */
 const NOT_TICKET_PREFIXES = new Set([
   "AES", "API", "ASCII", "CSS", "CVE", "ES", "GPT", "HTML", "HTTP", "HTTPS",
@@ -177,13 +182,48 @@ const NOT_TICKET_PREFIXES = new Set([
 ]);
 
 /**
- * The ticket key a brief names, if it names one. A tracker URL wins over a bare
- * key, since a brief that links the issue is unambiguous about which one it is.
+ * The part of a brief that may name *this* session's ticket: the title, and the
+ * brief's first line.
+ *
+ * The distinction that matters is **position and role**, not shape. A brief
+ * states its subject at the top and cites related work in the body — "see
+ * MAT-177 for the steering change", "related to MAT-99" — and a cited key is a
+ * real ticket key that simply isn't this work's. Scanning the whole brief and
+ * taking the first match read those citations as the session's identity, which
+ * named a channel after somebody else's ticket and, when that ticket's channel
+ * had been archived, cost the session its channel altogether.
+ *
+ * The *first non-empty* line, rather than the literal first line, so a brief
+ * that opens with a blank line still has a subject. Deliberately not the
+ * `firstLine` helper used for the channel name: that one tidies newlines away
+ * and then cuts at the first sentence-ending period, keeping everything when
+ * that period lands within the first 20 characters — so a brief beginning
+ * "Fix 2." would widen the region back to the entire body and reintroduce
+ * exactly this bug. Naming can afford a loose heuristic; identity cannot.
  */
-export function detectTicket(text: string): string | undefined {
-  const inUrl = TICKET_IN_URL.exec(text ?? "");
+function ticketRegion(input: { title?: string; task?: string }): string {
+  const subject = (input.task ?? "").split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
+  // Joined with a newline, never a space, so no key can be formed across the
+  // seam out of a title's trailing `MAT` and a brief's leading `-161`.
+  return `${input.title ?? ""}\n${subject}`;
+}
+
+/**
+ * The ticket key a brief names as its own, if it names one.
+ *
+ * Only the title and the brief's first line are considered (`ticketRegion`); a
+ * key deeper in the body is a citation and is ignored. A tracker URL anywhere
+ * in that region wins over a bare key, since a brief that links the issue is
+ * unambiguous about which one it is.
+ *
+ * A caller that knows better passes `ticket` to `open_session` explicitly,
+ * which beats this entirely — see `decideSessionRoute`.
+ */
+export function detectTicket(input: { title?: string; task?: string }): string | undefined {
+  const region = ticketRegion(input);
+  const inUrl = TICKET_IN_URL.exec(region);
   if (inUrl) return inUrl[1].toUpperCase();
-  const bare = TICKET_KEY.exec(text ?? "");
+  const bare = TICKET_KEY.exec(region);
   if (!bare) return undefined;
   if (NOT_TICKET_PREFIXES.has(bare[1])) return undefined;
   return `${bare[1]}-${bare[2]}`;
@@ -287,6 +327,12 @@ export type SessionRoute =
  * got wrong. A ticket now decides only the channel's *name* and its idempotency
  * key, not whether there is a channel.
  *
+ * The ticket comes from the explicit `ticket` argument first, and otherwise
+ * from the title or the brief's first line only (`detectTicket`) — a key cited
+ * further down the body belongs to related work, not to this session, and
+ * taking it would name this channel after someone else's ticket and key its
+ * idempotency to it.
+ *
  * `codeChannel` is an explicit override in either direction, for a caller that
  * knows better: `false` forces a thread next to the asking conversation.
  *
@@ -301,7 +347,8 @@ export function decideSessionRoute(input: {
   codeChannel?: boolean;
   nonce?: string;
 }): SessionRoute {
-  const ticket = input.ticket?.trim().toUpperCase() || detectTicket(`${input.title ?? ""} ${input.task}`);
+  const ticket =
+    input.ticket?.trim().toUpperCase() || detectTicket({ title: input.title, task: input.task });
   const wanted = input.codeChannel ?? true;
   if (!wanted) return { kind: "thread" };
   return {

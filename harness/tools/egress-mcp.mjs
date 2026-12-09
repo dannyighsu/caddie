@@ -137,7 +137,8 @@ const tools = [
         task: {
           type: "string",
           description:
-            "The standalone brief for the session: the repo, the task, what done looks like. This is both the thread's opening post and the session's first turn.",
+            "The standalone brief for the session: the repo, the task, what done looks like. This is both the thread's opening post and the session's first turn. " +
+            "Cite related tickets freely in the body — they are read as background, not as this session's identity. Only the brief's FIRST LINE (and `title`) is looked at for a ticket, so if the work itself has a ticket, either open with it or pass `ticket` explicitly.",
         },
         profile: {
           type: "string",
@@ -156,7 +157,8 @@ const tools = [
         ticket: {
           type: "string",
           description:
-            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one channel however often a session is opened for it. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
+            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one channel however often a session is opened for it. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. " +
+            "PASS IT EXPLICITLY whenever the brief cites other tickets as background: only the `title` and the brief's FIRST LINE are scanned for a ticket, so a key appearing further down the body is treated as a citation of related work and ignored — which is what you want, and which means a ticket mentioned only in the body will NOT be picked up.",
         },
         repo: {
           type: "string",

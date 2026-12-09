@@ -101,9 +101,10 @@ export interface OpenSlackSessionInput {
    */
   repo?: string;
   /**
-   * The ticket this session is for, e.g. `MAT-161`. Given one, the session gets
-   * its own Slack Code channel named for the ticket instead of a thread. Omitted,
-   * it is detected from the brief; see `decideSessionRoute`.
+   * The ticket this session is for, e.g. `MAT-161`. Every session gets a code
+   * channel either way; the ticket names it and keys its idempotency. Omitted,
+   * it is inferred from the title or the brief's *first line* only — a key
+   * cited in the body is another ticket's, not this one's. See `detectTicket`.
    */
   ticket?: string;
   /** Force a code channel (true) or a thread (false), whatever the brief says. */

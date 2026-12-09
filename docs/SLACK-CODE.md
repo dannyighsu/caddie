@@ -43,13 +43,27 @@ the install's default channel, is the noisiest possible place for it. A ticket
 decides the channel's *name* and its idempotency key now, not whether there is
 one.
 
-The ticket is detected from the brief (`detectTicket` in
-[portal/lib/session-entry.ts](../portal/lib/session-entry.ts)), or passed
-explicitly as `ticket`; `codeChannel` overrides the route either way.
+The ticket is passed explicitly as `ticket`, or inferred from the brief
+(`detectTicket` in
+[portal/lib/session-entry.ts](../portal/lib/session-entry.ts));
+`codeChannel` overrides the route either way.
+
+**Inference reads the title and the brief's first line, and nothing else.** A
+brief states its subject at the top and cites related work in its body, so a
+key further down is another ticket's and is ignored. This is position and role,
+not shape: a cited `MAT-177` is a perfectly real key that simply isn't this
+session's. Scanning the whole brief and taking the first match got this wrong
+in the way that costs the most — the citation became the channel's *name* and
+its *idempotency key*, so a session whose brief cited an earlier ticket three
+times as background went looking for that ticket's channel, found it archived,
+and fell back to a DM thread. A brief that cites other tickets should pass
+`ticket` explicitly; citing them in the body is now free.
+
 Ticket-shaped strings that are never tickets (`UTF-8`, `GPT-4`, `CVE-2026-1234`)
-are ignored, because the alternative is a channel named after an encoding. The
-rule against **inventing** a ticket survives the change of default: there is
-nothing to gain by it now, and a fabricated key names an issue nobody can open.
+are still ignored, because people write them in subject lines too and the
+alternative is a channel named after an encoding. The rule against **inventing**
+a ticket survives the change of default: there is nothing to gain by it now, and
+a fabricated key names an issue nobody can open.
 
 An unticketed channel's name comes from the brief's own first line, which is
 prose rather than a title, so it is tidied before Slack sees it — Markdown

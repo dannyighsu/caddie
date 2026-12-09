@@ -127,26 +127,98 @@ describe("seedPost", () => {
 });
 
 describe("detectTicket", () => {
-  test("finds a bare ticket key", () => {
-    assert.equal(detectTicket("MAT-161: broker the control API"), "MAT-161");
-    assert.equal(detectTicket("Finish the last bullet on mat-164"), undefined, "lower case is not a key");
-    assert.equal(detectTicket("Pick up MAT-164 where the PR left off"), "MAT-164");
+  test("finds a bare ticket key on the brief's first line", () => {
+    assert.equal(detectTicket({ task: "MAT-161: broker the control API" }), "MAT-161");
+    assert.equal(
+      detectTicket({ task: "Finish the last bullet on mat-164" }),
+      undefined,
+      "lower case is not a key",
+    );
+    assert.equal(detectTicket({ task: "Pick up MAT-164 where the PR left off" }), "MAT-164");
+  });
+
+  test("a ticket in the title is this session's, wherever the task starts", () => {
+    assert.equal(detectTicket({ title: "MAT-180: resume a session by id", task: "Do the thing." }), "MAT-180");
   });
 
   test("a tracker URL wins over a bare key, since the link is unambiguous", () => {
     const task = "See https://linear.app/matilda-ai/issue/MAT-161/broker-the-control-api — related to MAT-99";
-    assert.equal(detectTicket(task), "MAT-161");
+    assert.equal(detectTicket({ task }), "MAT-161");
+  });
+
+  test("a tracker URL in the title beats a bare key on the first line", () => {
+    assert.equal(
+      detectTicket({
+        title: "Per https://linear.app/matilda-ai/issue/MAT-161/broker-the-control-api",
+        task: "MAT-99: something else entirely",
+      }),
+      "MAT-161",
+      "the linked issue is the unambiguous one, across the whole scanned region",
+    );
   });
 
   test("ticket-shaped things that are never tickets are ignored", () => {
-    // Otherwise a brief that mentions an encoding opens a channel named for it.
-    assert.equal(detectTicket("Fix the UTF-8 handling in the importer"), undefined);
-    assert.equal(detectTicket("Swap the GPT-4 call for Claude"), undefined);
-    assert.equal(detectTicket("Patch CVE-2026-1234 in the lockfile"), undefined);
+    // Otherwise a brief whose subject line mentions an encoding opens a channel
+    // named for it. Scoping inference to the title did not retire this list.
+    assert.equal(detectTicket({ task: "Fix the UTF-8 handling in the importer" }), undefined);
+    assert.equal(detectTicket({ task: "Swap the GPT-4 call for Claude" }), undefined);
+    assert.equal(detectTicket({ task: "Patch CVE-2026-1234 in the lockfile" }), undefined);
+    assert.equal(detectTicket({ title: "Fix the UTF-8 handling", task: "Details." }), undefined);
   });
 
   test("no key at all", () => {
-    assert.equal(detectTicket("Fix the flaky poller test"), undefined);
+    assert.equal(detectTicket({ task: "Fix the flaky poller test" }), undefined);
+    assert.equal(detectTicket({}), undefined, "no title and no task is not a crash");
+  });
+
+  // --- The citation bug: a ticket named in the body is background, not identity.
+
+  test("a key cited in the body is NOT taken as the session's ticket", () => {
+    // The real incident: a brief for the resume/lifecycle work cited the
+    // mid-turn steering ticket three times as background, and `open_session`
+    // read the citation as this work's identity.
+    const task = [
+      "Make an inbound run resume conversations.session_id as a Claude session.",
+      "",
+      "Background: MAT-177 dropped a message silently when it could not reach",
+      "the turn in flight. See MAT-177 for why the lane claim exists, and the",
+      "MAT-177 postmortem for the race it closed.",
+    ].join("\n");
+    assert.equal(detectTicket({ task }), undefined);
+  });
+
+  test("a tracker URL in the body is a citation too", () => {
+    const task = [
+      "Scope ticket inference to the title and first line.",
+      "",
+      "Context: https://linear.app/matilda-ai/issue/MAT-177/steer-a-turn-in-flight",
+    ].join("\n");
+    assert.equal(detectTicket({ task }), undefined, "a linked issue in the body is still somebody else's");
+  });
+
+  test("the first line wins over a key cited below it", () => {
+    const task = [
+      "MAT-180: resume a session by id",
+      "",
+      "Builds on MAT-177, which is where the lane claim came from.",
+    ].join("\n");
+    assert.equal(detectTicket({ task }), "MAT-180");
+  });
+
+  test("the subject is the first non-empty line, so a leading blank line is not fatal", () => {
+    assert.equal(detectTicket({ task: "\n\n  MAT-161: broker the control API\n\nBody cites MAT-99." }), "MAT-161");
+  });
+
+  test("a short opening sentence does not widen the region back to the body", () => {
+    // `firstLine` (used for the channel *name*) keeps the whole text when the
+    // first period lands within 20 characters. Identity must not: this is the
+    // shape that would quietly reintroduce the citation bug.
+    const task = "Fix 2.\n\nThe denylist is the wrong axis; see MAT-177 for the earlier work.";
+    assert.equal(detectTicket({ task }), undefined);
+  });
+
+  test("no key is formed across the title/first-line seam", () => {
+    assert.equal(detectTicket({ title: "Rename MAT", task: "-161 is not a key here" }), undefined);
   });
 });
 
@@ -187,6 +259,42 @@ describe("decideSessionRoute", () => {
   test("an explicit ticket beats the brief's text, and is normalized", () => {
     const route = decideSessionRoute({ task: "see MAT-99 for context", ticket: "mat-161" });
     assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
+  });
+
+  test("an explicit ticket beats a ticket in the title too", () => {
+    const route = decideSessionRoute({
+      title: "MAT-99: the wrong one",
+      task: "MAT-98: also the wrong one",
+      ticket: "MAT-161",
+    });
+    assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
+    assert.equal(route.kind === "code-channel" && route.sessionId, "caddie-mat-161");
+  });
+
+  test("a brief that only cites tickets opens an ad-hoc channel, not that ticket's", () => {
+    // The incident, end to end: the citation must reach neither the channel's
+    // name nor its idempotency key, because keying on it is what sent the
+    // session at an archived channel belonging to other work.
+    const task = [
+      "Make an inbound run resume conversations.session_id as a Claude session.",
+      "",
+      "Background: MAT-177 is where the lane claim came from.",
+    ].join("\n");
+    const route = decideSessionRoute({ task, nonce: "abc123" });
+    assert.equal(route.kind, "code-channel");
+    assert.equal(route.kind === "code-channel" && route.ticket, undefined);
+    assert.equal(
+      route.kind === "code-channel" && route.sessionId,
+      "caddie-adhoc-abc123",
+      "keying on a cited ticket is what found somebody else's archived channel",
+    );
+    // The name stops at the period inside `conversations.session_id` — that is
+    // `firstLine`'s sentence heuristic, which is fine for a title and is
+    // exactly why ticket *identity* does not reuse it.
+    assert.equal(
+      route.kind === "code-channel" && route.name,
+      "Make an inbound run resume conversations",
+    );
   });
 
   test("codeChannel: false forces a thread, with a ticket or without", () => {
