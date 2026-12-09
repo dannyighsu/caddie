@@ -193,7 +193,7 @@ function getRawLauncher(): RunDispatcher {
   if (!launcherInstance) {
     const runtime = createRuntime({
       options: {
-        model: process.env.CLAUDE_MODEL ?? "claude-opus-5",
+        model: process.env.CLAUDE_MODEL ?? "claude-opus-5-5",
         effort: process.env.CLAUDE_EFFORT ?? "medium",
       },
     });

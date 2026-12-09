@@ -7,7 +7,7 @@ and check what the agent did.
 pnpm eval email-inbound                    # whole suite, Sonnet, judge on
 pnpm eval email-inbound --case agua-       # cases by id prefix
 pnpm eval email-inbound --tag triage/drop --trials 3
-pnpm eval email-inbound --model claude-opus-5 --no-judge
+pnpm eval email-inbound --model claude-opus-5-5 --no-judge
 pnpm eval list                             # suites
 pnpm eval list email-inbound               # cases and tags
 ```
