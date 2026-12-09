@@ -21,13 +21,18 @@
  *   3. Give git a credential, so pushing to the session's branch is possible
  *      at all.
  *   4. Launch.
- *   5. Get the turn's work onto a remote branch, whether or not the agent
+ *   5. Not let the turn finish while it still has background work nobody
+ *      collected — see background-work.ts and MAT-137. A cloud turn is one
+ *      shot, so "I'll report back when the suite finishes" is a promise
+ *      nothing can keep; the runner continues the same session until the work
+ *      is accounted for, or says plainly that it isn't.
+ *   6. Get the turn's work onto a remote branch, whether or not the agent
  *      remembered to — see worktree.ts and MAT-164. The disk dies with the
  *      instance; the branch is the only state that survives.
- *   6. Report the branch that work is on, so the conversation can hold the
+ *   7. Report the branch that work is on, so the conversation can hold the
  *      name and hand it back on the next turn — the agent remembering it is
  *      exactly what must not be depended on.
- *   7. Export the transcript so the result can carry it home.
+ *   8. Export the transcript so the result can carry it home.
  *
  * It also holds the **control broker** — the queue a run's `reply` or
  * `email_team` lands in, drained by the orchestrator's own poll and answered

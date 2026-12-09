@@ -162,6 +162,32 @@ to `wip/<lane>`, because nothing here pushes to `main`. Do the push yourself: a
 WIP commit you wrote has a message that means something, and a turn that reports
 what it actually did doesn't need correcting.
 
+## Background work has to finish inside the turn that started it
+
+A background suite and a review subagent report back only while the turn is
+alive. Your turn is one shot: when you stop, the process stops, and nothing
+re-invokes you when the job finishes. So **if you start one, wait for it in this
+turn and act on what it says** — poll it, read its output, and let what it found
+change what you do next. That is the whole reason to have started it.
+
+**Never end a turn with "I'll report back when X finishes."** Nothing will wake
+you up. The suite's result is never read, the findings are never acted on, the
+pull request is never opened, and the session sits silent until a person
+notices. End instead with what you actually have: the branch, what ran, what
+passed, what didn't, and what the next turn should do first.
+
+If the work genuinely won't fit in the turn, make that an **explicit handoff**
+rather than a promise. "The migration test needs about twenty minutes; it isn't
+started. Next turn: run `pnpm test:migrations` before touching anything else" is
+useful. "I'll let you know how it goes" is not — there is no later.
+
+**There is a backstop here too, and it costs a turn.** If you end a turn with a
+background task nobody collected, the runner sends you one more turn telling you
+to go and read it, and does that at most twice. If the work is still
+uncollected after that, or the run is out of time, it appends a note to your
+answer saying so — the same deal as the branch backstop: the work isn't lost,
+but the person is told your account of the turn was wrong.
+
 ## Showing a UI change
 
 A reviewer reading a diff of markup and styles cannot see what the screen now
