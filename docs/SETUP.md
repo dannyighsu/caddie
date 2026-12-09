@@ -450,12 +450,15 @@ step 6. From the vault, `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` and
 per install.
 
 GitHub is one webhook and its secret, and it makes a review comment on a
-coding session's pull request start a turn of that session. Set the secret in
-**Settings → GitHub** (vault `GITHUB_WEBHOOK_SECRET`) and register an **organization**
-webhook pointing at `<PUBLIC_URL>/api/github/webhook` — org-level, so it covers
-every repo in the org at once. It comes in through Funnel, so it needs step 6,
-and creating it needs org admin. The whole of it, including the reviewer's trust
-tier, is [GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md).
+coding session's pull request — or a CI run failing on its branch — start a turn
+of that session. Set the secret in **Settings → GitHub** (vault
+`GITHUB_WEBHOOK_SECRET`) and register an **organization** webhook pointing at
+`<PUBLIC_URL>/api/github/webhook` — org-level, so it covers every repo in the
+org at once — with four events: pull request reviews, pull request review
+comments, issue comments and workflow runs. It comes in through Funnel, so it
+needs step 6, and creating it needs org admin. The whole of it, including the
+reviewer's trust tier and the cap on CI fix loops, is
+[GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md).
 
 ## 9. Optional: workspace search
 

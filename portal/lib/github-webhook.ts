@@ -21,6 +21,13 @@
  *     GitHub delivers PR comments on the *issue* event, so this is how an
  *     ordinary "can you also…" arrives. It fires for real issues too, which are
  *     not pull requests and have no branch to route by, so those are ignored.
+ *   - `workflow_run` (completed) — a CI run finished. Not a review at all: the
+ *     fourth event is here because a session that pushes and then fails CI has
+ *     the same problem a session with an unread review comment has, and the
+ *     payload carries the same `(repo, branch)` routing key. GitHub has no way
+ *     to subscribe to failures only — it delivers `requested`, `in_progress`
+ *     and `completed` for every run — so the filtering is here, on `completed`
+ *     and the conclusion.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -146,8 +153,62 @@ export interface ReviewEvent {
   comments: ReviewComment[];
 }
 
+/**
+ * A CI run that finished, reduced to what starting a turn needs.
+ *
+ * `workflow_run` is not a review, so it is its own shape rather than a
+ * `ReviewEvent` with empty comments: there is no reviewer, no verdict and no
+ * third-party prose in it, and the turn it becomes says something completely
+ * different. What it shares is the routing key.
+ */
+export interface WorkflowRunEvent {
+  /**
+   * The repo the branch lives on — `head_repository`, falling back to
+   * `repository`. These differ for a pull request from a fork, and the half
+   * that matters is where the branch is, because that is what a session cloned
+   * and pushes to. A fork's head repo simply matches no session, which is the
+   * correct outcome: that branch is not ours.
+   */
+  repo: string;
+  /** `head_branch` — the other half of the `(repo, branch)` key. */
+  branch: string;
+  /** The workflow's name, as the repo's own YAML spells it. */
+  workflow: string;
+  /** GitHub's conclusion string, verbatim, for the turn text and the log. */
+  conclusion: string;
+  /** Whether this conclusion is one worth waking a session for. */
+  failed: boolean;
+  /** The run's id and attempt — together, what a re-run is deduped on. */
+  runId: number;
+  runAttempt: number;
+  runUrl?: string;
+  headSha?: string;
+  /** What triggered the run (`push`, `pull_request`, …). */
+  trigger?: string;
+  /** The pull request the run is for, when GitHub named one. */
+  prNumber?: number;
+  /** Whoever's push or action started it, lowercased. */
+  actor?: string;
+}
+
+/**
+ * The conclusions that mean the work is broken.
+ *
+ * `cancelled` is absent on purpose: a cancelled run is almost always a person
+ * stopping it, or a newer push superseding it, and neither is news. `success`,
+ * `skipped`, `neutral` and `stale` are not failures either. Everything else
+ * here is a run that ended with something to fix.
+ */
+export const CI_FAILURE_CONCLUSIONS = [
+  "failure",
+  "timed_out",
+  "startup_failure",
+  "action_required",
+] as const;
+
 export type Classification =
   | { kind: "review"; review: ReviewEvent }
+  | { kind: "ci"; run: WorkflowRunEvent }
   | { kind: "ignored"; reason: string };
 
 function text(value: unknown): string | undefined {
@@ -281,6 +342,55 @@ export function classifyEvent(event: string | null | undefined, payload: unknown
           ...(text(issue.html_url) && { prUrl: text(issue.html_url)! }),
           ...(login(author) && { author: login(author)! }),
           comments: [one],
+        },
+      };
+    }
+
+    case "workflow_run": {
+      // GitHub delivers `requested`, `in_progress` and `completed` for every
+      // run, and lets you subscribe to none of them individually. Two thirds of
+      // the deliveries are therefore dropped right here, before anything reads
+      // the payload further.
+      if (action !== "completed") return ignored(`workflow_run action "${action}"`);
+      const run = (p.workflow_run ?? {}) as Record<string, unknown>;
+      const headRepo = text(
+        (run.head_repository as Record<string, unknown> | undefined)?.full_name
+      );
+      const where = headRepo ?? repo;
+      const branch = text(run.head_branch);
+      const conclusion = text(run.conclusion)?.toLowerCase();
+      const runId = run.id;
+      if (!where) return ignored("no repository in the payload");
+      if (!branch) return ignored(`workflow run on ${where} with no head branch`);
+      if (typeof runId !== "number") return ignored("workflow run with no id");
+      if (!conclusion) return ignored(`workflow run ${where}#${runId} with no conclusion`);
+      const failed = (CI_FAILURE_CONCLUSIONS as readonly string[]).includes(conclusion);
+      // A success is classified rather than ignored because it is what clears
+      // the consecutive-failure count (see ./github-handler): a branch that
+      // goes green has to be able to start turns again.
+      if (!failed && conclusion !== "success") {
+        return ignored(`workflow run concluded "${conclusion}"`);
+      }
+      const prs = Array.isArray(run.pull_requests)
+        ? (run.pull_requests as Record<string, unknown>[])
+        : [];
+      const prNumber = prs.find((pr) => typeof pr?.number === "number")?.number;
+      const actor = login(run.actor as GitHubUser | undefined);
+      return {
+        kind: "ci",
+        run: {
+          repo: where,
+          branch,
+          workflow: text(run.name) ?? "a workflow",
+          conclusion,
+          failed,
+          runId,
+          runAttempt: typeof run.run_attempt === "number" ? run.run_attempt : 1,
+          ...(text(run.html_url) && { runUrl: text(run.html_url)! }),
+          ...(text(run.head_sha) && { headSha: text(run.head_sha)! }),
+          ...(text(run.event) && { trigger: text(run.event)! }),
+          ...(typeof prNumber === "number" && { prNumber }),
+          ...(actor && { actor }),
         },
       };
     }
@@ -425,4 +535,96 @@ export function mergeEvents(events: ReviewEvent[]): ReviewEvent {
     merged.comments.push(...next.comments);
   }
   return merged;
+}
+
+// --- The CI turn text ---
+
+/**
+ * A repo-controlled string on one line and clipped.
+ *
+ * A workflow's name comes from the repo's own YAML, so it is not the install's
+ * text. It is short and benign in every real case, but it ends up inside a
+ * sentence in an agent's turn, and a newline in it would let it pose as the
+ * turn's own prose. One line, 120 characters.
+ */
+function oneLine(value: string, limit = 120): string {
+  const flat = value.replace(/\s+/g, " ").trim();
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat;
+}
+
+/**
+ * The turn a CI failure becomes.
+ *
+ * Written so the session can act without asking: it names the workflow, the
+ * conclusion, the commit, the run's URL and the pull request, and then tells it
+ * to read the logs itself. **The payload carries no logs**, and fetching them
+ * here would mean pulling possibly megabytes of output into a turn that may not
+ * need it — the session has `gh` and a token in its container, so the command
+ * is cheaper than the attachment.
+ *
+ * The last paragraph is the loop guard made legible. A session that knows a cap
+ * exists, and where it stands against it, can decide to stop and ask instead of
+ * pushing a guess — which is the behaviour the cap enforces anyway, and better
+ * done knowingly.
+ */
+export function composeCiTurnText(
+  run: WorkflowRunEvent,
+  opts: { failureCount: number; cap: number }
+): string {
+  const sha = run.headSha ? run.headSha.slice(0, 7) : undefined;
+  const lines: string[] = [
+    `## CI failed on ${run.repo}@${run.branch}`,
+    "",
+    `The workflow "${oneLine(run.workflow)}" concluded \`${run.conclusion}\`` +
+      `${sha ? ` for commit ${sha}` : ""}` +
+      `${run.runAttempt > 1 ? ` (attempt ${run.runAttempt})` : ""}.`,
+  ];
+  if (run.runUrl) lines.push(`Run: ${run.runUrl}`);
+  if (run.prNumber) lines.push(`Pull request: ${run.repo}#${run.prNumber}`);
+  lines.push(`Branch: ${run.branch}`);
+  lines.push(
+    "",
+    "That run is on the branch this session's work is on, so start from the assumption that " +
+      "your own push broke it.",
+    "",
+    "**The webhook carries no logs.** Read them yourself:",
+    "",
+    "```",
+    `gh run view ${run.runId} --repo ${run.repo} --log-failed`,
+    "```",
+    "",
+    "Then fix what it reports, commit and push — CI will tell you again, so you don't need to " +
+      "ask anybody whether it passed. If the failure is not something your change caused (a " +
+      "flake, a missing secret, a job unrelated to your diff), say so in your Slack channel " +
+      "rather than chasing it.",
+  );
+  const remaining = opts.cap - opts.failureCount;
+  lines.push(
+    "",
+    `This is failure ${opts.failureCount} of this workflow in a row on this branch. ` +
+      (remaining > 0
+        ? `After ${opts.cap} no further turn is started for it — it says so in your channel ` +
+          `instead — so if you are not confident in the fix, ask rather than push.`
+        : `That is the last one: no further turn will be started for it until it passes.`),
+  );
+  return lines.join("\n");
+}
+
+/**
+ * What goes in the session's channel when the cap is reached.
+ *
+ * Posted rather than delivered as a turn, deliberately: the whole point of the
+ * cap is that nothing autonomous happens, and a turn saying "stop looping"
+ * would be another turn. A person reads this and decides.
+ */
+export function composeCiStopNotice(run: WorkflowRunEvent, cap: number): string {
+  return [
+    `:warning: *CI keeps failing on \`${run.branch}\`*`,
+    `"${oneLine(run.workflow)}" has concluded \`${run.conclusion}\` ${cap} times in a row on ` +
+      `${run.repo}@${run.branch}.` + (run.runUrl ? ` Latest run: ${run.runUrl}` : ""),
+    "",
+    "I've stopped starting a turn for each failure — a session fixing and re-pushing against a " +
+      "red build with nobody watching is the one loop here worth capping. Say what you'd like " +
+      "done and I'll pick it up from there; a run that passes clears the count on its own.",
+  ].join("\n");
 }

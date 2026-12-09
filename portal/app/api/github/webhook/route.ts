@@ -5,11 +5,16 @@
  * the coding session whose branch that PR is — see ./../../../../lib/github-handler
  * for how the session is found and why this is delivery rather than triage.
  *
+ * A failing CI run becomes a turn the same way — same route, same routing key,
+ * see `handleWorkflowRun` — because a session that pushed a red build has the
+ * same problem as one with an unread review comment.
+ *
  * Register it as an **organization** webhook, which covers every repo in the
- * org including ones added later, with the webhook secret from Settings → GitHub and
- * these events: "Pull request reviews", "Pull request review comments" and
- * "Issue comments". The URL is `<PUBLIC_URL>/api/github/webhook`, and the path
- * has to be in `ALLOWED_PUBLIC_API_PATHS` in portal/middleware.ts or it 404s on
+ * org including ones added later, with the webhook secret from Settings → GitHub
+ * and these events: "Pull request reviews", "Pull request review comments",
+ * "Issue comments" and "Workflow runs". The URL is
+ * `<PUBLIC_URL>/api/github/webhook`, and the path has to be in
+ * `ALLOWED_PUBLIC_API_PATHS` in portal/middleware.ts or it 404s on
  * the public host while working fine on localhost. See docs/GITHUB-WEBHOOK.md.
  *
  * GitHub gives a delivery 10 seconds before it gives up, and starting an agent
@@ -19,7 +24,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { classifyEvent, createDeliveryGate, repoAllowed, verifySignature } from "@/lib/github-webhook";
-import { handleGitHubReview } from "@/lib/github-handler";
+import { handleGitHubReview, handleWorkflowRun } from "@/lib/github-handler";
 import { pullRequestBranch } from "@/lib/github";
 import { GITHUB } from "@/lib/github-settings";
 import { readIntegration } from "@/lib/integration-store";
@@ -66,7 +71,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ status: "duplicate" }, { status: 200 });
   }
 
-  handleGitHubReview(classified.review, { lookupBranch: pullRequestBranch }).catch((err) => {
+  const handled =
+    classified.kind === "ci"
+      ? handleWorkflowRun(classified.run)
+      : handleGitHubReview(classified.review, { lookupBranch: pullRequestBranch });
+  handled.catch((err) => {
     console.error("[GitHub] Handler error:", err);
   });
 
