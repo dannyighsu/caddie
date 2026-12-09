@@ -17,7 +17,9 @@ import { describe, it, expect } from "vitest";
 import {
   backgroundWorkNudge,
   describeUnfinishedBackgroundWork,
+  NUDGE_HEADER,
   pendingBackgroundWork,
+  subagentFinished,
 } from "./background-work.js";
 
 function toolUse(
@@ -266,6 +268,189 @@ describe("pendingBackgroundWork", () => {
 
   it("reports nothing for an empty transcript", () => {
     expect(pendingBackgroundWork("")).toEqual([]);
+  });
+});
+
+/**
+ * A subagent that reports through `SubagentHandback` (MAT-186).
+ *
+ * Shapes from Claude Code's own schema: the `Agent` call's result says only
+ * where the report went (`status: "completed"`, `handback: "send"`), and the
+ * report arrives as a queued message opening `<agent-message from="<id>">`,
+ * stamped with the sender's task id. No `<task-notification>` ever follows,
+ * which is why a check that waited for one nudged every turn after.
+ */
+describe("a subagent that hands its report back", () => {
+  const AGENT_ID = "a0123456789abcdef";
+
+  function foregroundReview(): string[] {
+    return [
+      toolUse("toolu_r", "Agent", {
+        description: "Convention review",
+        prompt: "Check the diff against AGENTS.md",
+        run_in_background: false,
+      }),
+      toolResult(
+        "toolu_r",
+        `The agent's report was delivered to you as a message from ${AGENT_ID} ` +
+          `(its SubagentHandback call).`,
+        { status: "completed", agentId: AGENT_ID, handback: "send" }
+      ),
+    ];
+  }
+
+  function handback(asAttachment = true): string {
+    const prompt =
+      `<agent-message from="${AGENT_ID}" from-name="convention-review">\n` +
+      `  Two findings: ...\n</agent-message>`;
+    const origin = { kind: "peer", senderTaskId: AGENT_ID, handback: true };
+    return asAttachment
+      ? JSON.stringify({
+          type: "attachment",
+          attachment: { type: "queued_command", prompt, origin },
+        })
+      : JSON.stringify({
+          type: "user",
+          isMeta: true,
+          origin,
+          message: { role: "user", content: [{ type: "text", text: prompt }] },
+        });
+  }
+
+  it("is collected once the hand-back reaches the conversation", () => {
+    expect(pendingBackgroundWork([...foregroundReview(), handback()].join("\n"))).toEqual([]);
+  });
+
+  it("is collected whether the hand-back is an attachment or a user message", () => {
+    expect(pendingBackgroundWork([...foregroundReview(), handback(false)].join("\n"))).toEqual(
+      []
+    );
+  });
+
+  it("is still pending when the pointer came back and the report never did", () => {
+    const pending = pendingBackgroundWork(foregroundReview().join("\n"));
+    expect(pending).toHaveLength(1);
+    expect(pending[0].id).toBe(AGENT_ID);
+  });
+
+  it("ignores a foreground subagent whose result was the report", () => {
+    const jsonl = [
+      toolUse("toolu_r", "Agent", { description: "Review", run_in_background: false }),
+      toolResult("toolu_r", "Looks fine.", { status: "completed", agentId: AGENT_ID }),
+    ].join("\n");
+    expect(pendingBackgroundWork(jsonl)).toEqual([]);
+  });
+
+  it("ignores a hand-back that was withheld, since nothing will ever arrive", () => {
+    const jsonl = [
+      toolUse("toolu_r", "Agent", { description: "Review", run_in_background: false }),
+      toolResult("toolu_r", "The report was withheld.", {
+        status: "completed",
+        agentId: AGENT_ID,
+        handback: "withheld",
+      }),
+    ].join("\n");
+    expect(pendingBackgroundWork(jsonl)).toEqual([]);
+  });
+
+  it("collects a background subagent by a hand-back from its id", () => {
+    const jsonl = [
+      toolUse("toolu_r", "Agent", { description: "Review", run_in_background: true }),
+      toolResult("toolu_r", "Async agent launched.", {
+        status: "async_launched",
+        agentId: AGENT_ID,
+        outputFile: "/tmp/tasks/a0123.output",
+      }),
+      handback(),
+    ].join("\n");
+    expect(pendingBackgroundWork(jsonl)).toEqual([]);
+  });
+
+  it("collects a background subagent whose output file was read", () => {
+    const jsonl = [
+      toolUse("toolu_r", "Agent", { description: "Review", run_in_background: true }),
+      toolResult("toolu_r", "Async agent launched.", {
+        status: "async_launched",
+        agentId: AGENT_ID,
+        outputFile: "/tmp/tasks/a0123.output",
+      }),
+      toolUse("toolu_read", "Read", { file_path: "/tmp/tasks/a0123.output" }),
+    ].join("\n");
+    expect(pendingBackgroundWork(jsonl)).toEqual([]);
+  });
+
+  it("drops it when the engine says the task is gone", () => {
+    // The incident: `TaskStop` answered `No task found with ID`. The same
+    // answer to any call naming the id means there is nothing left to read.
+    const jsonl = [
+      ...foregroundReview(),
+      toolUse("toolu_out", "TaskOutput", { task_id: AGENT_ID }),
+      toolResult("toolu_out", `No task found with ID: ${AGENT_ID}`),
+    ].join("\n");
+    expect(pendingBackgroundWork(jsonl)).toEqual([]);
+  });
+
+  it("drops it when the subagent's own transcript shows it finished", () => {
+    const own = JSON.stringify({
+      type: "assistant",
+      isSidechain: true,
+      agentId: AGENT_ID,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "toolu_h", name: "SubagentHandback", input: {} }],
+      },
+    });
+    const jsonl = foregroundReview().join("\n");
+
+    expect(
+      pendingBackgroundWork(jsonl, { subagentTranscripts: new Map([[AGENT_ID, own]]) })
+    ).toEqual([]);
+    // The same entry inline in the main transcript counts too.
+    expect(pendingBackgroundWork(`${jsonl}\n${own}`)).toEqual([]);
+  });
+
+  it("reads a subagent transcript that ended its turn as finished", () => {
+    const ended = JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", stop_reason: "end_turn", content: [] },
+    });
+    const working = JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", stop_reason: "tool_use", content: [] },
+    });
+    expect(subagentFinished(ended)).toBe(true);
+    expect(subagentFinished(working)).toBe(false);
+  });
+});
+
+describe("whose work, and how often", () => {
+  function nudge(text: string): string {
+    return JSON.stringify({
+      type: "user",
+      message: { role: "user", content: `${NUDGE_HEADER}\n\n${text}` },
+    });
+  }
+
+  it("leaves out launches from before this turn began", () => {
+    const earlier = launchedSuite();
+    const jsonl = [...earlier, JSON.stringify({ type: "user", message: { content: "New question" } })];
+
+    expect(pendingBackgroundWork(jsonl.join("\n"), { fromLine: earlier.length })).toEqual([]);
+    // Without the boundary it is the old, whole-session answer.
+    expect(pendingBackgroundWork(jsonl.join("\n"))).toHaveLength(1);
+  });
+
+  it("counts the nudges already sent about each piece of work", () => {
+    const once = [...launchedSuite(), nudge("- Bash (id `bx6rfsfef`): pnpm test")];
+    expect(pendingBackgroundWork(once.join("\n"))[0].nudges).toBe(1);
+
+    const twice = [...once, nudge("- Bash (id `bx6rfsfef`): pnpm test")];
+    expect(pendingBackgroundWork(twice.join("\n"))[0].nudges).toBe(2);
+  });
+
+  it("does not count a nudge about some other task", () => {
+    const jsonl = [...launchedSuite(), nudge("- Bash (id `other`): pnpm lint")];
+    expect(pendingBackgroundWork(jsonl.join("\n"))[0].nudges).toBe(0);
   });
 });
 

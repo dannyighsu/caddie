@@ -1061,10 +1061,16 @@ describe("finishing the background work a turn walked away from", () => {
   function continuing(opts: {
     /** What is on disk after the nth send. The last entry repeats. */
     after: string[];
+    /** What is on disk before the turn starts: the session's earlier turns. */
+    before?: string;
     runTimeoutMs?: number;
   }): Continuing {
     const sent: string[] = [];
     const path = transcriptPath(SESSION, { workspace: ws, home: root });
+    if (opts.before !== undefined) {
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, opts.before);
+    }
 
     const session = {
       sessionId: SESSION,
@@ -1167,6 +1173,135 @@ describe("finishing the background work a turn walked away from", () => {
     expect(text).toContain("background work nobody collected");
     expect(text).toContain("pnpm test --filter matilda");
     expect(text).toContain("still didn't");
+  });
+
+  /**
+   * MAT-186: a foreground `Agent` whose result was only a pointer to its
+   * `SubagentHandback`, with the report arriving as an `<agent-message>`.
+   */
+  function handedBackTranscript(): string {
+    return [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_r",
+              name: "Agent",
+              input: { description: "Convention review", run_in_background: false },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_r",
+              content:
+                "The report was delivered to you as a message from a1b2c3 " +
+                "(its SubagentHandback call).",
+            },
+          ],
+        },
+        toolUseResult: { status: "completed", agentId: "a1b2c3", handback: "send" },
+      }),
+      JSON.stringify({
+        type: "attachment",
+        attachment: {
+          type: "queued_command",
+          prompt: '<agent-message from="a1b2c3">\n  Two findings.\n</agent-message>',
+          origin: { kind: "peer", senderTaskId: "a1b2c3", handback: true },
+        },
+      }),
+    ].join("\n");
+  }
+
+  /** A nudge the runner already sent in this session, as the engine records it. */
+  function sentNudge(): string {
+    return JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content:
+          "Your turn ended with background work that nobody collected:\n\n" +
+          "- Bash (id `suite-1`): pnpm test --filter matilda",
+      },
+    });
+  }
+
+  it("does not nudge over a subagent whose report came back as a hand-back", async () => {
+    const run = continuing({ after: [handedBackTranscript()] });
+    await run.done();
+
+    expect(run.sent).toHaveLength(1);
+    expect(run.result()?.rawText).not.toContain("⚠️");
+  });
+
+  it("never sends a third nudge for the same work, even from a fresh count", async () => {
+    // Two nudges are already in the session's transcript — sent before a
+    // container restart, say, so this run's own counter starts at zero.
+    const run = continuing({
+      after: [`${strandedTranscript()}\n${sentNudge()}\n${sentNudge()}`],
+    });
+    await run.done();
+
+    expect(run.sent).toHaveLength(1);
+    const text = run.result()?.rawText ?? "";
+    expect(text).toContain("⚠️");
+    expect(text).toContain("still didn't");
+  });
+
+  it("drops work the engine says no longer exists", async () => {
+    const gone = [
+      strandedTranscript(),
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_s", name: "TaskStop", input: { task_id: "suite-1" } }],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_s", content: "No task found with ID: suite-1" },
+          ],
+        },
+      }),
+    ].join("\n");
+    const run = continuing({ after: [gone] });
+    await run.done();
+
+    expect(run.sent).toHaveLength(1);
+    expect(run.result()?.rawText).not.toContain("⚠️");
+  });
+
+  it("does not carry an earlier turn's stranded work into a new message's turn", async () => {
+    // The previous turn stranded the suite and was nudged and noted then. The
+    // person has since asked something else; that answer is not the place to
+    // ask about the suite again.
+    const earlier = strandedTranscript();
+    const run = continuing({
+      before: earlier,
+      after: [
+        `${earlier}\n${JSON.stringify({
+          type: "user",
+          message: { role: "user", content: "Unrelated question" },
+        })}`,
+      ],
+    });
+    await run.done();
+
+    expect(run.sent).toHaveLength(1);
+    expect(run.result()?.rawText).not.toContain("⚠️");
   });
 
   it("stops when the run is out of wall-clock budget, and says so", async () => {
