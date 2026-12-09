@@ -178,8 +178,9 @@ const tools = [
     name: "close_session",
     description:
       "Close a finished coding session's Slack Code channel: post a closing report and archive the channel. " +
-      "Slack never archives a code channel by itself, so finished ones pile up in everyone's sidebar until this is called. " +
-      "Use it when the work is genuinely done and delivered (the PR is merged, or the person says it's finished) — archiving a channel whose work is still going strands it. " +
+      "THE OVERRIDE, NOT THE NORMAL PATH: a session closes itself when its work is done — it is the one that knows, having pushed the branch and read the checks — so an open channel usually means a session that has not finished, and the right thing to do about one is nothing. " +
+      "Use this for a session that died without closing itself: the no-branch-and-no-activeRun case `list_sessions` surfaces, or one whose work you have checked and found delivered while its channel sat open anyway. " +
+      "Use it when the work is genuinely done and delivered (the PR is merged, or the person says it's finished) — archiving a channel whose work is still going strands it, and a session mid-turn is still working. " +
       "Only for a code channel, which is every session that got one; a session that fell back to a thread has nothing to archive. " +
       "Archiving is the end of that channel as far as this app is concerned — it cannot reopen one (Slack only unarchives for a user token). The history stays readable in Slack, and work that starts again on the same ticket later opens that ticket's next channel ('MAT-161 (part 2)') as a new session. So close when the work is done, not to tidy up something you might come back to this afternoon.",
     inputSchema: {
@@ -202,7 +203,7 @@ const tools = [
     name: "list_sessions",
     description:
       "List the CODING SESSIONS whose Slack Code channels are still open — the sessions you have opened and not closed. " +
-      "Slack never archives a code channel itself and `close_session` is a deliberate call, so finished sessions sit in everyone's sidebar until something notices them; this is how you find out which ones exist. " +
+      "Slack never archives a code channel itself and closing is a deliberate call — the session's own, normally — so a session that died before it could close itself sits in everyone's sidebar until something notices; this is how you find out which ones exist. " +
       "Each result has: channel (what close_session takes), channelName, ticket, conversationId, title, profile, executor, repo, branch, turns, createdAt, lastActivityAt and idleDays. " +
       "**Read `activeRun` before anything else.** When it is present the session is executing a turn right now (`runId`, `startedAt`, `runningForMinutes`), and `profile`/`executor`/`branch` may still be null simply because all three are written when a run finishes — so a session mid-first-turn looks exactly like one that never started. A session with `activeRun` is working: do not call it dead, do not reopen it, and do not archive it. `runningForMinutes` is elapsed time only — a cloud run reports no progress home, so a long turn is normal and is never by itself evidence of a hang. " +
       "`branch` is next: a session with a branch has work you can look up a PR for (`gh pr list --head <branch>`). `branch: null` AND no `activeRun` is the case nothing else will ever catch — a session that put work nowhere and is not working now. Note the branch is recorded when a turn ends, so a running session's work may already be pushed under a branch this does not yet name; check the remote (`git ls-remote --heads <remote>`) before concluding nothing was produced. " +

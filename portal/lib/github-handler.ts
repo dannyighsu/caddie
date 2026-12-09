@@ -69,6 +69,13 @@ const realStartTurn = async (params: InboundMessageParams) =>
   (await import("./messaging.ts")).handleInboundMessage(params);
 const realPost = async (channel: string, text: string) =>
   (await import("./slack.ts")).sendMessage(channel, text);
+/**
+ * A session that closed itself while answering this review or CI failure: the
+ * archive waits for the answer to be delivered, which has just happened. A
+ * no-op for every other turn — see ./session-close.
+ */
+const realFlushArchive = async (channel: string) =>
+  (await import("./session-close.ts")).flushArchive(channel);
 
 /**
  * Resolve a GitHub login against the roster.
@@ -144,6 +151,11 @@ export interface ReviewDeps {
   startTurn?: (params: InboundMessageParams) => Promise<unknown>;
   /** Posts the turn's answer into the session's channel. Defaults to `sendMessage`. */
   post?: (channel: string, text: string) => Promise<unknown>;
+  /**
+   * Archives the channel if the session closed itself during this turn.
+   * Defaults to `flushArchive` — see ./session-close.
+   */
+  flushArchive?: (channel: string) => Promise<unknown>;
 }
 
 function batches(): Map<string, Batch> {
@@ -227,6 +239,7 @@ export async function deliverReview(
   const findSession = deps.findSession ?? realFindSession;
   const startTurn = deps.startTurn ?? realStartTurn;
   const post = deps.post ?? realPost;
+  const flush = deps.flushArchive ?? realFlushArchive;
 
   const session = await findSession(event.repo, event.branch);
   if (!session?.external_id) {
@@ -274,6 +287,7 @@ export async function deliverReview(
       externalId,
       post,
       `${session.id}'s answer to ${event.repo}#${event.prNumber}`,
+      flush,
     ),
   });
 }
@@ -285,11 +299,16 @@ export async function deliverReview(
  * there is nowhere here to post and the run's own transcript is the record.
  * Shared by the review turn and the CI turn so a third kind of delivery
  * doesn't get a third copy of this.
+ *
+ * The flush is part of delivering: a session may decide, while answering a
+ * review, that it is finished and close itself (MAT-182). Its channel is
+ * archived here, once its answer is in it and not before.
  */
 function relayToCodeChannel(
   externalId: string,
   post: (channel: string, text: string) => Promise<unknown>,
-  describe: string
+  describe: string,
+  flush: (channel: string) => Promise<unknown>
 ): (reply: string) => Promise<void> {
   return async (reply) => {
     const channel = codeChannelFromExternalId(externalId);
@@ -298,6 +317,7 @@ function relayToCodeChannel(
       return;
     }
     await post(channel, reply);
+    await flush(channel);
   };
 }
 
@@ -370,6 +390,7 @@ export async function handleWorkflowRun(
   const findSession = deps.findSession ?? realFindSession;
   const startTurn = deps.startTurn ?? realStartTurn;
   const post = deps.post ?? realPost;
+  const flush = deps.flushArchive ?? realFlushArchive;
   const cap = deps.cap ?? CI_FAILURE_CAP;
   const { tallies, firstRun } = ciState();
   const key = ciKey(run);
@@ -452,6 +473,7 @@ export async function handleWorkflowRun(
       externalId,
       post,
       `${session.id}'s answer to the ${run.conclusion} of "${run.workflow}"`,
+      flush,
     ),
   });
 }

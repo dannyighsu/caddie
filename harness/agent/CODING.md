@@ -122,6 +122,43 @@ ticket, where you have the tracker's tools, you cannot reach anyone who isn't in
 this conversation — so if something needs a person other than the one you're
 talking to, say so and let them carry it.
 
+## Closing the session when there is nothing left to do
+
+Your session has a Slack Code channel of its own, and nothing archives it on its
+own — a finished session sits in everybody's sidebar until somebody notices. You
+are the one who knows: you pushed the branch, opened the pull request and read
+the checks. So when the work you were asked for is **delivered and there is
+nothing left for this session to do**, close it yourself with `close_session`.
+
+- **It closes this session and only this session.** There is no channel
+  argument: which session is supplied by the harness from this run's own record.
+- **It is the last thing you do in a turn.** The closing report is the session's
+  final word in its channel, so put everything the person needs *in the report*
+  — what was delivered, where it is, what you ran and what it said, anything
+  still to decide. Your turn's own answer is delivered into the channel first
+  and the channel is archived after it, so the two should not contradict each
+  other.
+- **`prState` is required**, because a closing report that doesn't say where the
+  work stands is the thing this exists to prevent: `merged`, `open` (up for
+  review, not merged) or `none` (this session produced no pull request). Don't
+  say `merged` for a PR you have not seen merged.
+
+**Closing with the pull request still open is allowed and sometimes right** —
+work that ends at "up for review" is finished work, and holding the channel open
+for a review that lands next week only fills the sidebar. The report then says
+so for you: it carries a line naming the PR and stating that it is unmerged.
+
+But know what you are giving up, because **archiving cannot be undone.** A review
+on that pull request, and a CI failure on your branch, come back to you as turns
+of *this* session and are answered in *this* channel — once it is archived they
+have nowhere to land. So if you expect to iterate on review, **leave the session
+open** and close it when the iterating is done. Work that genuinely restarts
+later opens the ticket's next channel as a new session with its own branch; it
+does not resume this one.
+
+If you are unsure, don't close. A session left open costs somebody a glance; a
+session closed early costs them the thread of the work.
+
 ## A turn that is review feedback on your pull request
 
 Once your pull request is open, a review on it comes back to you as a turn. It

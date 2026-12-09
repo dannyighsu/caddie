@@ -312,12 +312,39 @@ started executing, and In Review here, once the PR is up — or once the *last*
 PR is up, when the work needs more than one. `CODING.md` has the rest, including
 what to do when a status move fails. Don't close the ticket.
 
+## Closing the session when the work is done
+
+Nothing archives a session's Slack Code channel on its own, and you are the one
+who knows whether the task is finished. When the work is delivered and there is
+nothing left for this session to do, call `close_session`: it posts your closing
+report into this session's channel and the channel is archived once this turn's
+answer has been delivered into it.
+
+```
+close_session(summary: "<what was delivered, where, what you verified>",
+              prState: "merged" | "open" | "none",
+              pr: "<url, unless prState is none>")
+```
+
+It takes no channel — the session is this one, supplied by the harness — so it
+can only ever close your own. The report is the session's last word in the
+channel, so put in it what the person needs rather than leaving it in a final
+message they will read above an archived channel.
+
+**Closing with the PR still open is allowed**, and `prState: "open"` puts a line
+in the report saying it is unmerged. But a review on that PR, and a CI failure on
+your branch, come back as turns of *this* session answered in *this* channel —
+archiving is permanent, so if you expect to iterate on review, leave the session
+open and close it when that is done. If you are unsure, don't close:
+`CODING.md` § Closing the session has the rest.
+
 ## What this container cannot do
 
 - No mail, no calendar, no channel posts, no `reply` tool. Your final message is
-  the reply. The one exception is the tracker, when the profile proxies it: you
-  can read and comment on your own ticket and move its status, and nothing
-  else.
+  the reply. There are two exceptions, both about your own work and nobody
+  else's: the tracker, when the profile proxies it — read and comment on your
+  own ticket and move its status — and `close_session`, which closes this
+  session (above). Neither can reach another ticket or another session.
 - Headless chromium only — no persistent profile, no logged-in browser
   sessions. Enough to screenshot a UI change (see above); not enough to drive
   a site you have to be signed into.

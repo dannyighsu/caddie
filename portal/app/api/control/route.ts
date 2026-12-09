@@ -192,6 +192,17 @@ interface ControlRequest {
    * the channel's origin message. Uses `slackChannel` for which channel.
    */
   summary?: string;
+  /**
+   * Post the closing report now and archive the channel once the turn's answer
+   * has been delivered into it, rather than immediately.
+   *
+   * Set by the control broker for a session closing *itself* — the agent is
+   * mid-turn and its final message is relayed after the run ends, so an
+   * immediate archive would lose it (see lib/session-close.ts). Never set by
+   * the orchestrator's own `close_session`, which is the override for a session
+   * that is no longer talking.
+   */
+  deferArchive?: boolean;
 
   // --- list_sessions fields ---
   /**
@@ -607,14 +618,6 @@ async function executeOpenSession(
   return result as unknown as Record<string, unknown>;
 }
 
-/**
- * Archive a finished session's code channel, with its closing report as the
- * summary shared back where the session was asked for.
- *
- * Deliberately a decision someone makes rather than something that happens: a
- * merged PR isn't observed here, and archiving a channel whose work isn't
- * actually finished is the kind of tidy-up that loses a thread of work.
- */
 async function executeListSessions(req: ControlRequest): Promise<Record<string, unknown>> {
   const result = await listSlackSessions({
     ...(req.minIdleDays !== undefined && { minIdleDays: req.minIdleDays }),
@@ -623,6 +626,17 @@ async function executeListSessions(req: ControlRequest): Promise<Record<string, 
   return result as unknown as Record<string, unknown>;
 }
 
+/**
+ * Archive a finished session's code channel, with its closing report as the
+ * summary shared back where the session was asked for.
+ *
+ * Deliberately a decision someone makes rather than something that happens: a
+ * merged PR isn't observed here, and archiving a channel whose work isn't
+ * actually finished is the kind of tidy-up that loses a thread of work. Since
+ * MAT-182 the someone is usually the session itself, which knows when its work
+ * is done — the broker injects which session and sets `deferArchive`; this
+ * entry point can't tell the difference beyond that flag, and doesn't need to.
+ */
 async function executeCloseSession(req: ControlRequest): Promise<Record<string, unknown>> {
   if (!req.slackChannel) {
     return { success: false, error: "A Slack channel id is required: it is the session's channel." };
@@ -630,6 +644,7 @@ async function executeCloseSession(req: ControlRequest): Promise<Record<string, 
   const result = await closeSlackSession({
     channel: req.slackChannel,
     ...(req.summary && { summary: req.summary }),
+    ...(req.deferArchive && { deferArchive: true }),
   });
   return result as unknown as Record<string, unknown>;
 }

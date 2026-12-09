@@ -69,6 +69,7 @@ import {
   walkCodeChannelParts,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
+import { deferArchive } from "./session-close";
 import {
   summarizeSession,
   sortByIdle,
@@ -701,6 +702,15 @@ export async function listSlackSessions(input: {
  * so this is a deliberate call by whoever decides the work is done, not an
  * automatic close.
  *
+ * **Two callers, one of which is the session itself.** The agent running the
+ * session closes it from inside its own turn (MAT-182), and then `deferArchive`
+ * is set: the report goes up now and the archive waits until the turn's own
+ * answer has been delivered into the channel, because that delivery happens
+ * after the run ends and cannot land in an archived channel (./session-close).
+ * The orchestrator's own call leaves it unset and archives immediately — it is
+ * the override for a session that died without closing itself, and there is
+ * nothing left to deliver.
+ *
  * The conversation row is left alone — the channel's history and the session's
  * transcript stay readable in Slack and in the portal — but it is not a
  * conversation anything will resume: this app cannot unarchive a channel, so
@@ -710,11 +720,21 @@ export async function listSlackSessions(input: {
 export async function closeSlackSession(input: {
   channel: string;
   summary?: string;
-}): Promise<{ success: boolean; error?: string; summaryPosted?: boolean }> {
+  deferArchive?: boolean;
+}): Promise<{
+  success: boolean;
+  error?: string;
+  summaryPosted?: boolean;
+  archiveDeferred?: boolean;
+}> {
   if (!(await isSlackConfigured())) return { success: false, error: "Slack is not configured (Settings → Slack)" };
   let summaryTs: string | undefined;
   if (input.summary?.trim()) {
     summaryTs = await sendMessage(input.channel, input.summary);
+  }
+  if (input.deferArchive) {
+    deferArchive(input.channel, summaryTs);
+    return { success: true, summaryPosted: !!summaryTs, archiveDeferred: true };
   }
   const archived = await archiveCodeChannel(input.channel, summaryTs);
   if (!archived.ok) {
