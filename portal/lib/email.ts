@@ -32,6 +32,7 @@ import {
   getRfcMessageId,
   getInboundMessage,
   type GmailInbound,
+  type OutboundAttachment,
 } from "./gmail/transport";
 import { selectInboundImages, selectInboundFiles, type GmailPart } from "./gmail/parts";
 import { stripQuotedReply } from "./gmail/strip";
@@ -40,6 +41,7 @@ import { htmlToText } from "./gmail/html-text";
 // Re-exported: callers that format outbound mail (the control API) need it, and
 // the email channel is where it belongs conceptually.
 export { htmlToText };
+export type { OutboundAttachment };
 
 // --- Config ---
 
@@ -97,6 +99,11 @@ export async function sendEmail(
      * failing the send.
      */
     threadId?: string;
+    /**
+     * Files to attach, already read into base64 by the caller. The portal
+     * never resolves a path itself — see {@link OutboundAttachment}.
+     */
+    attachments?: OutboundAttachment[];
   },
 ): Promise<{ messageId: string; threadId: string }> {
   const self = await getSelfAddress();
@@ -108,6 +115,7 @@ export async function sendEmail(
         html: opts.html,
         cc: opts.cc,
         bcc: opts.bcc,
+        attachments: opts.attachments,
       })
     : null;
   if (opts?.threadId && !threaded) {
@@ -120,6 +128,7 @@ export async function sendEmail(
     (await sendNewEmail(self, to, subject, text, opts?.html, {
       cc: opts?.cc,
       bcc: opts?.bcc,
+      attachments: opts?.attachments,
     }));
 
   // Best-effort: a failed record must not fail the send itself.

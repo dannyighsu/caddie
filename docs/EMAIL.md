@@ -96,6 +96,15 @@ is their primary.
   sender the mail was opened.
 
 **HTML formatting**
+- `send_email` accepts `attachments`: workspace-relative paths, read and
+  base64-encoded by `harness/tools/email-mcp.mjs` (via
+  `harness/tools/email-attachments.mjs`) and carried over the control API as
+  bytes. The portal never resolves a caller-supplied path, for the same reason
+  the Slack `file` upload doesn't: it may not share a filesystem with the run
+  (docs/EXECUTORS.md). Caps are 10 files / 20 MB per message, enforced in the
+  MCP server; a bad path fails the tool call rather than sending the mail
+  without its attachment. Attachments can't ride on a *scheduled* notify, since
+  the job payload carries text only. `email_team` does not take them yet.
 - `send_email` and `email_team` accept an `html` body in place of `message`.
   The send becomes a `multipart/alternative`: the HTML as given, plus a
   plain-text alternative derived from it by `htmlToText`

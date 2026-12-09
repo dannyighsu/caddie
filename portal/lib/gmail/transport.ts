@@ -9,7 +9,7 @@
 
 import { type gmail_v1 } from "googleapis";
 import { getGmailClient } from "./client";
-import { buildMimeMessage } from "./mime";
+import { buildMimeMessage, type OutboundAttachment } from "./mime";
 import { extractParts, type GmailPart } from "./parts";
 import {
   buildReplyContext,
@@ -24,6 +24,7 @@ import {
 // Addressing rules live in ./reply-address (pure, unit-tested); re-exported
 // here so the transport stays the single import surface for Gmail plumbing.
 export { parseEmailAddresses, selectReplyAnchor, buildReplyContext };
+export type { OutboundAttachment } from "./mime";
 export type { ParsedAddress } from "./reply-address";
 
 function headerMap(payload: gmail_v1.Schema$MessagePart | undefined): Record<string, string> {
@@ -226,6 +227,7 @@ async function rawSend(opts: {
   inReplyTo?: string;
   references?: string;
   threadId?: string;
+  attachments?: OutboundAttachment[];
 }): Promise<{ messageId: string; threadId: string }> {
   const gmail = await getGmailClient();
   const mime = await buildMimeMessage(opts);
@@ -242,6 +244,8 @@ export interface Recipients {
   cc?: string;
   /** Comma-separated Bcc list. */
   bcc?: string;
+  /** Files to attach, already read into base64 by the caller. */
+  attachments?: OutboundAttachment[];
 }
 
 /**
@@ -257,7 +261,16 @@ export async function sendNewEmail(
   html?: string,
   opts?: Recipients,
 ): Promise<{ messageId: string; threadId: string }> {
-  return rawSend({ from: self, to, subject, text, html, cc: opts?.cc, bcc: opts?.bcc });
+  return rawSend({
+    from: self,
+    to,
+    subject,
+    text,
+    html,
+    cc: opts?.cc,
+    bcc: opts?.bcc,
+    attachments: opts?.attachments,
+  });
 }
 
 /**
@@ -295,6 +308,7 @@ export async function sendThreadedEmail(
     subject: opts?.subject ?? ctx.subject ?? "(no subject)",
     text,
     html: opts?.html,
+    attachments: opts?.attachments,
     inReplyTo: ctx.inReplyTo,
     references: ctx.references,
     threadId,

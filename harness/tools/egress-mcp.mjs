@@ -13,8 +13,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { readFile, realpath, stat } from "node:fs/promises";
-import { basename, relative, resolve, isAbsolute } from "node:path";
+import { readWorkspaceFile } from "./workspace-file.mjs";
 
 const PORTAL_URL = process.env.PORTAL_URL || "http://localhost:3000";
 // The agent's working directory, injected by the launcher. File attachments
@@ -476,37 +475,12 @@ const tools = [
 
 // --- Tool handlers ---
 
-/**
- * Read a workspace file for upload. Throws with a message meant for the model
- * when the path escapes the workspace (symlinks included), is missing, or is
- * too large.
- */
-async function readWorkspaceFile(filePath) {
-  const root = await realpath(WORKSPACE);
-  let full;
-  try {
-    full = await realpath(resolve(root, filePath));
-  } catch {
-    throw new Error(`File not found: ${filePath}`);
-  }
-  const rel = relative(root, full);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    throw new Error(`File must be inside your working directory: ${filePath}`);
-  }
-  const info = await stat(full);
-  if (!info.isFile()) throw new Error(`Not a file: ${filePath}`);
-  if (info.size > MAX_FILE_BYTES) {
-    throw new Error(`File is ${info.size} bytes; the limit is ${MAX_FILE_BYTES}.`);
-  }
-  return { filename: basename(full), data: await readFile(full) };
-}
-
 async function handlePostToSlack(args) {
   const { message, from, channel, threadTs, filePath, fileTitle, blocks } = args;
 
   let file;
   if (filePath) {
-    const { filename, data } = await readWorkspaceFile(filePath);
+    const { filename, data } = await readWorkspaceFile(WORKSPACE, filePath, MAX_FILE_BYTES);
     file = {
       filename,
       contentBase64: data.toString("base64"),
