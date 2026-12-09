@@ -16,6 +16,9 @@ harness/.agent-venv/
 .git/
 evals/results/
 artifacts/
+# Its manifest is needed: the Dockerfile copies every workspace package.json
+# before `pnpm install --frozen-lockfile`.
+!artifacts/package.json
 mounts/
 
 # Build, test and tool caches. None of it is read at runtime, and every byte in
