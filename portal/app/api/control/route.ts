@@ -356,7 +356,7 @@ async function executeReply(req: ControlRequest): Promise<Record<string, unknown
       return { success: true, messageId: sent.messageId, to: sent.to, cc: sent.cc };
     }
     case "slack": {
-      if (!isSlackConfigured()) return { success: false, error: "slack is not configured" };
+      if (!(await isSlackConfigured())) return { success: false, error: "slack is not configured" };
       if (!target.slack) return { success: false, error: "reply target is missing slack handle" };
       const { blocks, error: blocksError } = normalizeBlocks(req.blocks);
       if (blocksError) return { success: false, error: blocksError };
@@ -418,7 +418,7 @@ async function executeReact(req: ControlRequest): Promise<Record<string, unknown
       error: `react is Slack-only; this conversation is on ${target.channel}. Reply instead.`,
     };
   }
-  if (!isSlackConfigured()) return { success: false, error: "slack is not configured" };
+  if (!(await isSlackConfigured())) return { success: false, error: "slack is not configured" };
   const ts = target.slack?.messageTs;
   if (!ts) {
     return {
@@ -552,8 +552,8 @@ async function executeTrigger(req: ControlRequest): Promise<Record<string, unkno
  * the bot can post to a public channel it never joined.
  */
 async function executeListSlackChannels(req: ControlRequest): Promise<Record<string, unknown>> {
-  if (!isSlackConfigured()) {
-    return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+  if (!(await isSlackConfigured())) {
+    return { success: false, error: "Slack is not configured (Settings → Slack)" };
   }
 
   const { channels, truncated } = await listChannels({
@@ -721,8 +721,8 @@ async function executeNotify(req: ControlRequest): Promise<Record<string, unknow
   }
 
   if (req.channel === "slack" || !req.channel) {
-    if (!isSlackConfigured()) {
-      return { success: false, error: "SLACK_BOT_TOKEN not configured" };
+    if (!(await isSlackConfigured())) {
+      return { success: false, error: "Slack is not configured (Settings → Slack)" };
     }
 
     let channelId = req.slackChannel;

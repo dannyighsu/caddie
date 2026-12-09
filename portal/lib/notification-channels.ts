@@ -45,7 +45,7 @@ export async function sendNotification(
   const formatted = from ? `*[${from}]* ${message}` : message;
 
   if (channel === "slack") {
-    if (!isSlackConfigured()) {
+    if (!(await isSlackConfigured())) {
       throw new Error("Slack is not configured");
     }
     let channelId = options.recipient;
