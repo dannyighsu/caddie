@@ -73,7 +73,7 @@ export interface AgentConfig {
   maxTurns?: number;
   /**
    * Wall-clock ceiling in ms for a run. Defaults to the runtime's own default
-   * (30 minutes). A run is killed hard at this ceiling — mid-turn, with no
+   * (60 minutes — `DEFAULT_TIMEOUT_MS` in runtime/claude-code.ts). A run is killed hard at this ceiling — mid-turn, with no
    * reply sent and no state written — so it has to cover the slowest work the
    * agent does inline. Raise it per profile rather than globally where only
    * some runs are long: the scheduler's active-run lock is per profile, so a
@@ -425,4 +425,36 @@ export interface AgentResult {
    * unacceptable outcome. See `portal/lib/pending-turns.ts` and MAT-177.
    */
   laneBusy?: boolean;
+  /**
+   * Set when the run did not fail on its own but was stopped because the
+   * executor running it was shut down mid-turn — on the ephemeral executor, a
+   * `SIGTERM` from the container platform during a redeploy. A distinct, named
+   * failure rather than a generic agent error: the run ledger records it as
+   * `interrupted`, and `rawText` carries what the person is told (it was a
+   * redeploy, whether the work was saved, and that replying resumes the turn).
+   * See executor/interruption.ts.
+   */
+  interruption?: RunInterruption;
+}
+
+/** What `AgentResult.interruption` says about a run stopped mid-turn. */
+export interface RunInterruption {
+  /** What stopped it. One kind today; named so the ledger and logs can say so. */
+  reason: "runner-redeploy";
+  /**
+   * Whether the runner got the turn's unsaved work onto the remote — committed
+   * it as a WIP commit and/or pushed what was unpushed. False both when there
+   * was nothing to save and when saving failed; `wipError` tells them apart.
+   */
+  wipPushed: boolean;
+  /** The branch the work is on, when the workspace was a git checkout. */
+  branch?: string;
+  /** Short sha of the branch tip after securing. */
+  commit?: string;
+  /** Why the work could not be saved, when it couldn't. */
+  wipError?: string;
+  /** True when the workspace held no git checkout at all. */
+  noRepo?: boolean;
+  /** Set when the work was moved off the default branch onto `wip/<lane>`. */
+  rescuedFrom?: string;
 }

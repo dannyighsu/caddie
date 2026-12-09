@@ -18,6 +18,7 @@ import type {
   AgentRuntimeSession,
   MCPServerConfig,
   RuntimeFactory,
+  SessionCloseOpts,
   SessionExitReason,
 } from "../runtime/types.js";
 import { workspaceDir } from "../workspace.js";
@@ -540,7 +541,8 @@ export interface LaunchedSession {
    * and belongs to the session as a whole.
    */
   send(prompt: string, opts?: SendOpts): Promise<SessionTurn>;
-  close(): Promise<void>;
+  /** Shut it down; `{ interrupt: true }` stops a turn in flight. See `SessionCloseOpts`. */
+  close(opts?: SessionCloseOpts): Promise<void>;
 }
 
 export interface SendOpts {
@@ -1219,8 +1221,8 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
           if (session.closed) await finish();
         }
       },
-      async close() {
-        await session.close();
+      async close(closeOpts) {
+        await session.close(closeOpts);
         await finish();
       },
     };

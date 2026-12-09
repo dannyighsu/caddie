@@ -155,7 +155,24 @@ export type SessionExitReason =
   /** A turn exceeded the wall-clock ceiling and the process was killed. */
   | "turn-timeout"
   /** The process died on its own — crash, OOM, the engine giving up. */
-  | "died";
+  | "died"
+  /**
+   * `close({ interrupt: true })`: the owner stopped the process mid-turn because
+   * its host is shutting down. Any turn in flight rejects rather than finishing.
+   */
+  | "interrupted";
+
+/** How to close a session. */
+export interface SessionCloseOpts {
+  /**
+   * Stop *now*, mid-turn if need be. A plain `close()` ends stdin and lets the
+   * engine finish what it is doing, which is right between turns and useless
+   * when the host is going away: a turn in flight can run for many minutes
+   * more. With this set the process is signalled immediately (`SIGTERM`, then
+   * `SIGKILL` if it lingers) and a turn in flight rejects.
+   */
+  interrupt?: boolean;
+}
 
 /**
  * A live agent session. One subprocess, many turns.
@@ -179,7 +196,7 @@ export interface AgentRuntimeSession {
    */
   send(prompt: string): Promise<AgentRuntimeOutput>;
   /** Shut the session down. Idempotent. */
-  close(): Promise<void>;
+  close(opts?: SessionCloseOpts): Promise<void>;
 }
 
 /**

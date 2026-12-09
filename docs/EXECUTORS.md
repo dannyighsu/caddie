@@ -852,6 +852,75 @@ log beside the 404. Best-effort throughout: a lane whose container has never
 stopped, or a Worker from before this route, answers with nothing, and nothing
 about handling a lost run depends on it.
 
+### Redeploys: a container told to stop mid-turn
+
+A lost run is an instance that vanished without a word. A **redeploy** is
+different, because the platform does give a word: Cloudflare stops an instance
+by sending `SIGTERM` to the container's main process and only sends `SIGKILL`
+if it is still running **fifteen minutes** later ("The process has up to 15
+minutes to exit after `SIGTERM`" — Cloudflare Containers, *Rollouts*). For
+other planned stops the architecture page says only that "the time available
+for cleanup depends on what triggered the stop", so nothing relies on the full
+window.
+
+Until this was handled, the runner (`node` as PID 1, with no handler, so the
+kernel ignored the signal for it) carried on while the `claude` child caught it
+and exited 143. The run came home as `claude session exited with code 143: no
+output`: a generic agent failure, empty text, an "Inbound run failed" alert
+rather than a message in the conversation, and the turn's uncommitted work gone
+with the disk. Seen on 2026-12-09, 29 minutes into a coding session, during the
+rollout that made `caddie-runner` version 10.
+
+Now `SIGTERM` (and `SIGINT`) runs `installGracefulShutdown`
+(`harness/src/executor/shutdown.ts`), installed by `containers/runner/server.mjs`:
+
+1. **New runs are refused** with `503 runner is shutting down`. The dispatcher
+   treats that exactly like the warm-up 503 (`isContainerWarmupRefusal`) and
+   retries with backoff until the replacement instance is up. Nothing was
+   started, so the retry is safe.
+2. **`Runner.interrupt()` stops the engine** — `close({ interrupt: true })`,
+   which signals it at once instead of letting it finish the turn — and the run
+   finishes the way every run does, through `secureWorkTree`, but with a WIP
+   commit titled `WIP: interrupted by a runner redeploy`. The same rules hold:
+   staged from the repo's own files only, a fast-forward push to the session
+   branch, never `--force`, never the default branch (work there goes to
+   `wip/<lane>`).
+3. **The run reports a named failure.** `AgentResult.interruption` says
+   `reason: "runner-redeploy"`, whether the work was pushed (`wipPushed`),
+   to which branch and commit, or why it couldn't be. `error` starts with
+   `Run interrupted by a runner redeploy`, and the run ledger files it under
+   the `interrupted` failure class instead of `agent`. `rawText` is what the
+   person reads: it was a redeploy, not a crash; whether the work was saved and
+   where; and that replying resumes the turn. On the ephemeral executor that
+   text is delivered as the turn's reply, so the conversation hears it rather
+   than a failure alert going to the default channel.
+4. **The process stays up until that result is collected**, up to three
+   minutes, then exits 0. The deadline on the whole sequence is twelve minutes,
+   three short of the platform's `SIGKILL`.
+
+An engine can see the signal a few milliseconds before the runner's handler
+runs, so a turn whose engine died *of SIGTERM* waits briefly
+(`SIGNAL_RACE_MS`) for the shutdown to be announced before it is called an
+ordinary crash.
+
+**The next message resumes it; there is no automatic retry.** The conversation
+keeps the session id, the transcript and the branch, so a reply continues
+exactly where the turn stopped. An automatic retry would be a second full turn
+nobody asked for, launched into a platform that is busy replacing instances,
+re-running a prompt that the person, now told what happened, may want to
+change. A redeploy is a deliberate act, not a flake. Leaving the next step to
+the person also keeps "one run per lane" simple: the interrupted run ends, the
+lane frees, and nothing starts until a message arrives.
+
+If the platform kills the instance before the result is collected, the run is
+a lost run (above) after all and is re-dispatched once. The retry is pointed at
+the branch this already pushed.
+
+**What isn't covered.** A run executing one-shot, with no held session, has no
+engine process the runner can stop. It is waited for, and is reported as
+interrupted if the platform's signal ended it. `SIGKILL` and a hard host failure
+remain lost runs.
+
 ## The coding sub-agent
 
 The `coding` profile is what an ephemeral run normally is: `executor:

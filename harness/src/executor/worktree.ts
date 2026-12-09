@@ -180,10 +180,15 @@ async function stageRepoChanges(workspace: string): Promise<boolean> {
  *   root, so this is the repo (see `cloud-coding-session`).
  * @param label Short identifier for the run, used in the WIP commit message and
  *   in a rescue branch name.
+ * @param opts.commitMessage The WIP commit's message, when the runner has a
+ *   better account of why it is committing than "the turn ended without one" —
+ *   a turn interrupted by a redeploy (./interruption.ts). Everything else about
+ *   securing is identical: the same staging, the same refusals.
  */
 export async function secureWorkTree(
   workspace: string,
-  label: string
+  label: string,
+  opts: { commitMessage?: string } = {}
 ): Promise<SecuredWork> {
   // `--is-inside-work-tree` rather than a `.git` stat: a workspace that is a
   // subdirectory of some other repo is not this session's checkout.
@@ -254,10 +259,11 @@ export async function secureWorkTree(
         "commit",
         "--no-verify",
         "-m",
-        `WIP: work in progress from cloud session ${label}\n\n` +
-          `Committed by the ephemeral runner because the turn ended without ` +
-          `one. The container's disk does not survive a sleep; this branch ` +
-          `does. See MAT-164.`,
+        opts.commitMessage ??
+          `WIP: work in progress from cloud session ${label}\n\n` +
+            `Committed by the ephemeral runner because the turn ended without ` +
+            `one. The container's disk does not survive a sleep; this branch ` +
+            `does. See MAT-164.`,
       ]);
       committed = true;
     }

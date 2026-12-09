@@ -53,6 +53,13 @@ reachable by the user running it (`docker info` must work, not just
 `docker --version`). A plain `docker build --platform linux/amd64 -f
 containers/Dockerfile .` is a useful smoke test of the image alone.
 
+**A deploy interrupts the turns in flight.** The rollout sends each running
+instance `SIGTERM`. The runner stops the turn, pushes its work in progress to
+the session's branch as `WIP: interrupted by a runner redeploy`, and tells the
+conversation that replying will resume it. So nothing is lost, but each of
+those turns has to be picked up again by hand. Deploy between turns when you
+can. See docs/EXECUTORS.md § Redeploys.
+
 Then on the orchestrator, in `portal/.env.local`:
 
 ```

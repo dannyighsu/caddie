@@ -285,7 +285,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
   label TEXT,
   -- 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped'
   status TEXT NOT NULL DEFAULT 'pending',
-  -- Only set when status='failed': 'api' | 'agent' | 'orchestration' | 'orphaned' | 'dropped'
+  -- Only set when status='failed': 'api' | 'agent' | 'orchestration' | 'orphaned' | 'dropped' | 'interrupted'
   failure_class TEXT,
   error TEXT,
   -- Everything needed to re-run this exact job (shape depends on source).

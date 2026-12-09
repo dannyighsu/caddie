@@ -9,6 +9,7 @@ type FailureClass =
   | "orchestration"
   | "orphaned"
   | "dropped"
+  | "interrupted"
   | null;
 
 interface RunSummary {
@@ -34,6 +35,7 @@ const FAILURE_LABELS: Record<string, string> = {
   orchestration: "Orchestration",
   orphaned: "Crashed / hung",
   dropped: "Dropped",
+  interrupted: "Interrupted by redeploy",
 };
 
 const SOURCE_LABELS: Record<string, string> = {

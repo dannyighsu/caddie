@@ -148,6 +148,37 @@ describe("ClaudeCodeRuntime.openSession", () => {
     }
   });
 
+  it("stops a turn in flight at once when closed with `interrupt`", async () => {
+    // A plain close() lets the engine finish its turn first, which is useless
+    // when the host is going away: FAKE_HANG never finishes, and ignores EOF.
+    let exitReason: string | undefined;
+    const cwd = mkdtempSync(join(tmpdir(), "caddie-session-"));
+    const runtime = new ClaudeCodeRuntime({ claudeBinary: FAKE });
+    const session = await runtime.openSession({
+      maxTurns: 10,
+      workingDirectory: cwd,
+      additionalEnv: { FAKE_HANG: "1" },
+      onExit: (reason) => {
+        exitReason = reason;
+      },
+    });
+    try {
+      const turn = session.send("a very long piece of work");
+      turn.catch(() => {});
+      await new Promise((r) => setTimeout(r, 100));
+      const started = Date.now();
+      await session.close({ interrupt: true });
+      await expect(turn).rejects.toThrow(
+        /stopped mid-turn by its host \(exited with code 143 \(SIGTERM\)\)/
+      );
+      // SIGTERM, not the 10-second SIGKILL fallback.
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(exitReason).toBe("interrupted");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("kills the process and fails the turn when a single turn exceeds the wall-clock ceiling", async () => {
     let exitReason: string | undefined;
     const cwd = mkdtempSync(join(tmpdir(), "caddie-session-"));

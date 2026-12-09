@@ -402,10 +402,16 @@ export function describeExecutorRefusal(
  * Whether this refusal is the platform saying "come back in a moment", as
  * opposed to anything that will still be true in four minutes.
  *
- * Exactly one refusal qualifies: a 503 whose body says there is no container
- * instance available. That is Cloudflare's scheduler reporting that the
- * pre-warmed spare has been claimed and the replacement is still pulling its
- * image — a condition that clears on its own, which nothing else here does.
+ * Two refusals qualify, both conditions that clear on their own, which nothing
+ * else here does:
+ *
+ *   - A 503 whose body says there is no container instance available. That is
+ *     Cloudflare's scheduler reporting that the pre-warmed spare has been
+ *     claimed and the replacement is still pulling its image.
+ *   - The runner's own 503 `runner is shutting down`: the lane's instance has
+ *     been sent SIGTERM (a redeploy) and is finishing the turn it had before it
+ *     exits. Once it has, the next attempt starts a replacement. See
+ *     harness/src/executor/shutdown.ts.
  *
  * Two near neighbours deliberately do **not** match, because retrying them
  * would turn a fast, legible failure into a four-minute one:
@@ -421,15 +427,19 @@ export function describeExecutorRefusal(
  * observed occurrence — the app's `max_instances` is 20 and 7 lanes were
  * active. The status code is what distinguishes the two cases.
  *
- * **Safe to repeat.** The 503 comes from `getContainer(...).fetch()` in
- * `containers/worker/src/index.ts`, which fails before the request reaches
- * `containers/runner/server.mjs` at all — so there is no run id, no workspace
- * claim and nothing started. A retry cannot double-start a run because the
+ * **Safe to repeat.** The platform's 503 comes from `getContainer(...).fetch()`
+ * in `containers/worker/src/index.ts`, which fails before the request reaches
+ * `containers/runner/server.mjs` at all; the runner's is answered before
+ * `runner.start` — so either way there is no run id, no workspace claim and
+ * nothing started. A retry cannot double-start a run because the
  * executor never accepted the first one. Any refusal that might have been
  * accepted-then-reported fails through the path above instead.
  */
 export function isContainerWarmupRefusal(status: number, body: string): boolean {
-  return status === 503 && /no container instance available/i.test(body);
+  return (
+    status === 503 &&
+    /no container instance available|runner is shutting down/i.test(body)
+  );
 }
 
 /**

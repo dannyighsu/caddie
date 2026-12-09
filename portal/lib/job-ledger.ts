@@ -54,7 +54,13 @@ export type FailureClass =
   | "agent"
   | "orchestration"
   | "orphaned"
-  | "dropped";
+  | "dropped"
+  /**
+   * The executor running it was shut down mid-turn — a container redeploy —
+   * and said so: `AgentResult.interruption` (harness/src/executor/
+   * interruption.ts). Not the agent's failure, and not a crash.
+   */
+  | "interrupted";
 
 /**
  * Everything needed to re-run a job, discriminated by source. Must stay JSON-
@@ -189,11 +195,30 @@ export async function finishRun(
  */
 export async function finishFromResult(
   id: string,
-  result: { success: boolean; error?: string; sessionId?: string; usage?: unknown }
+  result: {
+    success: boolean;
+    error?: string;
+    sessionId?: string;
+    usage?: unknown;
+    interruption?: unknown;
+  }
 ): Promise<void> {
   const tokens = sumUsageTokens(result.usage);
   if (result.success) {
     await finishRun(id, { status: "succeeded", sessionId: result.sessionId, tokens });
+    return;
+  }
+  // Named by the executor rather than inferred: a run stopped by a redeploy
+  // ends with an engine killed by SIGTERM, which the classifier would
+  // otherwise file as an ordinary agent error.
+  if (result.interruption) {
+    await finishRun(id, {
+      status: "failed",
+      failureClass: "interrupted",
+      error: result.error ?? "interrupted by a runner redeploy",
+      sessionId: result.sessionId,
+      tokens,
+    });
     return;
   }
   const classified = await classifyRunFailure(result);
