@@ -33,7 +33,7 @@ one for **every** session, through `agents.conversations.create`.
 
 | The brief | Where the session opens | Why |
 |---|---|---|
-| Names a ticket (`MAT-161`, or a tracker URL) | Its own code channel, named `MAT-161: <what the work is>` | Tracked work deserves a durable, findable home, and the ticket is a name to give it |
+| Names a ticket (`MAT-161`, or a tracker URL) | Its own code channel, named `MAT-161: <what the work is>` — or `MAT-161 (part 2)` if the ticket's earlier channels are archived | Tracked work deserves a durable, findable home, and the ticket is a name to give it |
 | Names none | Its own code channel, named after the task | A session's own place is where its noise belongs; next to the asking conversation it is just a thread of notifications in somebody's main channel |
 | `codeChannel: false` | A thread next to the asking conversation | An explicit ask, for the caller who knows the work wants no channel |
 
@@ -43,13 +43,27 @@ the install's default channel, is the noisiest possible place for it. A ticket
 decides the channel's *name* and its idempotency key now, not whether there is
 one.
 
-The ticket is detected from the brief (`detectTicket` in
-[portal/lib/session-entry.ts](../portal/lib/session-entry.ts)), or passed
-explicitly as `ticket`; `codeChannel` overrides the route either way.
+The ticket is passed explicitly as `ticket`, or inferred from the brief
+(`detectTicket` in
+[portal/lib/session-entry.ts](../portal/lib/session-entry.ts));
+`codeChannel` overrides the route either way.
+
+**Inference reads the title and the brief's first line, and nothing else.** A
+brief states its subject at the top and cites related work in its body, so a
+key further down is another ticket's and is ignored. This is position and role,
+not shape: a cited `MAT-177` is a perfectly real key that simply isn't this
+session's. Scanning the whole brief and taking the first match got this wrong
+in the way that costs the most — the citation became the channel's *name* and
+its *idempotency key*, so a session whose brief cited an earlier ticket three
+times as background went looking for that ticket's channel, found it archived,
+and fell back to a DM thread. A brief that cites other tickets should pass
+`ticket` explicitly; citing them in the body is now free.
+
 Ticket-shaped strings that are never tickets (`UTF-8`, `GPT-4`, `CVE-2026-1234`)
-are ignored, because the alternative is a channel named after an encoding. The
-rule against **inventing** a ticket survives the change of default: there is
-nothing to gain by it now, and a fabricated key names an issue nobody can open.
+are still ignored, because people write them in subject lines too and the
+alternative is a channel named after an encoding. The rule against **inventing**
+a ticket survives the change of default: there is nothing to gain by it now, and
+a fabricated key names an issue nobody can open.
 
 An unticketed channel's name comes from the brief's own first line, which is
 prose rather than a title, so it is tidied before Slack sees it — Markdown
@@ -60,8 +74,11 @@ leading list markers dropped, length capped at 80 — and falls back to
 Three properties of the create call are load-bearing:
 
 - **`session_id` is an idempotency key.** For ticketed work it is derived from
-  the ticket, so opening a session for `MAT-161` twice returns the same channel
-  rather than a second one: one ticket is one channel without us tracking it.
+  the ticket and the part, so opening a session for `MAT-161` twice returns the
+  same channel rather than a second one: one ticket is one live channel without
+  us tracking it. Part 1 keys on the ticket alone (`caddie-mat-161`), so the keys
+  an install has already used don't move under it; see **Reopening a ticket's
+  work** below.
   For unticketed work it is a **fresh nonce per open**, which is the opposite
   property and the right one — two ad-hoc sessions are two pieces of work and
   must not land in one channel, and a key derived from the brief's text would
@@ -108,8 +125,62 @@ message. Slack never archives a code channel itself, so finished ones pile up
 until something does.
 
 It is a deliberate call, not automatic: nothing here observes a PR merging, and
-archiving a channel whose work is still going strands it. The history survives —
-an archived channel can be reopened and the session resumes.
+archiving a channel whose work is still going strands it. The history stays
+readable in Slack, but as far as this app is concerned archiving is the end of
+that channel: it cannot reopen one, and work that starts again on the ticket
+opens that ticket's next channel instead.
+
+### Reopening a ticket's work
+
+Work on a ticket genuinely restarts — a review comes back, a follow-up lands,
+the first PR turns out to be half of it — and `close_session` has archived the
+channel by then. Slack refuses the opening post into an archived channel, so the
+idempotency key handing back the channel that used to be the ticket's home is a
+dead end.
+
+**There is no unarchive this app can call.** Not a detail of the current
+implementation; it was checked:
+
+| Call | Why not |
+|---|---|
+| `agents.conversations.unarchive` | Doesn't exist. Slack Code documents `create`, `archive`, `setProperties`, `setCommands`, `setView`, `listViews`, `removeView`, `getCanvas`, `setCanvasContent` — and says an archived channel "can be reopened if needed", meaning by a person in Slack |
+| `conversations.unarchive` | Exists, and refuses bot tokens in so many words: *"Bot tokens (`xoxb-…`) cannot currently be used to unarchive conversations."* This app is bot-token-only |
+| `admin.conversations.unarchive` | Needs an admin **user** token, and an Enterprise/Business+ plan |
+
+Adding a long-lived `xoxp-` user token to every install, with the vault, doctor
+and env plumbing that implies, is a much larger grant of authority than
+reopening a channel is worth.
+
+So **a ticket's second session gets a second channel.** `open_session` walks
+parts upwards from 1 (`walkCodeChannelParts` in
+[portal/lib/session-entry.ts](../portal/lib/session-entry.ts)): part 1 keys on
+`caddie-mat-161`, part 2 on `caddie-mat-161-part-2`, and the first part whose
+channel isn't archived is the one the session opens in. One ticket is therefore
+one *live* channel at a time:
+
+- a session opened while the ticket's channel is **open** joins that channel, as
+  it always did;
+- a session opened after it was **closed** gets `MAT-161 (part 2)`, with the
+  seed post saying so and saying that it carries none of the earlier session's
+  history;
+- a channel somebody unarchived by hand is found again, because the walk always
+  starts at part 1 and Slack's idempotency table — not anything we store — is
+  the record of which parts exist;
+- after `CODE_CHANNEL_PART_LIMIT` archived parts the session falls back to a
+  thread and says which channels it found, so the walk can't spin.
+
+The part marker goes *after* the key — `MAT-161 (part 2): ...`, never
+`MAT-161-2` — because `ticketFromChannelName` reads the ticket off the channel's
+name for `list_sessions` and the closing report, and all of those mean the
+ticket rather than which of its channels this is.
+
+A second channel rather than a reopened one also disposes of a hazard that was
+the alternative's real cost. **The channel is the conversation**
+(`codeChannelExternalId`), so reusing an archived channel would have handed the
+new session the closed session's conversation row — its message history, its
+`branch`, and the `session_id` an inbound run resumes as a Claude session. Every
+reopen would have had to remember to reset those. A new channel is a new
+conversation, with nothing to reset.
 
 ### Finding the ones still open
 

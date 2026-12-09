@@ -137,7 +137,8 @@ const tools = [
         task: {
           type: "string",
           description:
-            "The standalone brief for the session: the repo, the task, what done looks like. This is both the thread's opening post and the session's first turn.",
+            "The standalone brief for the session: the repo, the task, what done looks like. This is both the thread's opening post and the session's first turn. " +
+            "Cite related tickets freely in the body — they are read as background, not as this session's identity. Only the brief's FIRST LINE (and `title`) is looked at for a ticket, so if the work itself has a ticket, either open with it or pass `ticket` explicitly.",
         },
         profile: {
           type: "string",
@@ -156,7 +157,8 @@ const tools = [
         ticket: {
           type: "string",
           description:
-            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one channel however often a session is opened for it. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. A ticket named in `task` is picked up automatically, so pass this only to be explicit or to correct it.",
+            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one LIVE channel: a session opened for a ticket whose channel is still open joins that channel, and one opened after that channel was closed gets the ticket's next channel ('MAT-161 (part 2)') — a new session with its own branch, not the old one resumed. So reopening work on a ticket is fine; just say which ticket. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. " +
+            "PASS IT EXPLICITLY whenever the brief cites other tickets as background: only the `title` and the brief's FIRST LINE are scanned for a ticket, so a key appearing further down the body is treated as a citation of related work and ignored — which is what you want, and which means a ticket mentioned only in the body will NOT be picked up.",
         },
         repo: {
           type: "string",
@@ -178,7 +180,8 @@ const tools = [
       "Close a finished coding session's Slack Code channel: post a closing report and archive the channel. " +
       "Slack never archives a code channel by itself, so finished ones pile up in everyone's sidebar until this is called. " +
       "Use it when the work is genuinely done and delivered (the PR is merged, or the person says it's finished) — archiving a channel whose work is still going strands it. " +
-      "Only for a code channel, which is every session that got one; a session that fell back to a thread has nothing to archive. The history survives: an archived channel can be reopened and the session resumes.",
+      "Only for a code channel, which is every session that got one; a session that fell back to a thread has nothing to archive. " +
+      "Archiving is the end of that channel as far as this app is concerned — it cannot reopen one (Slack only unarchives for a user token). The history stays readable in Slack, and work that starts again on the same ticket later opens that ticket's next channel ('MAT-161 (part 2)') as a new session. So close when the work is done, not to tidy up something you might come back to this afternoon.",
     inputSchema: {
       type: "object",
       properties: {
