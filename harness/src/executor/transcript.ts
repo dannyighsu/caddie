@@ -80,6 +80,28 @@ export async function exportSession(
 }
 
 /**
+ * Whether a session could actually be resumed from this machine right now.
+ *
+ * Exactly the question `exportSession` answers, asked by a caller that has to
+ * decide something *before* the dispatcher reads the file. The portal needs it:
+ * a resumed turn is sent only the new message, because the engine is supposed
+ * to be holding the history already — so if the transcript turns out to be
+ * missing, a run would arrive with neither the history nor a session to
+ * continue, and the agent would be answering a reply to a conversation it has
+ * never seen. Deciding the prompt on this means the two can't disagree.
+ *
+ * Implemented in terms of `exportSession` rather than a cheaper `stat` so that
+ * it cannot drift from it: "resumable" has to mean the same thing in both
+ * places, including the empty-file case.
+ */
+export async function hasTranscript(
+  sessionId: string,
+  location: TranscriptLocation
+): Promise<boolean> {
+  return (await exportSession(sessionId, location)) !== null;
+}
+
+/**
  * Rewrite the working directory recorded in every entry.
  *
  * The entries are JSONL written by the CLI; a line that doesn't parse is

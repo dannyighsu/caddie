@@ -26,6 +26,7 @@ import {
   type UserId,
 } from "./identity";
 import { beginRun, finishFromResult, failOrchestration } from "./job-ledger";
+import { sessionKeyForRecord } from "./session-resume";
 
 /** Serializable inputs for a portal run — the replay envelope's `portal` variant. */
 export interface PortalRunInput {
@@ -140,7 +141,26 @@ export async function runPortalAgent(
     await appendMessages(conversation.id, newMessages);
 
     if (result.sessionId) {
-      await updateSessionId(conversation.id, result.sessionId);
+      // With the key it ran under, the same as an inbound turn records — a
+      // session id stored without one is not resumable by the inbound path,
+      // which cannot prove whose conversation it was. A console run is always
+      // the team owner (the network boundary gates the portal) and always
+      // relays its final text rather than waiting on `reply()`, so its key is
+      // the one an `auto`-delivery team message on this conversation computes.
+      // See ./session-resume and ./live-sessions § SessionKey.
+      await updateSessionId(
+        conversation.id,
+        result.sessionId,
+        sessionKeyForRecord(
+          {
+            trustTier: "team",
+            profile,
+            deliveryMode: "auto",
+            executor: (conversation.executor as ExecutorClass | null) ?? undefined,
+          },
+          result
+        )
+      );
     }
     // Record where it actually ran, not where it was meant to: a no-op after
     // the first run, and the thing later turns are pinned to.

@@ -423,20 +423,96 @@ run did exactly that. `.dockerignore` now also keeps `config-history/` out of
 the image, since the install's memory has no business travelling to a container
 either way.
 
-### Live sessions are persistent-only; steering is not
+### The orchestrator holds no session for a cloud run; the container holds its own
 
-A live session ([SESSIONS.md](SESSIONS.md)) is an agent process held open
-*between turns*, so only `persistent` can offer one. `createDispatcher` resolves
-the executor for a `launchSession()` the same way it does for a `launch()`, and
-**throws** when the run places on `ephemeral` rather than quietly opening a
-local session for work meant for the cloud — the same no-fallback rule that
-governs `launch`. `portal/lib/live-sessions.ts` treats a throw as "no local
-session" and takes the one-shot path, which is correct for an ephemeral
-conversation: its continuity *between* turns comes from the exported transcript
-and `--resume` above, not from a process that stays alive. A container may sleep
-between turns, and nothing is held open across that.
+`createDispatcher` resolves the executor for a `launchSession()` the same way it
+does for a `launch()`, and **throws** `NO_EPHEMERAL_SESSION` when the run places
+on `ephemeral` rather than quietly opening a local session for work meant for
+the cloud — the same no-fallback rule that governs `launch`.
+`portal/lib/live-sessions.ts` treats the throw as "no local session" and takes
+the one-shot dispatch path.
 
-**Within** a turn, though, there is a process: the container holds `claude` for
+That one-shot path is where an ephemeral conversation's `--resume` is decided,
+and `portal/lib/session-resume.ts` is the decision. It is one answer with two
+consequences — the session id the run launches with, **and** which prompt it
+carries — because they cannot be chosen separately: a resumed run sent the
+rendered thread replays the conversation at an engine that already lived
+through it, and a cold run sent only the new message is an agent answering a
+reply to something it has never seen. So the turn is resumed only when all
+three hold, and otherwise runs cold with the thread rendered in:
+
+- the conversation has a `session_id` from a previous run;
+- `conversations.session_key` equals this message's key — the same
+  `sessionKeyOf` string a live session is gated on ([SESSIONS.md](SESSIONS.md)
+  § Who may use an existing session), so a session a team member started is
+  never continued for a guest;
+- and this machine actually has the transcript (`hasTranscript`, the same
+  question `exportSession` answers moments later).
+
+A refusal is logged with its reason and the turn still runs. The session id and
+its key are written together after the run, from the executor the run landed on
+rather than the one it was launched with — a first turn has nothing pinned yet,
+so storing the launch key would refuse every second turn.
+
+The dispatcher's throw is about *where a process can be held*, and it stands: the
+orchestrator cannot hold open an engine that has to run on another machine.
+What it does not mean, and used to say, is that nothing is held open between a
+cloud conversation's turns. The container holds its own session, for as long as
+its instance lives (MAT-180, `harness/src/executor/runner.ts`). So an ephemeral
+conversation has two layers of continuity rather than one, and they are layered
+rather than alternative:
+
+- **Within one instance** — the engine process itself. A turn arriving in the
+  30-minute awake window continues the conversation in the process that already
+  holds it: no restart, no system prompt re-sent, and no transcript written out
+  and read back in to tell a process what it never forgot.
+- **Across instances** — the exported transcript and `--resume` above. A
+  container that slept has no process and no clone, and this is the whole of
+  what survives. It is the floor; the held process is an optimization on top of
+  it that never replaces it, which is why every run still exports its
+  transcript on the way home.
+
+The reuse gate is the point of care, because each way of getting it wrong is
+worse than not reusing at all. The held process is reused only when the run
+arrives with a `sessionId`, it is *that* session's id, and the tier/profile/lane
+key matches:
+
+- **`sessionId` is what says the turn is a continuation.** The orchestrator
+  sends only the new message *because* it decided to resume, and sends the
+  thread rendered as text when it didn't — so a cold turn must get a cold
+  process, or the thread is replayed at the engine that lived through it. One
+  decision, taken on the orchestrator, honoured in the container.
+- **The transcript is restored only when the session is *not* reused.** The
+  live engine is still appending to that same file; writing the orchestrator's
+  copy over it would roll the conversation back to the previous turn's export.
+  Check and restore are one step, in that order, so they cannot disagree.
+- **The key is `heldSessionKey`** — trust tier, profile, lane — the container's
+  counterpart of `SessionKey` ([SESSIONS.md](SESSIONS.md)), and a boundary for
+  the same reason: the capabilities, secrets, permission policy and system
+  prompt were chosen when that process started and cannot be changed now. A
+  differently-keyed turn gets a fresh process. (Whether a session *id* may cross
+  a tier at all is decided earlier and more strictly, on the orchestrator.)
+
+Two bounds. The idle one is `heldSessionIdleMs`, 30 minutes — deliberately the
+container's own `sleepAfter` rather than the orchestrator's five-minute
+`SESSION_IDLE_MS`. That figure bounds a subprocess on a long-lived machine,
+where an idle conversation holding the install's secrets is worth ending early;
+here the process dies with the instance regardless, so an earlier shutdown buys
+nothing and costs the next turn a cold start. Each number bounds its own host
+and only one applies to a given session. The other bound is the environment:
+the held process keeps the env its first turn was provisioned with, so a secret
+rotated mid-conversation reaches the next *instance*, not the next turn — the
+same property a persistent live session has.
+
+Holding the process open adds no second run. `start()` still refuses while a run
+is in flight, a steer still has to find a turn actually in flight (the tracked
+run's session is cleared the moment the turn ends, so an idle held process is
+not steerable), and a message arriving between turns is the lane's next run. One
+run at a time, one clone, one transcript — untouched. And a turn still does not
+end until its work is pushed: the process surviving is not a reason to leave WIP
+on container disk, because the disk still isn't load-bearing.
+
+**Within** a turn there is certainly a process: the container holds `claude` for
 the run's whole duration, and since MAT-177 it holds it as a streaming session
 (`launchSession` inside `harness/src/executor/runner.ts`) rather than a one-shot
 `claude -p` with stdin closed. That is the difference that makes a mid-turn
@@ -535,7 +611,8 @@ delivers the answer:
 |---|---|---|
 | Delivery mode | `tool` — the agent calls `reply()` mid-run | `auto` — the run's final text *is* the reply |
 | Who posts to the channel | the control API, during the run | the portal, when the run returns |
-| Mid-turn steering | yes, live session | no; each message is its own run, resumed by session id |
+| Mid-turn steering | yes, live session | yes, over `POST /run/{runId}/steer` into the container's own session |
+| Between turns | the process stays open | the process stays open too, while the instance is awake; each message is still its own run, resumed by session id from the exported transcript when it isn't |
 
 `portal/lib/messaging.ts` forces `auto` for a conversation pinned to
 `ephemeral`. That also makes the prompt correct, because `assembleInboundPrompt`
