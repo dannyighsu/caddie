@@ -319,6 +319,7 @@ see [PERMISSIONS.md](docs/PERMISSIONS.md).
 |------|-------|-------------|
 | `reply` | — | Reply into the conversation the run is handling. Destination injected by the harness, never chosen by the agent |
 | `email-team` | — | Email team members and only them; recipients resolved from the roster. Granted at guest tier too |
+| `close-session` | — | Close the coding session the run *is*: post its closing report and archive its own Slack Code channel. Which session is injected by the harness, never chosen by the agent. Mounted on the `coding` profile |
 | `introspect` | — | Read the agent's own run transcripts for self-diagnosis. Read-only, self-scoped |
 | `purge` | — | Remove suspected phishing/prompt injection from history, workspace and search; emails the team. Guest runs can purge only the message being handled |
 | `local-rag` | `LOCAL_RAG_ENTRY` | Search past conversations and workspace files (read-only; the portal indexes) |

@@ -60,6 +60,7 @@ function spies(session: { id: string; external_id: string | null } | null) {
   const asked: [string, string][] = [];
   const turns: Record<string, unknown>[] = [];
   const posts: [string, string][] = [];
+  const flushed: string[] = [];
   const deps: ReviewDeps = {
     findSession: async (repo, branch) => {
       asked.push([repo, branch]);
@@ -73,8 +74,14 @@ function spies(session: { id: string; external_id: string | null } | null) {
       posts.push([channel, text]);
       return {};
     },
+    flushArchive: async (channel) => {
+      // How many posts had landed when the archive was asked for: the
+      // ordering is the rule, so it is what gets recorded.
+      flushed.push(`${channel}@${posts.length}`);
+      return true;
+    },
   };
-  return { deps, asked, turns, posts };
+  return { deps, asked, turns, posts, flushed };
 }
 
 const SESSION = { id: "conv-1", external_id: "slack:C0CQKFE3WP7" };
@@ -128,6 +135,17 @@ test("the turn's answer is relayed into the session's own code channel", async (
   await deliverReview(review(), deps);
   await (turns[0].replyFn as (t: string) => Promise<void>)("Pushed a fix for both.");
   assert.deepEqual(posts, [["C0CQKFE3WP7", "Pushed a fix for both."]]);
+});
+
+test("a session that closed itself while answering a review is archived after the answer", async () => {
+  // Order is the whole rule: a channel archived before the relay is a channel
+  // the session's answer cannot be posted into. See ./session-close.
+  const { deps, turns, posts, flushed } = spies(SESSION);
+  await deliverReview(review(), deps);
+  await (turns[0].replyFn as (t: string) => Promise<void>)("Done — closing the session.");
+  assert.deepEqual(posts, [["C0CQKFE3WP7", "Done — closing the session."]]);
+  // Archived *after* the answer was posted, not before it.
+  assert.deepEqual(flushed, ["C0CQKFE3WP7@1"]);
 });
 
 test("a session in a thread rather than a code channel has nowhere to relay to, and says so", async () => {

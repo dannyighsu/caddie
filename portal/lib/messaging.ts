@@ -21,6 +21,7 @@ import {
   type Message,
 } from "./db";
 import { branchForTurn, branchAfterRun } from "./session-branch";
+import { codeChannelFromExternalId } from "./session-sweep";
 import { resumptionFor, sessionKeyForRecord } from "./session-resume";
 import { currentTimePST } from "./helpers";
 import { assembleInboundPrompt, promptAttachments, type Attachment } from "./inbound-prompt";
@@ -493,6 +494,13 @@ export async function handleInboundMessage(
       // `AgentInput.branch`. Undefined on a session's first turn, and on every
       // conversation that isn't a coding session.
       branch: branchForTurn(conversation),
+      // The code channel this conversation *is*, when it is one: what lets the
+      // session close itself from inside its own turn. The agent names no
+      // channel — the dispatcher keeps this on the orchestrator and the broker
+      // substitutes it — so a session can end itself and nothing else. Null
+      // for every conversation that isn't a code channel, which cannot close
+      // anything. See `AgentInput.sessionChannel` and MAT-182.
+      sessionChannel: codeChannelFromExternalId(externalId) ?? undefined,
       identity: toRunIdentity(identity),
       // Both from the one resumption above, never picked separately.
       prompt: resumption.prompt,

@@ -40,6 +40,7 @@ import {
 } from "./slack";
 import { handleInboundMessage, type InboundMessageParams } from "./messaging";
 import { closeSession } from "./live-sessions";
+import { flushArchive } from "./session-close";
 import type { SlackMessageHandler, SlackSessionStoppedHandler } from "./slack";
 import { selectInboundSlackFiles, unretrievedNotice } from "./slack-files";
 import { collectThreadSlackFiles, downloadSlackFiles } from "./slack-attachments";
@@ -216,6 +217,12 @@ export const handleSlackMessage: SlackMessageHandler = async ({
       stopGenerations.delete(channel);
     }
     if (remaining === 0 && !wasStopped) await setCodeChannelStatus(channel, "active");
+    // A session that closed itself during this turn: its closing report is in
+    // the channel and its answer has just been delivered there, so now the
+    // channel can go. Last, after the status write, which an archived channel
+    // would refuse. A no-op for every turn that didn't close its session —
+    // which is almost all of them. See ./session-close.
+    if (remaining === 0) await flushArchive(channel);
   }
 };
 

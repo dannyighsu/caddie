@@ -574,6 +574,29 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
   }
 
   /**
+   * Take the coding session off the run and keep it here.
+   *
+   * The session a run may close is the conversation it IS — a Slack Code
+   * channel, recorded by the portal when the session was opened. It stays on
+   * this side for the same reason the reply target does: a container that can
+   * name the session it closes is a container that can archive someone else's,
+   * and the only thing it gains by being told is the ability to get it wrong.
+   *
+   * So the container is handed nothing, `close_session` carries no channel, and
+   * the broker substitutes this when it executes the call. A run that is not a
+   * code-channel session leaves it unset, and the call is refused with a reason
+   * rather than archiving a guess. See ./control-broker.ts.
+   */
+  function withheldSessionChannel(input: AgentInput): {
+    scope: BrokerScope;
+    input: AgentInput;
+  } {
+    const { sessionChannel, ...rest } = input;
+    if (!sessionChannel) return { scope: {}, input };
+    return { scope: { sessionChannel }, input: rest };
+  }
+
+  /**
    * What this run may proxy, and the live session it proxies through.
    *
    * `granted` travels alongside `session` rather than being read off it,
@@ -1175,7 +1198,12 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     // hostile repository cannot be talked into answering someone new, which
     // matters most on the one lane whose purpose is running other people's
     // code.
-    const { scope, input: dispatchInput } = withheldReplyTarget(input);
+    const { scope: replyScope, input: withoutReplyTarget } = withheldReplyTarget(input);
+    // Same reasoning for the session this run may close: the channel stays
+    // here and the broker supplies it, so a run can only ever end itself.
+    const { scope: sessionScope, input: dispatchInput } =
+      withheldSessionChannel(withoutReplyTarget);
+    const scope: BrokerScope = { ...replyScope, ...sessionScope };
 
     let attemptInput = dispatchInput;
     let lostRunId: string | undefined;

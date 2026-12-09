@@ -1,0 +1,13 @@
+{
+  "name": "close-session",
+  "description": "Close the coding session this run IS — post its closing report into its own Slack Code channel and have that channel archived. Minimal-privilege and channel-agnostic, exactly like `reply`: the session is the one the run is handling, supplied by the harness from the run's own record, so a session can close itself and nothing else. For cloud coding sessions; a run with no code channel is refused rather than guessing one. The orchestrator keeps the broader `close_session` on `egress` for sessions that died without closing themselves.",
+  "requirements": [
+    "brokered-control"
+  ],
+  "server": {
+    "command": "node",
+    "args": [
+      "${HARNESS_ROOT}/tools/close-session-mcp.mjs"
+    ]
+  }
+}

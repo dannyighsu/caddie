@@ -936,21 +936,33 @@ the loopback listener in `containers/runner/server.mjs`, and the poll loop in
 | Action | Brokered | Why |
 |---|---|---|
 | `reply` | yes | answers the conversation the run is handling; the destination is supplied by the orchestrator, not the caller |
+| `react` | yes | marks that same conversation's newest message; strictly less than `reply`, same injected target |
 | `email_team` | yes | reaches the team roster, which the portal resolves |
+| `close_session` | yes | closes the coding session the run **is** — *which* session is supplied by the orchestrator from the run's own record, so a run can end itself and nobody else (MAT-182) |
 | `purge` | no | content deletion |
 | `run`, `schedule`, `trigger` | no | arbitrary agent execution |
 | `introspect` | no | one run reading another run's transcript, and no use case yet |
 
-`BROKERED_ACTIONS` is the list. The two that are on it are the two whose
-destination the agent cannot name — which is what makes them safe to expose to
-a container that may be running a repository nobody has read.
+`BROKERED_ACTIONS` is the list. What the ones on it have in common is that the
+agent cannot name what they act on — the conversation, the roster, the session
+— which is what makes them safe to expose to a container that may be running a
+repository nobody has read.
 
 Capabilities say which side they are on in their own declaration:
-`reply.json` and `email-team.json` require `brokered-control` and are therefore
-placeable on `ephemeral`; `egress`, `email`, `purge` and `introspect` keep
-requiring `control-api` and stay refused there. Moving a capability across
-means widening the allowlist to match, and
+`reply.json`, `email-team.json` and `close-session.json` require
+`brokered-control` and are therefore placeable on `ephemeral`; `egress`,
+`email`, `purge` and `introspect` keep requiring `control-api` and stay refused
+there. Moving a capability across means widening the allowlist to match, and
 `control-broker.shipped.test.ts` fails if the two drift apart.
+
+Note which side `close_session` landed on, because the other one looks
+plausible. The orchestrator's `close_session` lives on `egress` and takes a
+channel; proxying that (§ Proxied MCP servers, below) would have handed a
+container a tool that archives any channel it can name, and `egress` is refused
+at placement for exactly that reason. The brokered route is the one that fits
+the shape of the thing: the *only* input from inside the container is the
+closing report, and the session it closes is `BrokerScope.sessionChannel`,
+derived on this machine from the run's own conversation.
 
 ### Three properties an authenticated public API would not have
 
@@ -963,7 +975,9 @@ means widening the allowlist to match, and
    `CADDIE_REPLY_TARGET`; a cloud run gets the placeholder `{"brokered":true}`,
    and the broker supplies the real destination when it executes the call —
    overwriting whatever came back from the container. A cloud run that cloned a
-   hostile repository cannot be talked into answering someone new.
+   hostile repository cannot be talked into answering someone new. The session
+   a run may close is withheld the same way: `AgentInput.sessionChannel` is
+   stripped before the run is dispatched and lives only in the broker's scope.
 
 ### Costs, honestly
 
@@ -974,7 +988,7 @@ means widening the allowlist to match, and
   reached, so every call carries a `callId` and the answer travels back into
   the container. A call the run ends without an answer to is failed rather than
   left hanging.
-- **The broker is not a loopback for everything.** It is an allowlist of two
+- **The broker is not a loopback for everything.** It is a short allowlist of
   actions, and widening it is a decision about what a container may make this
   machine do.
 - **It does not by itself make inbound cloud runs work.** That also needs

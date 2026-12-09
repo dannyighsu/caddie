@@ -51,7 +51,8 @@ makes the registration sufficient: without it a message said in the new channel
 could reach the container first and the session's own opening brief lost the
 race (MAT-177). Pinned at birth, never migrated. **A session gets its own Slack
 Code channel by default** (no @mention needed, session status shown,
-`close_session` archives it when it is done), titled after its ticket when it
+the session closes it itself when its work is done, and `close_session` is the
+orchestrator's override for one that didn't), titled after its ticket when it
 has one and after the task when it doesn't; `codeChannel: false` is how a caller
 asks for a thread instead. A channel Slack refuses still opens the session, in a
 thread, saying why. See [docs/SLACK-CODE.md](docs/SLACK-CODE.md).

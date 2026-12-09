@@ -34,16 +34,32 @@ async function declarations(): Promise<Declaration[]> {
 }
 
 describe("shipped capabilities vs the broker's allowlist", () => {
-  it("only reply and email-team are brokered", async () => {
+  it("only reply, email-team and close-session are brokered", async () => {
     // Not a style assertion. Adding a capability here is a decision about what
     // a container may make the orchestrator do on its behalf, and it belongs
     // in a diff someone reads — together with the `BROKERED_ACTIONS` change it
     // needs.
+    //
+    // `close-session` is on the list because what it acts on is not the
+    // container's to name either: the closing report is the only thing that
+    // travels, and which session is closed comes from the run's own record
+    // (MAT-182). The orchestrator's channel-taking `close_session` stays on
+    // `egress`, which is refused at placement.
     const brokered = (await declarations())
       .filter((d) => (d.requirements ?? []).includes("brokered-control"))
       .map((d) => d.name)
       .sort();
-    expect(brokered).toEqual(["email-team", "reply"]);
+    expect(brokered).toEqual(["close-session", "email-team", "reply"]);
+  });
+
+  it("the close-session tool sends no channel of its own", async () => {
+    // The field allowlist already drops one, so this is the second, cheaper
+    // check: the tool should never have been written to send a channel, and a
+    // reader of the script shouldn't have to trust the broker to know that.
+    const script = resolve(HARNESS_ROOT, "tools/close-session-mcp.mjs");
+    const source = await readFile(script, "utf-8");
+    expect(source).not.toMatch(/slackChannel/);
+    expect(source).toMatch(/action: "close_session"/);
   });
 
   it("the capabilities that need more than the allowlist still declare control-api", async () => {

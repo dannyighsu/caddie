@@ -130,6 +130,39 @@ readable in Slack, but as far as this app is concerned archiving is the end of
 that channel: it cannot reopen one, and work that starts again on the ticket
 opens that ticket's next channel instead.
 
+**The session closes itself** (MAT-182). Whether the work is finished is known
+inside the session — it pushed the branch, opened the PR, read the checks — and
+was being guessed at from outside, so sessions lingered open or were archived
+mid-flight. The coding profile mounts the `close-session` capability, whose one
+tool takes the closing report and *no channel*: which session is supplied by the
+control broker from the run's own conversation
+(`BrokerScope.sessionChannel`), so a session can end itself and nothing else.
+See [EXECUTORS.md § Brokered control](EXECUTORS.md#brokered-control-how-a-container-reaches-an-api-it-cannot-reach).
+
+Two things follow from where that call happens — mid-turn, from a container:
+
+- **The archive waits for the turn's answer.** A cloud session's final message
+  is relayed into its channel *after* the run ends, and Slack refuses a post
+  into an archived channel, so an immediate archive would have lost the report
+  of the turn that closed the session. The brokered close posts the summary now
+  and registers the archive in `portal/lib/session-close.ts`, which the two
+  delivery sites (`slack-handler`, `github-handler`) flush once the answer is
+  in. It is in-process and not durable: a portal restart in between leaves the
+  channel open with its closing report in it, which `list_sessions` surfaces —
+  the opposite failure archives a channel whose session is still talking.
+- **An unmerged PR is allowed and disclosed.** `prState` is a required argument,
+  and `open` makes the report say the PR is unmerged and that review feedback
+  will no longer reach the channel. Allowed because work that ends at "up for
+  review" is finished work and the review lands on somebody else's clock;
+  disclosed because a review *does* come back as a turn of that session
+  (`github-handler`) and has nowhere to go once the channel is archived. The
+  prompting (`CODING.md` § Closing the session) tells a session expecting to
+  iterate on review to stay open.
+
+**The orchestrator keeps `close_session` on `egress`** — with a channel
+argument — as the override for a session that died without closing itself. That
+is the case `list_sessions` already surfaces: no branch *and* no `activeRun`.
+
 ### Reopening a ticket's work
 
 Work on a ticket genuinely restarts — a review comes back, a follow-up lands,
@@ -424,7 +457,7 @@ Two limits on Slack's side:
 | Slack capability | API | Status |
 |---|---|---|
 | Caddie opening a code channel itself | `agents.conversations.create` | Built — every session opened by `open_session`. See [Opening one ourselves](#opening-one-ourselves) |
-| Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately. Nothing detects a PR merging, so no channel archives itself — `list_sessions` is how the agent finds the ones still open |
+| Archiving a finished channel | `agents.conversations.archive` | Built as `close_session`, called deliberately — by the session itself when its work is done ([Closing one](#closing-one)), or by the orchestrator as the override for a session that died first. Nothing detects a PR merging, so no channel archives itself on a timer — `list_sessions` is how the orchestrator finds the ones still open |
 | Context bar, including PR status | `setProperties` | Not built |
 | Tabs | `setView` | Not built |
 | `suspended` status (waiting on the person) | `agents.sessions.setStatus` | Not used. Caddie sets only `processing` and `active` |

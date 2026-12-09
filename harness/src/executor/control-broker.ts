@@ -57,13 +57,19 @@ import type { ControlCall, ControlResult } from "./protocol.js";
 /**
  * The control actions a cloud run may ask the orchestrator to perform.
  *
- * Deliberately the three that cannot name their own destination:
+ * Deliberately the four that cannot name their own destination:
  *
  * - `reply` answers the conversation the run is handling, and the destination
  *   is supplied here, not by the caller.
  * - `react` marks that same conversation's newest message with an emoji —
  *   strictly less than `reply` (no content of its own), same injected target.
  * - `email_team` reaches the team roster, which the portal resolves.
+ * - `close_session` closes the coding session the run *is*: it posts the
+ *   session's closing report and archives its Slack Code channel, and *which*
+ *   session is supplied here from the run's own record. The orchestrator's own
+ *   `close_session` takes a channel; this one cannot, which is what makes it
+ *   grantable to a container — a run can end itself and no one else. See
+ *   MAT-182 and `scope.sessionChannel`.
  *
  * Everything else stays refused at placement (`control-api` in
  * ./types.ts), which is a stronger statement than refusing it here: the
@@ -74,7 +80,7 @@ import type { ControlCall, ControlResult } from "./protocol.js";
  * this list is a decision about what a container may make the orchestrator do,
  * so make it on purpose.
  */
-export const BROKERED_ACTIONS = ["reply", "react", "email_team"] as const;
+export const BROKERED_ACTIONS = ["reply", "react", "email_team", "close_session"] as const;
 
 export type BrokeredAction = (typeof BROKERED_ACTIONS)[number];
 
@@ -91,13 +97,16 @@ export function isBrokeredAction(action: string): action is BrokeredAction {
  * this action has no business setting cannot be smuggled in alongside a
  * legitimate `reply`.
  *
- * `replyTarget` is absent from `reply` and `react` on purpose — see
- * `authorizeControlCall`.
+ * `replyTarget` is absent from `reply` and `react` on purpose, and
+ * `slackChannel` from `close_session` for the same reason — see
+ * `authorizeControlCall`. A `close_session` that could carry a channel would
+ * be a container archiving any channel it can name.
  */
 const ALLOWED_FIELDS: Record<BrokeredAction, readonly string[]> = {
   reply: ["message", "replyAll", "blocks"],
   react: ["emoji"],
   email_team: ["to", "subject", "message", "html", "threadContext"],
+  close_session: ["summary"],
 };
 
 /* ------------------------------------------------------------------ *
@@ -226,6 +235,18 @@ export interface BrokerScope {
    * then `reply` is refused rather than guessed at.
    */
   replyTarget?: unknown;
+  /**
+   * The Slack Code channel of the coding session this run *is*, when it is one
+   * — i.e. the session `close_session` may close. Derived on the orchestrator
+   * from the run's own record (see ../executor/remote.ts `withheldSessionChannel`),
+   * never carried by the container, so the only session a run can close is its
+   * own.
+   *
+   * Absent for every run that is not a code-channel session — a thread-fallback
+   * session has no channel to archive, and an ordinary cloud run is not a
+   * session at all. `close_session` is then refused rather than guessed at.
+   */
+  sessionChannel?: string;
 }
 
 /** A call rejected before it reached the control API, and why. */
@@ -251,7 +272,9 @@ export function refusal(callId: string, status: number, error: string): ControlR
  *    container is handed a placeholder (`BROKERED_REPLY_TARGET`) so the tool
  *    knows a reply is possible without knowing who to; even if that placeholder
  *    were replaced with a real target by a run that had been talked into it,
- *    this line discards it.
+ *    this line discards it. `close_session`'s `slackChannel` works the same
+ *    way and is never in `ALLOWED_FIELDS`, so the session a run closes is the
+ *    one the orchestrator says it is.
  */
 export function authorizeControlCall(
   call: ControlCall,
@@ -287,6 +310,28 @@ export function authorizeControlCall(
     }
     // Never the container's choice. See the doc comment above.
     request.replyTarget = scope.replyTarget;
+  }
+
+  if (call.action === "close_session") {
+    if (!scope.sessionChannel) {
+      return {
+        refused: refusal(
+          call.callId,
+          409,
+          "This run is not a coding session with a Slack Code channel, so there is " +
+            "nothing for it to close. A session that fell back to a thread has no " +
+            "channel to archive; say the work is finished in your final message instead."
+        ),
+      };
+    }
+    // The session being closed, supplied here. A channel in the payload was
+    // already dropped by `ALLOWED_FIELDS`; this is what decides.
+    request.slackChannel = scope.sessionChannel;
+    // Posted now, archived once this turn's answer has been delivered into the
+    // channel. A session's own last message is relayed after the run ends, so
+    // archiving on the spot would send it into a closed channel and lose it.
+    // See portal/lib/session-close.ts.
+    request.deferArchive = true;
   }
 
   return { request };

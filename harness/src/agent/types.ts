@@ -274,6 +274,23 @@ export interface AgentInput {
    */
   branch?: string;
   /**
+   * The Slack Code channel this run's conversation *is*, when the run is a
+   * coding session with one.
+   *
+   * It is what lets a session close itself: the `close_session` tool inside the
+   * container names no channel, and the broker substitutes this (see
+   * ../executor/control-broker.ts), so a run can end its own session and no
+   * one else's. The portal sets it from the conversation's external id; a
+   * session that fell back to a thread, and every run that is not a session,
+   * leaves it unset and cannot close anything.
+   *
+   * **Withheld from the container.** The ephemeral dispatcher strips it before
+   * the run is sent out — the container gains nothing from knowing it except
+   * the chance to be wrong about it. See ../executor/remote.ts
+   * `withheldSessionChannel` and MAT-182.
+   */
+  sessionChannel?: string;
+  /**
    * Origin identity for this run — trust tier, sender, and origin channel,
    * bundled so they always travel together. Required: every entry point must
    * state who is driving the run and at what trust.

@@ -1445,6 +1445,51 @@ describe("brokering the control API over the poll", () => {
     expect(svc.returned[0].status).toBe(409);
   });
 
+  it("closes the session the run is, from the orchestrator's record of it", async () => {
+    // MAT-182, end to end over this poll: the container's call carries only
+    // the closing report, and the channel comes from the run.
+    const svc = brokerService([
+      {
+        callId: "call-1",
+        action: "close_session",
+        payload: { summary: "Delivered in #41.", slackChannel: "C-SOMEONE-ELSES" },
+      },
+    ]);
+    await dispatcher(svc.fetchImpl).launch({ ...inboundInput, sessionChannel: "C-MINE" });
+
+    expect(svc.controlPosts).toEqual([
+      {
+        action: "close_session",
+        summary: "Delivered in #41.",
+        slackChannel: "C-MINE",
+        deferArchive: true,
+      },
+    ]);
+    expect(svc.returned[0].status).toBe(200);
+  });
+
+  it("never sends the session's own channel into the container", async () => {
+    // Same reasoning as the reply target: the only thing the container gains
+    // from knowing which session it is, is the ability to name another one.
+    const svc = brokerService([]);
+    await dispatcher(svc.fetchImpl).launch({ ...inboundInput, sessionChannel: "C-MINE" });
+
+    expect(JSON.stringify(svc.sent[0])).not.toContain("C-MINE");
+    expect(svc.sent[0].input).not.toHaveProperty("sessionChannel");
+  });
+
+  it("refuses close_session from a run that is not a session", async () => {
+    // An ordinary cloud run, or a session that fell back to a thread: there is
+    // no channel to archive, and the reply target's is not a substitute.
+    const svc = brokerService([
+      { callId: "call-1", action: "close_session", payload: { summary: "done" } },
+    ]);
+    await dispatcher(svc.fetchImpl).launch(inboundInput);
+
+    expect(svc.controlPosts).toEqual([]);
+    expect(svc.returned[0].status).toBe(409);
+  });
+
   it("long-polls, so a queued call is collected without waiting out the timer", async () => {
     const svc = brokerService([]);
     await dispatcher(svc.fetchImpl).launch(input);

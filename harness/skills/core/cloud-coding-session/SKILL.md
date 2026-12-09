@@ -306,18 +306,54 @@ plainly that you couldn't. If the change is visible on screen, a screenshot is
 part of verifying it (above). Never merge it; review is the point. Never
 force-push, never rewrite pushed history, never push to the default branch.
 
+**Ticketed work ends the PR body with a section headed exactly
+`## TICKET STATE AFTER THIS PR IS SHIPPED`**: whether the ticket can be closed
+when this merges (plainly yes or no), what is left if anything, what should
+become its own ticket, and anything a human still has to do — a deploy, a
+migration, a credential. You read the whole ticket and wrote the whole diff;
+whoever decides to close it has neither. `CODING.md` § Every pull request says
+where the ticket stands has the full list. Keep it true as review changes the PR.
+
 **Then move the ticket**, if the work has one and you have the tracker's tools
 (`mcp__mcp-proxy__<capability>__…`): In Progress belongs at the moment you
 started executing, and In Review here, once the PR is up — or once the *last*
 PR is up, when the work needs more than one. `CODING.md` has the rest, including
-what to do when a status move fails. Don't close the ticket.
+what to do when a status move fails. Don't close the ticket yourself — the
+section above is how you say it *could* be closed.
+
+## Closing the session when the work is done
+
+Nothing archives a session's Slack Code channel on its own, and you are the one
+who knows whether the task is finished. When the work is delivered and there is
+nothing left for this session to do, call `close_session`: it posts your closing
+report into this session's channel and the channel is archived once this turn's
+answer has been delivered into it.
+
+```
+close_session(summary: "<what was delivered, where, what you verified>",
+              prState: "merged" | "open" | "none",
+              pr: "<url, unless prState is none>")
+```
+
+It takes no channel — the session is this one, supplied by the harness — so it
+can only ever close your own. The report is the session's last word in the
+channel, so put in it what the person needs rather than leaving it in a final
+message they will read above an archived channel.
+
+**Closing with the PR still open is allowed**, and `prState: "open"` puts a line
+in the report saying it is unmerged. But a review on that PR, and a CI failure on
+your branch, come back as turns of *this* session answered in *this* channel —
+archiving is permanent, so if you expect to iterate on review, leave the session
+open and close it when that is done. If you are unsure, don't close:
+`CODING.md` § Closing the session has the rest.
 
 ## What this container cannot do
 
 - No mail, no calendar, no channel posts, no `reply` tool. Your final message is
-  the reply. The one exception is the tracker, when the profile proxies it: you
-  can read and comment on your own ticket and move its status, and nothing
-  else.
+  the reply. There are two exceptions, both about your own work and nobody
+  else's: the tracker, when the profile proxies it — read and comment on your
+  own ticket and move its status — and `close_session`, which closes this
+  session (above). Neither can reach another ticket or another session.
 - Headless chromium only — no persistent profile, no logged-in browser
   sessions. Enough to screenshot a UI change (see above); not enough to drive
   a site you have to be signed into.

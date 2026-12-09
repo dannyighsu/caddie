@@ -107,7 +107,7 @@ describe("authorization, which is the whole security model", () => {
   const scope = { replyTarget: { channel: "C123", thread: "1.1" } };
 
   it("allows only the brokered actions", () => {
-    expect(BROKERED_ACTIONS).toEqual(["reply", "react", "email_team"]);
+    expect(BROKERED_ACTIONS).toEqual(["reply", "react", "email_team", "close_session"]);
     for (const action of BROKERED_ACTIONS) expect(isBrokeredAction(action)).toBe(true);
   });
 
@@ -156,6 +156,42 @@ describe("authorization, which is the whole security model", () => {
     const authorized = authorizeControlCall(call("react", { emoji: "eyes" }), {});
     expect("refused" in authorized).toBe(true);
     if ("refused" in authorized) expect(authorized.refused.status).toBe(409);
+  });
+
+  it("supplies the session a close_session closes, discarding the container's", () => {
+    // The property MAT-182 turns on: a session can end itself and nothing
+    // else. The channel is the orchestrator's, from the run's own record, and
+    // a channel in the payload is not even a field this action carries.
+    const authorized = authorizeControlCall(
+      call("close_session", {
+        summary: "Delivered in #41.",
+        slackChannel: "C-SOMEONE-ELSES",
+        channel: "C-SOMEONE-ELSES",
+      }),
+      { ...scope, sessionChannel: "C-MINE" }
+    );
+    expect("request" in authorized).toBe(true);
+    if (!("request" in authorized)) return;
+    expect(authorized.request).toEqual({
+      action: "close_session",
+      summary: "Delivered in #41.",
+      slackChannel: "C-MINE",
+      // Posted now, archived once this turn's answer has been delivered into
+      // the channel — otherwise the session loses the message that closed it.
+      deferArchive: true,
+    });
+  });
+
+  it("refuses close_session when the run is not a session with a channel", () => {
+    // A thread-fallback session has nothing to archive, and an ordinary cloud
+    // run is not a session at all. Refused with a reason rather than archiving
+    // a guess — and in particular never falling back to the reply target's
+    // channel, which for a thread session is somebody else's channel.
+    const authorized = authorizeControlCall(call("close_session", { summary: "done" }), scope);
+    expect("refused" in authorized).toBe(true);
+    if (!("refused" in authorized)) return;
+    expect(authorized.refused.status).toBe(409);
+    expect((authorized.refused.body as { error: string }).error).toContain("nothing for it to close");
   });
 
   it("refuses a reply when the run has no conversation", () => {
