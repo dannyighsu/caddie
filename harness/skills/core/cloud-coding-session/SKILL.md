@@ -306,11 +306,20 @@ plainly that you couldn't. If the change is visible on screen, a screenshot is
 part of verifying it (above). Never merge it; review is the point. Never
 force-push, never rewrite pushed history, never push to the default branch.
 
+**Ticketed work ends the PR body with a section headed exactly
+`## TICKET STATE AFTER THIS PR IS SHIPPED`**: whether the ticket can be closed
+when this merges (plainly yes or no), what is left if anything, what should
+become its own ticket, and anything a human still has to do — a deploy, a
+migration, a credential. You read the whole ticket and wrote the whole diff;
+whoever decides to close it has neither. `CODING.md` § Every pull request says
+where the ticket stands has the full list. Keep it true as review changes the PR.
+
 **Then move the ticket**, if the work has one and you have the tracker's tools
 (`mcp__mcp-proxy__<capability>__…`): In Progress belongs at the moment you
 started executing, and In Review here, once the PR is up — or once the *last*
 PR is up, when the work needs more than one. `CODING.md` has the rest, including
-what to do when a status move fails. Don't close the ticket.
+what to do when a status move fails. Don't close the ticket yourself — the
+section above is how you say it *could* be closed.
 
 ## Closing the session when the work is done
 
