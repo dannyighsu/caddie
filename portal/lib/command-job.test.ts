@@ -133,6 +133,75 @@ test("a named variable that isn't set is skipped rather than forwarded as undefi
   assert.ok(!("NOPE" in env));
 });
 
+// --- the agent's .env as a second source ---
+//
+// A vault secret named AGENT__<NAME> lands only in harness/agent/.env, never in
+// the portal's .env.local, so a token an agent run can see has to be reachable
+// here too or the job fails every tick. The opt-in model is unchanged: the two
+// sources are two places one *named* variable is looked up, not two sets of
+// variables that get forwarded.
+
+const spec = (commandEnv: string[]) =>
+  parseCommandSpec({ command: "x", onOutput: "ignore", commandEnv }, WS);
+
+test("a named variable set only in the portal's env is forwarded", () => {
+  const env = buildEnv(spec(["TOKEN"]), { PATH: "/bin", TOKEN: "from-portal" }, {});
+  assert.equal(env.TOKEN, "from-portal");
+});
+
+test("a named variable set only in the agent's .env is forwarded", () => {
+  const env = buildEnv(spec(["GRANOLA_API_KEY"]), { PATH: "/bin" }, {
+    GRANOLA_API_KEY: "from-agent-env",
+  });
+  assert.equal(env.GRANOLA_API_KEY, "from-agent-env");
+});
+
+test("the portal's env wins over the agent's .env for the same name", () => {
+  const env = buildEnv(
+    spec(["TOKEN"]),
+    { PATH: "/bin", TOKEN: "from-portal" },
+    { TOKEN: "from-agent-env" }
+  );
+  assert.equal(env.TOKEN, "from-portal");
+});
+
+test("an unnamed variable in the agent's .env is not forwarded", () => {
+  const env = buildEnv(spec(["WANTED"]), { PATH: "/bin" }, {
+    WANTED: "yes",
+    OTHER_SECRET: "s3cret",
+  });
+  assert.equal(env.WANTED, "yes");
+  assert.ok(
+    !("OTHER_SECRET" in env),
+    "the agent's .env must not be forwarded wholesale — only the names the job lists"
+  );
+});
+
+test("a named variable in neither source is still absent", () => {
+  const env = buildEnv(spec(["NOPE"]), { PATH: "/bin" }, { SOMETHING_ELSE: "x" });
+  assert.ok(!("NOPE" in env));
+});
+
+test("an empty string in the portal's env still wins over the agent's .env", () => {
+  // `??` on purpose rather than `||`: a variable deliberately set empty in the
+  // portal's env is set, and silently reaching past it to a stale agent value
+  // would be the surprising reading.
+  const env = buildEnv(spec(["TOKEN"]), { PATH: "/bin", TOKEN: "" }, { TOKEN: "from-agent-env" });
+  assert.equal(env.TOKEN, "");
+});
+
+test("runCommand passes the agent's .env through to the command", async () => {
+  const result = await runCommand(
+    parseCommandSpec(
+      { command: "printf %s \"$GRANOLA_API_KEY\"", onOutput: "ignore", commandEnv: ["GRANOLA_API_KEY"] },
+      REAL_WS
+    ),
+    { agentEnv: { GRANOLA_API_KEY: "from-agent-env" } }
+  );
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "from-agent-env");
+});
+
 // --- output handling ---
 
 test("output under the cap is untouched", () => {

@@ -230,9 +230,13 @@ interface ControlRequest {
   /** Per-tick wall-clock limit for the command. Defaults to 60s, capped at 10m. */
   commandTimeoutMs?: number;
   /**
-   * Names of environment variables to forward from the portal process to the
-   * command. Nothing is forwarded by default beyond PATH/HOME/LANG/TZ, so a
-   * command that needs a token has to name it here.
+   * Names of environment variables to forward to the command, each resolved
+   * from the portal's own environment first and the agent's `.env` second (so a
+   * vault secret stored as `AGENT__<NAME>` is reachable as `<NAME>`). Nothing is
+   * forwarded by default beyond PATH/HOME/LANG/TZ, so a command that needs a
+   * token has to name it here. Names are not checked for presence at create or
+   * update time — a variable may legitimately exist only in the agent's `.env`,
+   * which the portal process can't see.
    */
   commandEnv?: string[];
   /**

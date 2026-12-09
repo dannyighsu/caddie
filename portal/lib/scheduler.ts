@@ -45,7 +45,8 @@ import {
   type RunEnvelope,
 } from "./job-ledger";
 import type { ThreadContext } from "./thread-context";
-import { workspace } from "./harness";
+import { agentDir, workspace } from "./harness";
+import { loadAgentSecrets } from "@caddie/harness";
 import {
   notifyJobFailure,
   noteJobSuccess,
@@ -466,7 +467,21 @@ async function executeCommandJob(
     return { success: false, error, runId };
   }
 
-  const result = await runCommand(spec);
+  // The agent's `.env`, read on this tick rather than cached at boot — the same
+  // bargain agent runs make ("a new token needs no restart"), and the reason a
+  // vault pull that rewrites it is picked up by the next tick. A command job
+  // still only receives the names it lists; this is the second place those
+  // names are looked up, not a second source of forwarded variables.
+  const agentEnv = await loadAgentSecrets(agentDir).catch((err) => {
+    console.warn(
+      `[Scheduler] Couldn't read the agent's .env for job ${job.id} ` +
+        `(${err instanceof Error ? err.message : String(err)}) — ` +
+        `falling back to the portal's environment alone.`
+    );
+    return {} as Record<string, string>;
+  });
+
+  const result = await runCommand(spec, { agentEnv });
   console.log(
     `[Scheduler] Command job ${job.id}: ${describeResult(result)} (onOutput: ${spec.onOutput})`
   );

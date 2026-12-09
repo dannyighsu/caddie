@@ -70,9 +70,14 @@ printed (see **When a job fails** below for the throttle).
   outside it is rejected.
 - The command gets a **minimal environment** — `PATH`, `HOME`, `LANG`, `TZ` and
   nothing else. If it needs a token, name it in `commandEnv`
-  (`commandEnv: ["GRANOLA_API_KEY"]`) — pass the **name**, never the value. A
-  name that isn't set in the environment is simply not forwarded, so check that
-  the secret exists before relying on it.
+  (`commandEnv: ["GRANOLA_API_KEY"]`) — pass the **name**, never the value.
+  Each name is resolved from the **portal's own environment first, then the
+  agent's `.env`** (`harness/agent/.env`), so a vault secret stored as
+  `AGENT__<NAME>` works here under its bare `<NAME>`. Where both hold the name,
+  the portal's value wins. Only the names you list are looked up — nothing else
+  from either place is forwarded — and a name set in **neither** is simply not
+  forwarded, so check that the secret exists before relying on it. The `.env` is
+  re-read on every tick, so a vault pull needs no portal restart.
 - `commandTimeoutMs` defaults to 60s and caps at 10 minutes. The command and
   anything it spawned are killed on overrun.
 - **Repo mounts expire.** A command job pointed at `mounts/<repo>` will start

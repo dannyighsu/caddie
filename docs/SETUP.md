@@ -79,7 +79,7 @@ The secret's name decides where it goes. The routing is
 
 | Vault secret | Lands in |
 |---|---|
-| `AGENT__<NAME>` | `harness/agent/.env`, as `<NAME>` |
+| `AGENT__<NAME>` | `harness/agent/.env`, as `<NAME>`. Agent runs get it; a scheduled command job gets it too, if the job names `<NAME>` in `commandEnv` |
 | `ARTIFACTS_ORIGIN`, `ARTIFACTS_PASSWORD`, `ARTIFACTS_R2_ACCOUNT_ID`, `ARTIFACTS_R2_ACCESS_KEY_ID`, `ARTIFACTS_R2_SECRET_ACCESS_KEY` | Postgres, `app_settings` key `artifacts_config`: what Settings → Artifacts writes |
 | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET` | Postgres, `app_settings` key `linear_config`: the OAuth app in Settings → Linear |
 | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_CODE_CHANNEL_PROFILE` | Postgres, `app_settings` key `slack_config`: Settings → Slack |
