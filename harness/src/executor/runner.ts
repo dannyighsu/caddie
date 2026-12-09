@@ -193,7 +193,7 @@ const MAX_CONTINUATION_TURNS = 2;
 const MIN_CONTINUATION_BUDGET_MS = 60_000;
 
 /**
- * How long the held session may sit idle — the container's own 30-minute
+ * How long the held session may sit idle — the container's own 15-minute
  * `sleepAfter` (containers/worker/src/index.ts), deliberately the same figure.
  *
  * This is the ephemeral answer to `SESSION_IDLE_MS` in
@@ -201,12 +201,12 @@ const MIN_CONTINUATION_BUDGET_MS = 60_000;
  * oversight. That five minutes bounds a subprocess on the orchestrator, a
  * long-lived machine where an idle conversation holding the install's secrets
  * in a process is a cost worth ending early. Here the process dies with the
- * instance no matter what, and the instance is going to sleep at 30 minutes
+ * instance no matter what, and the instance is going to sleep at 15 minutes
  * anyway — so shutting the engine down sooner buys nothing and costs the next
  * turn a cold start. The two numbers are reconciled by each bounding its own
  * host, and only one of them applies to any given session.
  */
-const DEFAULT_HELD_SESSION_IDLE_MS = 30 * 60 * 1000;
+const DEFAULT_HELD_SESSION_IDLE_MS = 15 * 60 * 1000;
 
 /** Quote a value for an `.env` line. */
 function envLine(name: string, value: string): string {

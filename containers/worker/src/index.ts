@@ -4,7 +4,7 @@
  * A Durable Object owns one container instance and routes requests into it.
  * The two properties the design depends on:
  *
- *   • `sleepAfter = "30m"` — the container stays awake between turns, so the
+ *   • `sleepAfter = "15m"` — the container stays awake between turns, so the
  *     common multi-turn case (a reply a few minutes later) lands on the same
  *     live instance with its disk and processes intact.
  *   • Disk is ephemeral. When an instance sleeps, the next start is a fresh
@@ -23,8 +23,14 @@ import { Container, getContainer } from "@cloudflare/containers";
 
 export class CaddieRunner extends Container<Env> {
   defaultPort = 8080;
-  // Max 6h; 30m is the figure the executor design is written around.
-  sleepAfter = "30m";
+  // Max 6h. 15m is the figure the executor design is written around, and it is
+  // the dial that bounds cost and concurrency: an instance bills while awake
+  // and holds one of `max_instances` lanes, so a long window keeps finished
+  // conversations resident. It must stay >= the reply latency a multi-turn
+  // session actually has, or every turn pays a cold start and re-clone.
+  // `DEFAULT_HELD_SESSION_IDLE_MS` in harness/src/executor/runner.ts tracks
+  // this number deliberately — change both together.
+  sleepAfter = "15m";
   // Arbitrary outbound (git, GitHub, the model API) needs this explicitly.
   enableInternet = true;
   // A Worker secret does NOT reach the container on its own: the container has
