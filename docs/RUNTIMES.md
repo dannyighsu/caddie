@@ -233,3 +233,43 @@ Two consequences worth keeping:
   an immediate crash; a hosted one gets a real JSON-RPC `initialize` with the
   run's credential (`portal/lib/mcp-http-probe.ts`), because "a process stayed
   alive" said `ok` for a capability that could not connect.
+
+## A capability that fails to connect
+
+A capability is in one of three states for a run, and the agent has to be able
+to tell them apart:
+
+| State | How it arises | What the run is told |
+|---|---|---|
+| not configured | its credential is unset, so the resolver skips it (`capabilityVars()` in `portal/lib/harness.ts` leaves Linear unset without a token) | nothing — "it isn't set up" is the true answer |
+| mounted | the normal case | nothing |
+| **configured but failed** | the credential is there and the server doesn't connect: timeout, rejected token, endpoint down, process exit | a run-context line: ``Capability `linear` is configured but failed to connect: <reason>`` |
+
+Before MAT-169 the third state was silent: the tools were simply absent, an
+empty tool search read exactly like the first state, and the agent told people
+an integration wasn't set up when it had timed out.
+
+Where it is detected (`harness/src/capability/mcp-preflight.ts`):
+
+- **Hosted servers are probed by the launcher before the run starts** — the
+  same authenticated `initialize` as the portal's health check, 10s deadline,
+  all in parallel. A failure goes in the run context (or, on a resumed run,
+  which gets no run context, ahead of the message), and the server is **not
+  mounted**, so what the agent is told and what it has agree and the engine
+  doesn't spend its own 30s timeout on a server that just refused the same
+  handshake.
+- **Everything else comes from the engine's own report.** Neither engine says
+  anything before startup: the Claude Code CLI connects its servers once it has
+  the first message and reports each one's status in its `init` event (a status
+  word, not a reason), by which time the prompt carrying the run context is
+  already sent. The live session reads that event (`mcpFailuresOf` in
+  `claude-code-session.ts`); a failure is recorded on the turn's result and
+  told to the agent at the start of its next turn. Local servers aren't
+  preflighted because probing one means spawning it twice, and some are heavy
+  or stateful (`local-rag` loads a model and opens its DB, `browser` takes a
+  persistent profile). opencode's `run` reports no MCP status at all, and the
+  one-shot Claude Code path (`--output-format json`) emits no `init` event, so
+  on those paths only the preflight applies.
+
+Either way the failures come back on `AgentResult.capabilityFailures`, and the
+portal puts them on the run's Langfuse trace (`completeTrace`) with the reason.

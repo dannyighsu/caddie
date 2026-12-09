@@ -114,6 +114,21 @@ export interface AgentRuntimeOutput {
   error?: string;
   /** Token usage and cost metadata from the runtime, if available. */
   usage?: Record<string, unknown>;
+  /**
+   * MCP servers the engine itself reported it could not connect, by the name
+   * the harness mounted them under. Only a runtime that exposes its own connect
+   * status fills this — the Claude Code live session reads it from the CLI's
+   * `init` event — so absence means "not reported", not "all connected".
+   */
+  mcpFailures?: MCPServerFailure[];
+}
+
+/** One MCP server the engine was given but did not connect. */
+export interface MCPServerFailure {
+  /** The server's name in the mount config, which is the capability name. */
+  name: string;
+  /** The engine's own status word for it (`failed`, `needs-auth`, ...). */
+  status: string;
 }
 
 /**

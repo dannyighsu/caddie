@@ -24,6 +24,12 @@ import type {
 import { workspaceDir } from "../workspace.js";
 import { resolveCapabilities } from "../capability/mcp-resolver.js";
 import {
+  describeMountFailures,
+  fromRuntimeReport,
+  preflightHostedServers,
+  type CapabilityMountFailure,
+} from "../capability/mcp-preflight.js";
+import {
   loadPermissions,
   isAllowed,
   filterCapabilitiesByPolicy,
@@ -495,6 +501,13 @@ export interface PreparedRunOk {
   timeoutMs?: number;
   outputSchema?: Record<string, unknown>;
   mcpServers?: Record<string, MCPServerConfig>;
+  /**
+   * Configured capabilities whose server failed its preflight and was left
+   * unmounted. Already in `contextPreamble`; carried separately so a resumed
+   * run — which doesn't get the preamble — is still told, and so the caller
+   * can record them.
+   */
+  mountFailures: CapabilityMountFailure[];
   enableChrome: boolean;
   disableBuiltinTools: boolean;
   disallowedTools?: string[];
@@ -569,6 +582,14 @@ export interface SessionTurn {
    * reply is delivered twice and billed twice.
    */
   steered: boolean;
+}
+
+/** Log the failures the engine reported, so they're in the process log beside the preflight ones. */
+function logRuntimeFailures(failures: CapabilityMountFailure[]): void {
+  for (const f of failures) {
+    if (f.detectedBy !== "runtime") continue;
+    console.warn(`[Launcher] Capability "${f.name}" is configured but failed to connect: ${f.reason}`);
+  }
 }
 
 export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherConfig) {
@@ -1008,6 +1029,25 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       }
     }
 
+    // A capability that *is* configured but doesn't connect is the third
+    // state, and the one the agent can't see for itself: without this its
+    // tools are just absent, which reads exactly like "not set up" (MAT-169).
+    // Hosted servers are probed here, before the prompt exists, so the failure
+    // can be in the run context; a failed one isn't mounted, so what the agent
+    // is told matches what it has. Local servers are left to the engine's own
+    // report — see capability/mcp-preflight.ts for why.
+    const mountFailures = mcpServers ? await preflightHostedServers(mcpServers) : [];
+    for (const failure of mountFailures) {
+      delete mcpServers![failure.name];
+      console.warn(
+        `[Launcher] Capability "${failure.name}" is configured but failed to connect — not mounted: ${failure.reason}`
+      );
+    }
+    const mountedServers =
+      mcpServers && Object.keys(mcpServers).length > 0 ? mcpServers : undefined;
+    const mountNotice = describeMountFailures(mountFailures);
+    if (mountNotice) contextLines.push(mountNotice);
+
     const enableChrome = agent.enableChrome || (resolved?.flags.includes("chrome") ?? false);
 
     // 7. Build full prompt: system prompt + context preamble + user prompt
@@ -1033,7 +1073,8 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       maxTurns: agent.maxTurns ?? DEFAULT_MAX_TURNS,
       timeoutMs: agent.timeoutMs,
       outputSchema: agent.outputSchema,
-      mcpServers,
+      mcpServers: mountedServers,
+      mountFailures,
       enableChrome,
       disableBuiltinTools: !baseToolsAllowed,
       disallowedTools: resolved?.disallowedTools,
@@ -1054,11 +1095,24 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
   function composePrompt(
     prepared: PreparedRunOk,
     prompt: string,
-    opts: { continuing: boolean; currentTime?: string; turnContext?: string } = { continuing: false }
+    opts: {
+      continuing: boolean;
+      currentTime?: string;
+      turnContext?: string;
+      /**
+       * Capabilities that failed to connect and that this conversation hasn't
+       * been told about yet. A first turn already has them in its preamble;
+       * this is how a continuing turn — a resume in a new process, or the turn
+       * after the engine reported a failure of its own — hears about them.
+       */
+      mountFailures?: CapabilityMountFailure[];
+    } = { continuing: false }
   ): string {
     const timeHeader = opts.currentTime ? `[Current time: ${opts.currentTime}]\n\n` : "";
     const turnContext = opts.turnContext ? `${opts.turnContext}\n\n---\n\n` : "";
-    const userPrompt = `${turnContext}${timeHeader}${prompt}`;
+    const failures = opts.continuing ? describeMountFailures(opts.mountFailures ?? []) : "";
+    const notice = failures ? `${failures}\n\n---\n\n` : "";
+    const userPrompt = `${notice}${turnContext}${timeHeader}${prompt}`;
     return opts.continuing
       ? userPrompt
       : `${prepared.systemPrompt}\n\n---\n\n${prepared.contextPreamble}${userPrompt}`;
@@ -1082,6 +1136,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     const fullPrompt = composePrompt(prepared, input.prompt, {
       continuing: Boolean(input.sessionId),
       currentTime: input.context?.currentTime,
+      mountFailures: prepared.mountFailures,
     });
 
     // 8. Execute via runtime, snapshotting journaled files as they change so a
@@ -1111,6 +1166,11 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       }
     }
 
+    const capabilityFailures = [
+      ...prepared.mountFailures,
+      ...fromRuntimeReport(result.mcpFailures, prepared.mountFailures),
+    ];
+    logRuntimeFailures(capabilityFailures);
     return {
       success: !result.error,
       output: result.output,
@@ -1118,6 +1178,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       sessionId: result.sessionId,
       error: result.error,
       usage: result.usage,
+      ...(capabilityFailures.length ? { capabilityFailures } : {}),
     };
   }
 
@@ -1165,6 +1226,12 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
     // first turn is a continuation.
     let continuing = Boolean(input.sessionId);
 
+    // Every failure this conversation's process has had, and which of them the
+    // agent has been told about. Preflight failures are in the first turn's
+    // preamble; one the engine reports during a turn is told on the next.
+    const failures: CapabilityMountFailure[] = [...prepared.mountFailures];
+    const told = new Set(continuing ? [] : prepared.mountFailures.map((f) => f.name));
+
     // Journaling runs for the whole session, not per turn: a team member's
     // mid-session edit to config/ has to survive the agent overwriting the file
     // just as it does during a one-shot run.
@@ -1195,17 +1262,23 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
         return session.closed;
       },
       async send(prompt, sendOpts = {}) {
+        const untold = failures.filter((f) => !told.has(f.name));
         const fullPrompt = composePrompt(prepared, prompt, {
           continuing,
           currentTime: sendOpts.currentTime,
           turnContext: sendOpts.turnContext,
+          mountFailures: untold,
         });
         continuing = true;
+        for (const f of untold) told.add(f.name);
         // Read before the send, not after: once the message is in, the session
         // is busy either way and the distinction is gone.
         const steered = session.busy;
         try {
           const result = await session.send(fullPrompt);
+          const reported = fromRuntimeReport(result.mcpFailures, failures);
+          logRuntimeFailures(reported);
+          failures.push(...reported);
           return {
             steered,
             result: {
@@ -1215,6 +1288,7 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
               sessionId: result.sessionId,
               error: result.error,
               usage: result.usage,
+              ...(failures.length ? { capabilityFailures: [...failures] } : {}),
             },
           };
         } finally {

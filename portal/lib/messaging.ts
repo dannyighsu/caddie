@@ -783,9 +783,15 @@ export async function handleInboundMessage(
     // Reflect the run's actual outcome — an API-layer failure returns no
     // rawText and populates `error`, and must not be recorded as a success.
     // (The owner is alerted about API-layer failures via the launcher wrapper.)
+    // A configured capability that didn't connect goes on the trace by name and
+    // reason, so "why couldn't it read the ticket?" is answerable after the
+    // fact rather than only from the agent's own account (MAT-169).
     await completeTrace(traceId, {
       success: result.success,
       error: result.error,
+      ...(result.capabilityFailures?.length
+        ? { capabilityFailures: result.capabilityFailures }
+        : {}),
     });
 
     // Record the run's outcome in the ledger — an API-layer failure returns no

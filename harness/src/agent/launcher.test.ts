@@ -11,6 +11,7 @@ import {
   describeConfigDrift,
 } from "./config-journal.js";
 import { repoOwnedPaths } from "../executor/seeded-paths.js";
+import { preflightHostedServers } from "../capability/mcp-preflight.js";
 
 vi.mock("fs/promises");
 vi.mock("../capability/mcp-resolver.js", () => ({
@@ -21,6 +22,13 @@ vi.mock("../capability/mcp-resolver.js", () => ({
     warnings: [],
     skipped: [],
   }),
+}));
+// The preflight dials hosted servers for real; a test must never reach the
+// network. Every test gets "all connected" unless it says otherwise, and the
+// pure helpers stay real so the wording under test is the shipped wording.
+vi.mock("../capability/mcp-preflight.js", async (actual) => ({
+  ...((await actual()) as object),
+  preflightHostedServers: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("../policy/permissions.js", () => ({
   loadPermissions: vi.fn().mockResolvedValue({ team: {}, guest: {} }),
@@ -2109,3 +2117,190 @@ describe("executor placement", () => {
     err.mockRestore();
   });
 });
+
+// MAT-169. A capability is in one of three states for a run: not configured
+// (skipped by the resolver, nothing to say), configured and connected, or
+// configured and *failed*. Only the third is new here, and it has to reach the
+// agent — or it reads exactly like the first.
+describe("capabilities that fail to connect", () => {
+  const linearServer = {
+    transport: "http" as const,
+    url: "https://mcp.linear.app/mcp",
+    headers: { Authorization: "Bearer tok" },
+  };
+  const timedOut = {
+    name: "linear",
+    reason: "connection timed out after 10s (https://mcp.linear.app/mcp)",
+    detectedBy: "preflight" as const,
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockFs.readFile.mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("agent.json")) {
+        return JSON.stringify({ ...baseAgentConfig, capabilities: ["linear", "reply"] });
+      }
+      if (p.endsWith("PERSONA.md")) return "You are Bogtrotter.";
+      if (p.endsWith("SYSTEM.md")) return "How you work.";
+      throw new Error(`Unmocked readFile: ${path}`);
+    });
+    mockFs.mkdir.mockResolvedValue(undefined as any);
+    mockFs.lstat.mockRejectedValue(new Error("ENOENT"));
+    mockFs.symlink.mockResolvedValue(undefined);
+    mockFs.readdir.mockResolvedValue([] as any);
+    vi.mocked(resolveCapabilities).mockResolvedValue({
+      servers: {
+        linear: linearServer,
+        reply: { command: "node", args: ["reply-mcp.mjs"] },
+      },
+      flags: [],
+      disallowedTools: [],
+      warnings: [],
+      skipped: [],
+    } as any);
+  });
+
+  afterEach(() => {
+    vi.mocked(resolveCapabilities).mockResolvedValue({
+      servers: {},
+      flags: [],
+      disallowedTools: [],
+      warnings: [],
+      skipped: [],
+    } as any);
+    vi.mocked(preflightHostedServers).mockResolvedValue([]);
+  });
+
+  it("tells the agent in its run context, unmounts the server, and records the failure", async () => {
+    vi.mocked(preflightHostedServers).mockResolvedValueOnce([timedOut]);
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "move MAT-1 to done" });
+
+    const call = (runtime.execute as any).mock.calls[0][0];
+    // What the agent is told and what it has are the same thing: the failed
+    // server isn't handed to the engine to time out on a second time, and its
+    // tools aren't allowed by name either.
+    expect(Object.keys(call.mcpServers)).toEqual(["reply"]);
+    expect(call.prompt).toContain(
+      "Capability `linear` is configured but failed to connect: connection timed out after 10s"
+    );
+    // In the run context, ahead of the message it bears on.
+    expect(call.prompt.indexOf("failed to connect")).toBeLessThan(
+      call.prompt.indexOf("move MAT-1 to done")
+    );
+    // And on the result, for the caller to put on the trace.
+    expect(result.capabilityFailures).toEqual([timedOut]);
+  });
+
+  it("tells a resumed run too, which gets no run-context preamble", async () => {
+    vi.mocked(preflightHostedServers).mockResolvedValueOnce([timedOut]);
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    await launcher.launch({ identity: ID, prompt: "and now?", sessionId: "old" });
+
+    const call = (runtime.execute as any).mock.calls[0][0];
+    expect(call.prompt).not.toContain("You are Bogtrotter.");
+    expect(call.prompt).toContain("Capability `linear` is configured but failed to connect");
+  });
+
+  it("says nothing when everything configured connected", async () => {
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go" });
+
+    const call = (runtime.execute as any).mock.calls[0][0];
+    expect(Object.keys(call.mcpServers).sort()).toEqual(["linear", "reply"]);
+    expect(call.prompt).not.toContain("failed to connect");
+    expect(result.capabilityFailures).toBeUndefined();
+  });
+
+  it("doesn't report a capability that was never configured as failed", async () => {
+    // No token: the resolver skips linear, so it is never mounted or probed.
+    vi.mocked(resolveCapabilities).mockResolvedValueOnce({
+      servers: { reply: { command: "node", args: ["reply-mcp.mjs"] } },
+      flags: [],
+      disallowedTools: [],
+      warnings: [],
+      skipped: [{ name: "linear", missingVars: ["LINEAR_ACCESS_TOKEN"] }],
+    } as any);
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go" });
+
+    expect(vi.mocked(preflightHostedServers).mock.calls.at(-1)![0]).not.toHaveProperty("linear");
+    expect((runtime.execute as any).mock.calls[0][0].prompt).not.toContain("failed to connect");
+    expect(result.capabilityFailures).toBeUndefined();
+  });
+
+  it("records a failure the engine reports itself, for a server the preflight can't probe", async () => {
+    const runtime = mockRuntime({ mcpFailures: [{ name: "reply", status: "failed" }] });
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+
+    const result = await launcher.launch({ identity: ID, prompt: "go" });
+
+    expect(result.capabilityFailures).toEqual([
+      {
+        name: "reply",
+        reason: 'the agent runtime reported it as "failed" when it started',
+        detectedBy: "runtime",
+      },
+    ]);
+  });
+
+  it("in a live session, tells the next turn about a failure the engine reported, once", async () => {
+    const mock = mockSessionRuntime();
+    mock.session.send.mockImplementationOnce(async (prompt: string) => {
+      mock.sent.push(prompt);
+      return {
+        output: null,
+        sessionId: "sess-1",
+        rawText: "done",
+        mcpFailures: [{ name: "reply", status: "failed" }],
+      };
+    });
+    mock.session.send.mockImplementation(async (prompt: string) => {
+      mock.sent.push(prompt);
+      return { output: null, sessionId: "sess-1", rawText: "done" };
+    });
+    const launcher = createLauncher(mock.runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+    const session = await launcher.launchSession({ identity: ID });
+
+    const first = await session.send("ONE");
+    const second = await session.send("TWO");
+    const third = await session.send("THREE");
+
+    // The first turn's prompt was already sent when the engine reported it.
+    expect(mock.sent[0]).not.toContain("failed to connect");
+    expect(mock.sent[1]).toContain("Capability `reply` is configured but failed to connect");
+    expect(mock.sent[2]).not.toContain("failed to connect");
+    // Recorded on every turn's result from the moment it's known.
+    expect(first.result.capabilityFailures).toHaveLength(1);
+    expect(third.result.capabilityFailures).toHaveLength(1);
+    expect(second.result.capabilityFailures![0].name).toBe("reply");
+  });
+
+  it("in a live session, puts a preflight failure in the first turn's run context only", async () => {
+    vi.mocked(preflightHostedServers).mockResolvedValueOnce([timedOut]);
+    const mock = mockSessionRuntime();
+    mock.session.send.mockImplementation(async (prompt: string) => {
+      mock.sent.push(prompt);
+      return { output: null, sessionId: "sess-1", rawText: "done" };
+    });
+    const launcher = createLauncher(mock.runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+    const session = await launcher.launchSession({ identity: ID });
+
+    expect(Object.keys(mock.openSessionInput().mcpServers)).toEqual(["reply"]);
+    await session.send("ONE");
+    await session.send("TWO");
+
+    expect(mock.sent[0]).toContain("Capability `linear` is configured but failed to connect");
+    expect(mock.sent[1]).not.toContain("failed to connect");
+  });
+});
+

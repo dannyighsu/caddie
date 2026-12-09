@@ -403,9 +403,15 @@ async function runAgentJob(
     }
   }
 
+  // A configured capability that didn't connect goes on the trace by name and
+  // reason, so "why couldn't it read the ticket?" is answerable after the
+  // fact rather than only from the agent's own account (MAT-169).
   await completeTrace(traceId, {
     success: result.success,
     error: result.error,
+    ...(result.capabilityFailures?.length
+      ? { capabilityFailures: result.capabilityFailures }
+      : {}),
   });
 
   // Push failure to the job's channel only for scheduled runs; manual

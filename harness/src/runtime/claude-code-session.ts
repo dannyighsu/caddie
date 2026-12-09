@@ -22,6 +22,7 @@ import { spawn, type ChildProcess } from "child_process";
 import type {
   AgentRuntimeOutput,
   AgentRuntimeSession,
+  MCPServerFailure,
   SessionCloseOpts,
   SessionExitReason,
 } from "./types.js";
@@ -42,6 +43,33 @@ export function resultToOutput(parsed: Record<string, any>): AgentRuntimeOutput 
         }
       : undefined,
   };
+}
+
+/**
+ * The MCP servers an `init` event reports as not connected.
+ *
+ * The CLI connects its servers only once it has a message to work on, and
+ * says how that went in the `init` event it emits before the first model call:
+ * `mcp_servers: [{ name, status }]`, where `connected` is the good case and
+ * anything else that isn't still `pending` is a server the run will not have.
+ * The event carries a status word, not the reason — the CLI writes the reason
+ * to its own per-server log — which is why the harness probes hosted servers
+ * itself before launch (capability/mcp-preflight.ts) and this is the backstop
+ * for everything that probe doesn't cover.
+ */
+export function mcpFailuresOf(ev: Record<string, any>): MCPServerFailure[] | null {
+  if (ev.type !== "system" || ev.subtype !== "init" || !Array.isArray(ev.mcp_servers)) {
+    return null;
+  }
+  return ev.mcp_servers
+    .filter(
+      (s: any) =>
+        typeof s?.name === "string" &&
+        typeof s?.status === "string" &&
+        s.status !== "connected" &&
+        s.status !== "pending"
+    )
+    .map((s: any) => ({ name: s.name, status: s.status }));
 }
 
 export interface StreamSessionOptions {
@@ -82,6 +110,8 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
   private exitReason: SessionExitReason = "died";
   private readyPromise: Promise<void>;
   private sid = "";
+  /** What the latest `init` event said about MCP servers; null until one arrives. */
+  private mcpFailures: MCPServerFailure[] | null = null;
   private readonly opts: StreamSessionOptions;
 
   constructor(opts: StreamSessionOptions) {
@@ -264,6 +294,16 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
       this.sid = ev.session_id;
       this.onReady();
     }
+    const failures = mcpFailuresOf(ev);
+    if (failures) {
+      this.mcpFailures = failures;
+      if (failures.length > 0) {
+        console.warn(
+          `[ClaudeCodeSession] MCP servers not connected: ` +
+            failures.map((f) => `${f.name} (${f.status})`).join(", ")
+        );
+      }
+    }
     if (ev.type !== "result") return;
 
     const turn = this.pending;
@@ -275,7 +315,11 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
       // The engine reports its own id on every event; prefer it over the one
       // we recorded at init, which is the same value but could be empty if the
       // init event was missed.
-      turn.resolve({ ...out, sessionId: out.sessionId || this.sid });
+      turn.resolve({
+        ...out,
+        sessionId: out.sessionId || this.sid,
+        ...(this.mcpFailures?.length ? { mcpFailures: this.mcpFailures } : {}),
+      });
     }
     // Idle again: start counting down to shutdown.
     this.armIdleTimer();
