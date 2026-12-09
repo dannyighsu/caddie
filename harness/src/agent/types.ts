@@ -10,6 +10,7 @@
 import type { TriggerContext } from "../trigger/types.js";
 import type { RuntimeConfig } from "../runtime/types.js";
 import type { ExecutorClass } from "../executor/types.js";
+import type { CapabilityMountFailure } from "../capability/mcp-preflight.js";
 
 /**
  * Trust tier for an agent run. The permission policy (harness/permissions.json)
@@ -380,6 +381,14 @@ export interface AgentResult {
   error?: string;
   /** Token usage and cost metadata, if available. */
   usage?: Record<string, unknown>;
+  /**
+   * Capabilities that were configured for this run but did not connect — the
+   * third state, distinct from one that is unmounted because it was never set
+   * up (MAT-169). Absent when everything configured connected, or nothing was
+   * reported. The caller records it on the run's trace so a later reader can
+   * see what the agent was missing; the agent itself is told in its prompt.
+   */
+  capabilityFailures?: CapabilityMountFailure[];
   /**
    * Which executor class actually ran it. Set by the dispatcher, so the caller
    * can record where a conversation lives (stickiness) and a reader of the run

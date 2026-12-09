@@ -10,6 +10,9 @@
  *   FAKE_NO_INIT      — never emit an init event (session never becomes ready)
  *   FAKE_DIE_AFTER_MS — exit(1) after this long, mid-turn
  *   FAKE_SESSION_ID   — the session id to report (default "fake-session")
+ *   FAKE_MCP_SERVERS  — JSON for the init event's `mcp_servers`, e.g.
+ *                       `[{"name":"linear","status":"failed"}]`, the way the
+ *                       real CLI reports each server's connect status
  *   FAKE_HANG         — a turn never finishes, and stdin closing doesn't end
  *                       the process either: the way a long real turn behaves
  *                       when its host goes away mid-work
@@ -33,7 +36,14 @@ process.on("SIGTERM", () => {
 });
 
 if (!process.env.FAKE_NO_INIT) {
-  say({ type: "system", subtype: "init", session_id: SID });
+  say({
+    type: "system",
+    subtype: "init",
+    session_id: SID,
+    ...(process.env.FAKE_MCP_SERVERS
+      ? { mcp_servers: JSON.parse(process.env.FAKE_MCP_SERVERS) }
+      : {}),
+  });
 }
 if (process.env.FAKE_DIE_AFTER_MS) {
   setTimeout(() => {

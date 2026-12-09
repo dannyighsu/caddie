@@ -267,4 +267,39 @@ describe("ClaudeCodeRuntime.openSession", () => {
       expect(args[args.indexOf("--resume") + 1]).toBe("abc");
     });
   });
+
+  // MAT-169: a configured server that didn't connect has to come back on the
+  // result, or nothing downstream can tell it apart from one never configured.
+  it("reports the MCP servers the engine says did not connect", async () => {
+    const { session, cleanup } = await openFake({
+      FAKE_MCP_SERVERS: JSON.stringify([
+        { name: "reply", status: "connected" },
+        { name: "linear", status: "failed" },
+        { name: "notion", status: "needs-auth" },
+        { name: "slow", status: "pending" },
+      ]),
+    });
+    try {
+      const out = await session.send("hello");
+      expect(out.mcpFailures).toEqual([
+        { name: "linear", status: "failed" },
+        { name: "notion", status: "needs-auth" },
+      ]);
+    } finally {
+      await session.close();
+      cleanup();
+    }
+  });
+
+  it("reports no MCP failures when every server connected", async () => {
+    const { session, cleanup } = await openFake({
+      FAKE_MCP_SERVERS: JSON.stringify([{ name: "reply", status: "connected" }]),
+    });
+    try {
+      expect((await session.send("hello")).mcpFailures).toBeUndefined();
+    } finally {
+      await session.close();
+      cleanup();
+    }
+  });
 });
