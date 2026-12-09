@@ -9,17 +9,19 @@
  * and channel-specific metadata.
  */
 
-import { getLauncher, profileExecutor } from "./harness";
-import type { AgentResult, ExecutorClass } from "@caddie/harness";
+import { getLauncher, profileExecutor, workspace } from "./harness";
+import { hasTranscript, type AgentResult, type ExecutorClass } from "@caddie/harness";
 import {
   createConversation,
   getConversationByExternalId,
   appendMessages,
   updateConversationExecutor,
   updateConversationBranch,
+  updateSessionId,
   type Message,
 } from "./db";
 import { branchForTurn, branchAfterRun } from "./session-branch";
+import { resumptionFor, sessionKeyForRecord } from "./session-resume";
 import { currentTimePST } from "./helpers";
 import { assembleInboundPrompt, promptAttachments, type Attachment } from "./inbound-prompt";
 import {
@@ -353,10 +355,11 @@ export async function handleInboundMessage(
       );
     }
 
-    // Build prompt with conversation history for continuity. Each run is a
-    // fresh session — no --resume — so prior messages are prepended, tagged with
-    // each turn's sender so mixed authenticated/guest threads stay attributable.
-    // See ./inbound-prompt (shared with the eval runner).
+    // The prompt for an engine that knows nothing about this thread: prior
+    // messages prepended, tagged with each turn's sender so mixed
+    // authenticated/guest threads stay attributable. What a cold session gets
+    // — a first turn, or one that couldn't resume. See ./inbound-prompt
+    // (shared with the eval runner).
     const fullPrompt = assembleInboundPrompt({
       messages: conversation.messages,
       text,
@@ -369,8 +372,10 @@ export async function handleInboundMessage(
 
     // The same message for an engine that already holds this conversation: no
     // history, because re-rendering it would replay the thread into a process
-    // that lived through it. Used by a live session's later turns, and sent
-    // with a cloud run as what to inject if it finds the lane mid-turn.
+    // that lived through it. Used by a live session's later turns, by a
+    // one-shot run that is resuming this conversation's session (see
+    // ./session-resume), and sent with a cloud run as what to inject if it
+    // finds the lane mid-turn.
     const continuingPrompt = assembleInboundPrompt({
       messages: [],
       text,
@@ -431,6 +436,49 @@ export async function handleInboundMessage(
     }
 
     const launcher = getLauncher();
+
+    // What must match for this message to be let into a session this
+    // conversation already has — whether that session is still live or only
+    // survives as a transcript. See SessionKey, which explains why continuing
+    // one across a trust boundary is not an option.
+    const sessionKey: SessionKey = {
+      trustTier,
+      profile,
+      deliveryMode,
+      executor: pinnedExecutor,
+    };
+
+    // Does this turn continue the session the conversation's last run left
+    // behind? One answer, and it decides both the session id this launches
+    // with and which of the two prompts goes with it — deciding those apart is
+    // how a resumed run ends up replaying history the engine already holds, or
+    // a cold run ends up with no history at all. See ./session-resume.
+    //
+    // The live-session path below does not use this: ./live-sessions keeps its
+    // own in-process resume, for a process that may not have exited at all.
+    const resumption = await resumptionFor({
+      conversation,
+      key: sessionKey,
+      prompts: { full: fullPrompt, continuing: continuingPrompt },
+      // The orchestrator's own copy, which is the one the dispatcher will read
+      // when it exports the transcript for the container.
+      hasTranscript: (sessionId) => hasTranscript(sessionId, { workspace }),
+    });
+    if (resumption.refusal) {
+      // Said out loud with the reason, the way ./live-sessions logs the same
+      // refusal: the turn runs either way, so a silent downgrade would show up
+      // only as an agent that had forgotten the thread.
+      console.log(
+        `[Messaging] ${traceName}: not resuming session ${conversation.session_id} — ` +
+          `${resumption.refusal}`
+      );
+    } else if (resumption.sessionId) {
+      console.log(
+        `[Messaging] ${traceName}: resuming session ${resumption.sessionId} — ` +
+          `sending this message only, not the rendered thread`
+      );
+    }
+
     const launchInput = {
       profile,
       executor: pinnedExecutor,
@@ -446,7 +494,13 @@ export async function handleInboundMessage(
       // conversation that isn't a coding session.
       branch: branchForTurn(conversation),
       identity: toRunIdentity(identity),
-      prompt: fullPrompt,
+      // Both from the one resumption above, never picked separately.
+      prompt: resumption.prompt,
+      // The session this turn continues, or undefined for a fresh one. The
+      // dispatcher carries the transcript out to the container from here; on
+      // this machine `--resume` simply reads it. Undefined on a first turn,
+      // and whenever the key or the transcript said no.
+      sessionId: resumption.sessionId,
       // What to inject if this message turns out to land on a lane that is
       // already running a turn: the new message and its envelope, without the
       // rendered history `fullPrompt` carries for a cold run. The engine in
@@ -480,17 +534,12 @@ export async function handleInboundMessage(
           : {}),
       },
     };
-    // Route into the conversation's live session. What must match for a message
-    // to be let into an existing session is the trust tier, the profile and the
-    // delivery mode — see SessionKey, which explains why injecting across a
-    // trust boundary is not an option.
-    const sessionKey: SessionKey = {
-      trustTier,
-      profile,
-      deliveryMode,
-      executor: pinnedExecutor,
-    };
-    const { prompt: _p, ...sessionLaunchInput } = launchInput;
+    // Route into the conversation's live session. Both the prompt and the
+    // session id are stripped: a live session is sent its prompt per turn, and
+    // which session it continues is ./live-sessions' own decision, made from
+    // the process it may still be holding rather than from the record a
+    // one-shot `--resume` reads.
+    const { prompt: _p, sessionId: _s, ...sessionLaunchInput } = launchInput;
     const { session, opened, resumed } = await getOrOpenSession({
       externalId,
       key: sessionKey,
@@ -644,6 +693,30 @@ export async function handleInboundMessage(
           usage: mergeUsage(result.usage, nudged.usage),
         };
       }
+    }
+
+    // The session this turn leaves behind, so the next one can continue it
+    // instead of re-deriving the thread from a render of it. Stored with the
+    // key it ran under — see ./session-resume for why that key is not simply
+    // the one we launched with.
+    //
+    // After the reply nudge above, not alongside the executor and branch
+    // writes: a nudge is a second `--resume` into the same conversation and
+    // `result` is reassigned from its outcome, so recording the id earlier
+    // would pin the next turn to the session this turn stopped using.
+    //
+    // Guarded on the session id rather than on `result.success`, and the
+    // distinction matters: an id is only populated once an engine actually
+    // ran, so a dispatch that was refused or never reached a container stores
+    // nothing, while a turn that *ran* and failed stores the session it failed
+    // in. That turn's history is real, and the next turn — often someone
+    // saying "that didn't work" — is exactly the one that needs it.
+    if (result.sessionId) {
+      await updateSessionId(
+        conversation.id,
+        result.sessionId,
+        sessionKeyForRecord(sessionKey, result)
+      );
     }
 
     const rawText = result.rawText;

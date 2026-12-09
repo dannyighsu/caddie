@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { resolve } from "path";
 import {
   exportSession,
+  hasTranscript,
   projectDirFor,
   restoreSession,
   transcriptPath,
@@ -64,6 +65,50 @@ describe("exportSession", () => {
     await mkdir(projectDirFor(workspace, home), { recursive: true });
     await writeFile(transcriptPath("blank", { workspace, home }), "\n");
     expect(await exportSession("blank", { workspace, home })).toBeNull();
+  });
+});
+
+describe("hasTranscript", () => {
+  // The portal asks this *before* a run is dispatched, because it decides the
+  // prompt too: a turn told to resume is sent only the new message, so a
+  // transcript that turns out not to be here would leave the agent with
+  // neither the history nor the session. It therefore has to agree with
+  // `exportSession` in every case, including the odd ones below.
+
+  it("is true when the transcript is on this machine", async () => {
+    const workspace = "/workspace";
+    await mkdir(projectDirFor(workspace, home), { recursive: true });
+    await writeFile(transcriptPath("sess-1", { workspace, home }), jsonl);
+
+    expect(await hasTranscript("sess-1", { workspace, home })).toBe(true);
+  });
+
+  it("is false when there is none", async () => {
+    expect(await hasTranscript("missing", { workspace: "/workspace", home })).toBe(false);
+  });
+
+  it("is false for a transcript under a different workspace", async () => {
+    // The project directory is a function of the working directory, so a
+    // session exported from the container is not findable under the
+    // orchestrator's workspace until it has been restored there.
+    await mkdir(projectDirFor("/workspace", home), { recursive: true });
+    await writeFile(transcriptPath("sess-1", { workspace: "/workspace", home }), jsonl);
+
+    expect(await hasTranscript("sess-1", { workspace: "/root/.caddie", home })).toBe(false);
+  });
+
+  it("agrees with exportSession on an empty file", async () => {
+    // Not a resumable conversation, and the two must not disagree about that.
+    const workspace = "/workspace";
+    await mkdir(projectDirFor(workspace, home), { recursive: true });
+    await writeFile(transcriptPath("blank", { workspace, home }), "\n");
+
+    expect(await hasTranscript("blank", { workspace, home })).toBe(false);
+    expect(await exportSession("blank", { workspace, home })).toBeNull();
+  });
+
+  it("is false for an empty session id", async () => {
+    expect(await hasTranscript("", { workspace: "/workspace", home })).toBe(false);
   });
 });
 
