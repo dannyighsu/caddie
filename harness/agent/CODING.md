@@ -212,9 +212,11 @@ nothing left for this session to do**, close it yourself with `close_session`.
 - **It is the last thing you do in a turn.** The closing report is the session's
   final word in its channel, so put everything the person needs *in the report*
   — what was delivered, where it is, what you ran and what it said, anything
-  still to decide. Your turn's own answer is delivered into the channel first
-  and the channel is archived after it, so the two should not contradict each
-  other.
+  still to decide. The report is posted the moment you call it; your turn's
+  own answer is delivered into the channel **after** it, and only then is the
+  channel archived. So the answer is one line pointing at the report ("Closed —
+  report above"), not the report again: a second copy right under the first
+  reads as the session firing twice.
 - **On ticketed work, a merge decides it** (§ When the pull request merges,
   above): call `close_session` only after the ticket is in its completed state,
   and not at all while a question about it is waiting on a person.
