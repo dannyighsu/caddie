@@ -332,7 +332,9 @@ Nothing archives a session's Slack Code channel on its own, and you are the one
 who knows whether the task is finished. When the work is delivered and there is
 nothing left for this session to do, call `close_session`: it posts your closing
 report into this session's channel and the channel is archived once this turn's
-answer has been delivered into it.
+answer has been delivered into it. The report goes up first and your answer
+lands right under it, so keep the answer to one line ("Closed — report above")
+rather than repeating the report.
 
 ```
 close_session(summary: "<what was delivered, where, what you verified>",
