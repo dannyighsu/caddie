@@ -59,14 +59,124 @@ for a database.
 | `services.minio` | S3-compatible. The listed buckets are created. Port 9000. |
 | `env` | Written to `/var/lib/dev-env/env.sh`. `BASH_ENV` and `/etc/profile.d` source it into every shell, so the agent's Bash tool calls see it without being told to. |
 | `setup` | Run in order from the repo root, or from `cwd` inside it, with `env` applied. They run once per container: `up` skips them when they have already run for this manifest, and `dev-env setup` runs them again. |
+| `setup[].cache` | Optional. Lets a kept snapshot stand in for the step: see [Kept snapshots](#kept-snapshots). |
 
 The parser is strict on purpose. An unknown key, an unknown service or a `cwd`
 outside the repo is refused, because each of those is something somebody
 expected to work.
 
+`up` and `setup` print how long each service and step took, ending in a
+summary, so where a cold start spends its time is in the output rather than a
+guess:
+
+```
+[dev-env] setup timings:
+[dev-env]      27.4s  Install
+[dev-env]      21.3s  Build the library apps
+[dev-env]       5.9s  Install the headless browser
+[dev-env]     171.4s  Build the test database
+[dev-env] ready in 230.5s.
+```
+
 **Set the repo's "require" variables in `env`.** A suite gated on a service
 should fail when the service is missing, not skip. That makes a broken dev
 environment loud instead of a quietly smaller test run.
+
+## Kept snapshots
+
+A container's disk dies with it, so every cold container would rebuild its test
+database from migrations and seeds. For matilda that is about three minutes of
+a four-minute `up`. But that database is a function of the repo's code and the
+service builds, so once one container has built it the others can restore it.
+This is the design matilda's CI already uses on its self-hosted runner (its
+`verify.yml`, "Restore the test database"), with the snapshot kept in R2
+instead of on a runner's disk.
+
+A setup step opts in with `cache`:
+
+```json
+{
+  "name": "Build the test database",
+  "cwd": "app",
+  "run": "pnpm db:test fresh",
+  "cache": {
+    "key": ["app", "packages", "pnpm-lock.yaml", ":(exclude,glob)**/*.test.ts"],
+    "postgres": ["app_test"],
+    "minio": ["app-test"]
+  }
+}
+```
+
+| Field | Means |
+|---|---|
+| `key` | **Required.** Git pathspecs for everything whose contents decide what the step produces: migrations, seeds, the code the seed runs, the lockfile. Exclusions are pathspec magic, as in the example. |
+| `postgres` | Databases the step fills. Dumped with `pg_dump -Fc -Z1` and restored with `pg_restore --clean --if-exists --create`. |
+| `minio` | Buckets the step fills, from `services.minio.buckets`. Mirrored out and back with `mc mirror`. The bucket is emptied before a restore. |
+
+**The key** is a hash of the step's command and `cwd`, the service builds the
+state came from (the Postgres image pin, `pg_dump --version`, `minio
+--version`), and `git ls-files -s` of the `key` pathspecs, which is the
+committed blob of every file they cover. It changes when any of those does.
+That is CI's key, with the step command added and the image's own builds in
+place of `docker inspect`. matilda's `docs/CI.md`, "State outlives a job",
+explains what such a key has to cover.
+
+**When a step has a `cache`:**
+
+1. **Hit:** the snapshot is downloaded and restored, and the step does not
+   run.
+2. **Miss:** the step runs, and its state is dumped and uploaded straight
+   away, before any test writes to it.
+3. **Cache unreachable, or a restore that fails:** the step runs as if it had
+   no `cache`, and nothing is uploaded. A cache problem costs time, never the
+   run. A failed restore leaves the database half-restored, so a cached step
+   must build from any starting state. `fresh` can; `migrate` can't.
+4. **Uncommitted changes under the `key` paths:** no key, no cache. The key
+   names committed blobs and the step runs against the working tree, so
+   keeping that state would give the next container a database built from
+   someone's unfinished migration. Commit first, or accept the full build.
+
+`dev-env up --no-cache` and `dev-env setup --no-cache` skip snapshots
+altogether. Use them when you suspect a snapshot itself.
+
+Restores run serially, unlike CI's `-j 4`. ParadeDB's index builds write
+`paradedb._typmod_cache`, and in a parallel restore that write can land
+before the table's own rows are copied in. The copy then fails on a
+duplicate key, roughly one restore in six when this was measured. Serial
+costs about three seconds.
+
+### Where snapshots live
+
+In the R2 bucket `caddie-dev-env-cache`, behind the runner Worker. The
+container holds no credential for it. `containers/Dockerfile` sets
+`DEV_ENV_CACHE_URL=http://dev-env-cache.internal`. That name doesn't resolve
+anywhere: the Worker intercepts plain-HTTP requests to it (`outboundByHost`
+in `containers/worker/src/index.ts`) and answers them from its
+`DEV_ENV_CACHE` binding.
+
+| Request | Answer |
+|---|---|
+| `GET /snapshots/<key>` | the snapshot (a zstd tar: `postgres/<db>.dump`, `minio/<bucket>/…`), or 404 |
+| `HEAD /snapshots/<key>` | 200 or 404 |
+| `PUT /snapshots/<key>` | 201 kept; 409 if the key already has a snapshot; 413 over 1 GiB |
+
+Writes are write-once. The key names what produced the state, so a second
+snapshot for the same key would be the same state. Every container of an
+install shares the bucket, which carries the same trust as the install's
+workspace. What it holds is test state built from repo code, never a secret.
+
+Setting it up is once per install, before deploying the Worker
+(`containers/README.md`):
+
+```bash
+pnpm dlx wrangler r2 bucket create caddie-dev-env-cache
+pnpm dlx wrangler r2 bucket lifecycle add caddie-dev-env-cache expire-snapshots snapshots/ --expire-days 14
+```
+
+Each change under a repo's keyed paths writes a new snapshot, and the
+lifecycle rule clears out the old ones. An install without the binding gets a
+503 from the cache, which `dev-env` reports as "cache unavailable" before
+building as it always has.
 
 ## When the Postgres pin moves
 
@@ -95,7 +205,8 @@ testing against the old build.
   tests and local services, not a staging deploy.
 - **Survive a sleep.** Services, data and the setup stamp live on the
   container's disk and die with it, like the checkout. The agent re-clones and
-  runs `up` again, which is why setup has to be repeatable.
+  runs `up` again, which is why setup has to be repeatable. A step with a
+  `cache` restores its kept snapshot then; every other step runs again.
 
 On the `persistent` executor none of this applies. The orchestrator has Docker,
 and a repo's own `make db` works there.
