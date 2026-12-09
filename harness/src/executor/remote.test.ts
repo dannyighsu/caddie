@@ -8,6 +8,7 @@ import {
   createRemoteDispatcher,
   describeExecutorRefusal,
   isContainerWarmupRefusal,
+  LOST_RUN_PROMPT_PREFIX,
 } from "./remote.js";
 import { createRunner as makeRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
@@ -1642,5 +1643,407 @@ describe("proxying MCP servers over the same poll", () => {
       { action: "reply", message: "working on it", replyTarget: { channel: "C1" } },
     ]);
     expect(svc.returned.map((r) => r.callId)).toEqual(["call-1", "call-2"]);
+  });
+});
+
+/**
+ * MAT-181. A container instance can go away mid-run — a deploy replacing it, or
+ * the platform reclaiming one; nothing pins an instance. The replacement
+ * answers the next poll with a 404 because the runner's run table is in memory,
+ * and until this ticket that ended the turn: no reply, no transcript, no run
+ * record. Everything here is about the turn surviving that.
+ */
+describe("a run the executor loses mid-poll", () => {
+  const CONTROL_URL = "http://control.test/api/control";
+
+  /** A snapshot of a turn in flight, as `?partial=1` hands it over. */
+  const partialTranscript = {
+    sessionId: "sess-partial",
+    jsonl: [
+      JSON.stringify({
+        type: "assistant",
+        cwd: "/workspace",
+        message: { role: "assistant", content: [{ type: "text", text: "Pushed the fix to the branch." }] },
+      }),
+    ].join("\n"),
+  };
+
+  /**
+   * An executor that loses every run it accepts, for `losses` dispatches, and
+   * then behaves. Also serves `/lane/stop-reason` and the local control API, so
+   * the stop reason in the log and the notices into the conversation can both
+   * be asserted.
+   */
+  function losingService(opts: {
+    losses: number;
+    stopReason?: string;
+    snapshot?: boolean;
+  }) {
+    const sent: RunRequest[] = [];
+    const notices: Record<string, unknown>[] = [];
+    const polls: string[] = [];
+    let dispatches = 0;
+    /** Dispatches whose snapshot has already been handed over. */
+    const snapshotted = new Set<number>();
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target === CONTROL_URL) {
+        notices.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      const path = target.replace("https://runner.test", "");
+      if (path === "/lane/stop-reason") {
+        return new Response(
+          JSON.stringify(
+            opts.stopReason ? { reason: opts.stopReason, at: 1765000000000 } : {}
+          ),
+          { status: 200 }
+        );
+      }
+      if (path === "/run" && init?.method === "POST") {
+        sent.push(JSON.parse(String(init.body)) as RunRequest);
+        return new Response(JSON.stringify({ runId: `run-${++dispatches}` }), { status: 200 });
+      }
+      if (path.startsWith("/run/")) {
+        polls.push(path);
+        const lost = dispatches <= opts.losses;
+        // A snapshot first, once, so the loss has something to leave behind —
+        // which is the whole point of asking for one mid-run.
+        if (lost && opts.snapshot && path.includes("partial=1") && !snapshotted.has(dispatches)) {
+          snapshotted.add(dispatches);
+          return new Response(
+            JSON.stringify({ status: "running", transcript: partialTranscript }),
+            { status: 200 }
+          );
+        }
+        if (lost) return new Response(JSON.stringify({ error: "unknown run" }), { status: 404 });
+        return new Response(JSON.stringify({ status: "done", result: okResult }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+    return { fetchImpl, sent, notices, polls, dispatches: () => dispatches };
+  }
+
+  /**
+   * The dispatcher with its clock replaced, as the warm-up suite does: `sleep`
+   * returns immediately so a run ceiling costs the suite nothing. `now` drives
+   * the snapshot schedule, which is why it is advanced rather than slept.
+   */
+  function losingDispatcher(fetchImpl: typeof fetch, extra: Record<string, unknown> = {}) {
+    const dispatched: string[] = [];
+    const dispatch = createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
+      workspace: ORCHESTRATOR,
+      home,
+      controlUrl: CONTROL_URL,
+      pollIntervalMs: 0,
+      // Every poll asks for a snapshot, so one test second stands in for the
+      // real minute between them.
+      partialSnapshotIntervalMs: 0,
+      onDispatched: (lane) => dispatched.push(lane),
+      fetchImpl,
+      sleep: async () => {},
+      ...extra,
+    });
+    return { dispatch, dispatched };
+  }
+
+  /** A run with a conversation, so the broker has somewhere to post a notice. */
+  const replying: AgentInput = {
+    ...input,
+    additionalEnv: {
+      CADDIE_REPLY_TARGET: JSON.stringify({ channel: "C123", ts: "1733.0001" }),
+    },
+  };
+
+  it("dispatches the same turn again and returns the retry's result", async () => {
+    const svc = losingService({ losses: 1 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(true);
+    expect(result.rawText).toBe("done");
+    expect(svc.dispatches()).toBe(2);
+  });
+
+  it("tells the retried run its predecessor was lost, before the prompt", async () => {
+    const svc = losingService({ losses: 1 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(replying);
+
+    // The first attempt is the turn as written; only the retry is warned, and
+    // the warning comes first so it is read before the task.
+    expect(svc.sent[0].input.prompt).toBe("fix the bug");
+    expect(svc.sent[1].input.prompt).toContain(LOST_RUN_PROMPT_PREFIX);
+    expect(svc.sent[1].input.prompt).toContain("fix the bug");
+    expect(svc.sent[1].input.prompt.indexOf(LOST_RUN_PROMPT_PREFIX)).toBeLessThan(
+      svc.sent[1].input.prompt.indexOf("fix the bug")
+    );
+    // The lost attempt may already have pushed or opened a PR, so that is what
+    // the retry is pointed at first.
+    expect(svc.sent[1].input.prompt).toMatch(/branch/i);
+    expect(svc.sent[1].input.prompt).toMatch(/pull request/i);
+  });
+
+  it("retries exactly once, then fails as it did before", async () => {
+    const svc = losingService({ losses: 99 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(false);
+    expect(svc.dispatches()).toBe(2);
+    expect(result.error).toContain("lost run");
+    expect(result.error).toContain("re-dispatched attempt was lost too");
+  });
+
+  it("tells the conversation once that its turn is being started again", async () => {
+    const svc = losingService({ losses: 99 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(replying);
+
+    // One notice for one retry: the second loss is reported as the failure, not
+    // as another promise to try again.
+    const lost = svc.notices.filter((n) => String(n.message).includes("went away"));
+    expect(lost).toHaveLength(1);
+    expect(lost[0].action).toBe("reply");
+  });
+
+  it("says nothing to a run with no conversation to say it to", async () => {
+    const svc = losingService({ losses: 1 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(input);
+
+    expect(svc.notices).toHaveLength(0);
+  });
+
+  it("claims the lane once, however many times the turn is dispatched", async () => {
+    // A re-dispatch is the same turn claiming the same lane. Firing the hook
+    // twice would tell the lane gate a second message had arrived — MAT-177 in
+    // reverse.
+    const svc = losingService({ losses: 1 });
+    const { dispatch, dispatched } = losingDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(replying);
+
+    expect(dispatched).toEqual(["default"]);
+  });
+
+  it("logs the container stop reason the platform recorded", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const svc = losingService({ losses: 1, stopReason: "exit code 137" });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(replying);
+
+    const logged = warn.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(logged).toContain("Container stop reason: exit code 137");
+  });
+
+  it("says the platform recorded nothing rather than inventing a cause", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const svc = losingService({ losses: 1 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(replying);
+
+    const logged = warn.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(logged).toContain("not recorded by the platform");
+  });
+
+  it("keeps the partial transcript of a lost turn, and its last words", async () => {
+    const svc = losingService({ losses: 99, snapshot: true, stopReason: "deployment" });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    // Asked for, and only sometimes: a transcript on every five-second poll
+    // would be the whole conversation twelve times a minute.
+    expect(svc.polls.some((p) => p.includes("partial=1"))).toBe(true);
+
+    // On disk where every reader of transcripts looks, so the run is
+    // recoverable at all — this is what was unrecoverable in the incident.
+    const landed = await readFile(
+      transcriptPath("sess-partial", { workspace: ORCHESTRATOR, home }),
+      "utf-8"
+    );
+    expect(landed).toContain("Pushed the fix to the branch.");
+    expect(result.error).toContain("partial transcript of the turn is at");
+
+    // And delivered, framed as partial: the complaint in the ticket is that the
+    // person got no reply at all.
+    expect(result.rawText).toContain("Pushed the fix to the branch.");
+    expect(result.rawText).toContain("went away before it finished");
+    expect(result.sessionId).toBe("sess-partial");
+  });
+
+  it("does not ask for a snapshot on every poll", async () => {
+    // The gate is the point: a transcript is the whole conversation, and the
+    // poll runs every five seconds. Asking each time would move the same
+    // megabytes twelve times a minute for a record that is only ever read when
+    // a run dies.
+    const svc = losingService({ losses: 0 });
+    const polls: string[] = [];
+    const slow = (async (url: string | URL, init?: RequestInit) => {
+      const path = String(url).replace("https://runner.test", "");
+      if (path.startsWith("/run/") && init?.method !== "POST") {
+        polls.push(path);
+        // Finish only after several polls, so there are polls to be silent on.
+        if (polls.length < 4) {
+          return new Response(JSON.stringify({ status: "running" }), { status: 200 });
+        }
+      }
+      return svc.fetchImpl(url as string, init);
+    }) as unknown as typeof fetch;
+
+    const { dispatch } = losingDispatcher(slow, { partialSnapshotIntervalMs: 60_000 });
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(true);
+    expect(polls.length).toBeGreaterThan(3);
+    expect(polls.every((p) => !p.includes("partial=1"))).toBe(true);
+  });
+
+  it("fails without a partial answer when there was nothing to snapshot", async () => {
+    const svc = losingService({ losses: 99 });
+    const { dispatch } = losingDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.rawText).toBe("");
+    expect(result.error).toContain("No transcript of the turn survived");
+  });
+
+  it("keeps the partial record when the executor stops answering altogether", async () => {
+    // The other abnormal end: polls that neither finish nor 404. Not
+    // re-dispatched — a turn that burned the ceiling would burn it again — but
+    // the partial record is worth the same here.
+    const svc = losingService({ losses: 0 });
+    let polls = 0;
+    const stalling = (async (url: string | URL, init?: RequestInit) => {
+      const path = String(url).replace("https://runner.test", "");
+      if (path.startsWith("/run/") && init?.method !== "POST") {
+        polls++;
+        if (path.includes("partial=1")) {
+          return new Response(
+            JSON.stringify({ status: "running", transcript: partialTranscript }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ status: "running" }), { status: 200 });
+      }
+      return svc.fetchImpl(url as string, init);
+    }) as unknown as typeof fetch;
+
+    const { dispatch } = losingDispatcher(stalling, { runCeilingMs: 5 });
+    const result = await dispatch.launch(replying);
+
+    expect(polls).toBeGreaterThan(0);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("did not finish within");
+    expect(result.rawText).toContain("Pushed the fix to the branch.");
+    expect(result.sessionId).toBe("sess-partial");
+  });
+
+  it("does not re-dispatch a turn the executor refused outright", async () => {
+    // A 404 on `POST /run` means there is no runner at the endpoint, which a
+    // retry cannot fix. Only a run that was accepted and then forgotten is
+    // lost.
+    let dispatches = 0;
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        dispatches++;
+        return new Response(JSON.stringify({ error: "no such worker" }), { status: 404 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const { dispatch } = losingDispatcher(fetchImpl);
+    const result = await dispatch.launch(replying);
+
+    expect(dispatches).toBe(1);
+    expect(result.error).toContain("EXECUTOR_ENDPOINT");
+  });
+});
+
+/**
+ * The 404 is strong evidence that the instance holding a run is gone, but it is
+ * not proof. If the run turns out to still be in flight, steering the retry's
+ * prompt into it would hand the turn's answer to a handler that has already
+ * walked away from it — so the 409 is read before anything is steered.
+ */
+describe("a 404 that turns out not to have been a loss", () => {
+  it("picks the run back up instead of re-dispatching it", async () => {
+    let posts = 0;
+    let polls = 0;
+    const steers: string[] = [];
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const path = String(url).replace("https://runner.test", "");
+      if (path.endsWith("/steer")) {
+        steers.push(path);
+        return new Response(JSON.stringify({ steered: true, runId: "run-1" }), { status: 200 });
+      }
+      if (path === "/run" && init?.method === "POST") {
+        // The first dispatch is accepted; the re-dispatch is refused by the
+        // container still running it, which names it in the 409.
+        if (++posts === 1) {
+          return new Response(JSON.stringify({ runId: "run-1" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: "busy", runId: "run-1" }), { status: 409 });
+      }
+      if (path.startsWith("/run/")) {
+        // One 404 that looks like an eviction, then the run answers again.
+        if (++polls === 1) return new Response("gone", { status: 404 });
+        return new Response(JSON.stringify({ status: "done", result: okResult }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await dispatcher(fetchImpl).launch(input);
+
+    expect(result.success).toBe(true);
+    expect(result.rawText).toBe("done");
+    // The turn's own answer, not a steer that would have been delivered by
+    // nobody.
+    expect(result.steered).toBeUndefined();
+    expect(steers).toHaveLength(0);
+  });
+
+  it("still steers a 409 that names some other run", async () => {
+    // A different run holding the lane is MAT-177's case, not this one: the
+    // message belongs in the turn that owns the clone.
+    let posts = 0;
+    let polls = 0;
+    const steers: string[] = [];
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const path = String(url).replace("https://runner.test", "");
+      if (path.endsWith("/steer")) {
+        steers.push(path);
+        return new Response(JSON.stringify({ steered: true, runId: "run-9" }), { status: 200 });
+      }
+      if (path === "/run" && init?.method === "POST") {
+        if (++posts === 1) {
+          return new Response(JSON.stringify({ runId: "run-1" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: "busy", runId: "run-9" }), { status: 409 });
+      }
+      if (path.startsWith("/run/")) {
+        polls++;
+        return new Response("gone", { status: 404 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await dispatcher(fetchImpl).launch(input);
+
+    expect(steers).toEqual(["/run/run-9/steer"]);
+    expect(result.steered).toBe(true);
   });
 });

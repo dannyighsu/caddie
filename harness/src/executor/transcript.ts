@@ -139,3 +139,61 @@ export async function restoreSession(
   await writeFile(path, rewriteCwd(transcript.jsonl, location.workspace), "utf-8");
   return path;
 }
+
+/**
+ * The last thing the agent actually said in a transcript, or null.
+ *
+ * What a lost run leaves behind. A run killed mid-turn never produces an
+ * `AgentResult`, so the only account of it that exists is the JSONL the engine
+ * had written by the time its container went away — and the most recent
+ * assistant text in that file is as close to an answer as the turn ever got.
+ * Delivering it, framed as partial, is the difference between a person getting
+ * something and getting the total silence MAT-181 is about.
+ *
+ * Deliberately narrow about what counts:
+ *
+ *   - **Text blocks only.** A tool call is not an answer, and neither is
+ *     thinking: the first is work and the second was never addressed to anyone.
+ *   - **Not a subagent's.** `isSidechain` entries are a delegated
+ *     conversation's, and handing one back as the turn's own answer attributes
+ *     it to the wrong speaker.
+ *   - **The last one, not all of them.** Earlier assistant text in the same
+ *     turn has usually been superseded by the work that followed it.
+ *
+ * An unparseable line is skipped rather than thrown on, for the reason
+ * `rewriteCwd` gives: a transcript with one odd line is still a transcript.
+ */
+export function lastAssistantText(jsonl: string): string | null {
+  let latest: string | null = null;
+  for (const line of jsonl.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (entry.type !== "assistant" || entry.isSidechain === true) continue;
+    const message = entry.message as { content?: unknown } | undefined;
+    const content = message?.content;
+    if (typeof content === "string") {
+      if (content.trim()) latest = content.trim();
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    const text = content
+      .filter(
+        (block): block is { type: string; text: string } =>
+          Boolean(block) &&
+          typeof block === "object" &&
+          (block as { type?: unknown }).type === "text" &&
+          typeof (block as { text?: unknown }).text === "string"
+      )
+      .map((block) => block.text.trim())
+      .filter(Boolean)
+      .join("\n\n");
+    if (text) latest = text;
+  }
+  return latest;
+}

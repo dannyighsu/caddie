@@ -247,6 +247,11 @@ portal's transcript view and the next turn of the conversation working for a run
 that executed elsewhere. Conversations are **sticky**: `conversations.executor`
 records where the first run was placed and later turns are pinned to it.
 
+A run that *never finishes* has no poll response to come back on, and that used
+to mean nothing of it came home at all. It does now: the poll takes a periodic
+snapshot of the transcript so a turn whose container disappears mid-run still
+leaves a record and a partial answer — § Lost runs.
+
 ## Attachments: the files a message brought with it
 
 A message's uploads are downloaded by the channel that received them — Slack,
@@ -300,7 +305,9 @@ Five details carry the weight:
 same container instance answers and the file is simply there. After a sleep the
 disk is gone, so the transcript travels: exported at the end of each run,
 carried home, and written back (with each entry's `cwd` rewritten to the target
-workspace) before the next run resumes. The same Claude conversation continues;
+workspace) before the next run resumes — and, for a turn that never reaches its
+end, from a snapshot taken while it ran (§ Lost runs). The same Claude
+conversation continues;
 what does not survive is a frozen process, which is why a coding run pushes WIP
 to its branch. Container snapshots are deliberately not load-bearing.
 
@@ -747,6 +754,103 @@ MB, and runs use it for screenshots), the Claude Code binary (409 MB, which is
 the agent), `build-essential` (a repo's `pnpm install` can compile a native
 module), and the ParadeDB base, whose Postgres a repo's manifest pins by digest.
 Raising `CONTAINER_WARMUP_BUDGET_MS` is not an alternative to any of that.
+
+### Lost runs: a container that disappears mid-turn
+
+A cold start is a container that is not there *yet*. The other half of the same
+problem is a container that was there and then was not.
+
+An instance can go away at any point in a run — a `wrangler deploy` replacing
+it, or Cloudflare reclaiming or relocating one. `scheduling_policy` is
+`default` and nothing pins an instance, so this is expected platform behaviour
+rather than a fault. What was our bug is how completely a turn used to be lost
+when it happened. Seen live on 2026-12-08: a run was dispatched, the instance
+holding it went away, the next poll got a 404, and the person who asked the
+question got **no reply at all** — no answer, no transcript, no run record, and
+afterwards no way to tell even how long the turn had run for.
+
+Three things compounded into that, and each is addressed separately
+(MAT-181):
+
+| Cause | What now happens |
+|---|---|
+| The runner's run table is in memory, so a replacement instance genuinely never had the run — the 404 at `containers/runner/server.mjs` is honest | Unchanged, and deliberately so. Persisting runs inside a container whose disk dies with it buys nothing; the orchestrator is what keeps state |
+| The orchestrator gave up on that 404 immediately | The turn is **dispatched once more**, and fails as before only if the retry is lost too |
+| Transcripts were exported only at `done`, so a run killed at minute three left nothing | The poll keeps a **periodic snapshot** of the transcript, which is saved — and partly delivered — when a run is lost |
+
+**Why retrying is safe, and why exactly once.** The turn's input never left the
+orchestrator, so re-dispatching costs a cold start and nothing else. A run lost
+twice, though, is no longer evidence of a replaced instance but of something
+that will keep losing runs, and a loop against that burns model spend and a
+person's time together. `MAX_LOST_RUN_REDISPATCHES` is 1.
+
+This is a different failure from the warm-up 503 above and the two must not be
+confused: the 503 happens *before* the run exists, so nothing can have been
+started; a lost run was accepted and did real work before its instance went
+away. Hence:
+
+- **The retry is warned about its predecessor.** `LOST_RUN_PROMPT_PREFIX` goes
+  ahead of the turn's own prompt, telling it an earlier attempt was lost and to
+  read the task branch's log, check for an open pull request, and check the
+  ticket before redoing anything. A lost attempt may have committed, pushed,
+  opened a PR or posted a reply, none of which the retry can see. It is the
+  same reasoning as "push before every turn ends" (§ A turn does not end until
+  its work is on the remote), from the other end.
+- **The conversation is told once**, through the broker, exactly as the warm-up
+  notice is: the alternative is more silence on top of however long the lost
+  attempt already ran. Nothing is posted for a run with no conversation.
+- **The lane is claimed once.** `onDispatched` fires once per `launch`, not once
+  per attempt — a re-dispatch is the same turn claiming the same lane, and a
+  second firing would tell the lane gate a second message had arrived (MAT-177
+  in reverse).
+
+#### The partial record
+
+`GET /run/{runId}?partial=1` asks a *running* container for the transcript as it
+stands. The engine has been writing the conversation to the container's disk all
+along, so this is the same file `exportSession` carries home at the end of a run,
+read mid-run — no new plumbing, just a copy taken earlier.
+
+Only on request, and only every `PARTIAL_TRANSCRIPT_INTERVAL_MS` (one minute).
+A transcript is the whole conversation and the poll runs every five seconds, so
+snapshotting on every poll would move the same megabytes twelve times a minute
+to improve the recency of a record that is read only when a run dies. A minute
+is the most work a lost run can take with it — and work the retry redoes anyway.
+What the snapshot is actually for is the two things the retry cannot recover:
+
+- **The partial answer.** The most recent assistant text in the snapshot
+  (`lastAssistantText`) is delivered as the turn's `rawText`, framed as partial,
+  when the turn finally fails. Something clearly labelled is better than the
+  silence the ticket is about. A subagent's words and the agent's thinking don't
+  count; neither was addressed to anyone.
+- **The trail.** The snapshot is written into `~/.claude/projects` under the
+  session's own id, exactly as a finished run's transcript is, so `introspect`,
+  the portal's transcript view and the next turn's `--resume` all find it. A
+  retry that succeeds writes its own longer transcript of the same conversation
+  over it, which is correct: that one has the same history plus a turn that
+  finished.
+
+The same treatment applies to the other abnormal end — polls that neither
+finish nor 404 until the run ceiling. That one is **not** re-dispatched: the
+ceiling sits past the runtime's own, so reaching it means the executor stopped
+answering rather than that the turn is slow, and a second attempt would burn it
+again.
+
+#### Why the container stopped
+
+`GET /lane/stop-reason` answers it, and the Worker answers it *itself* rather
+than proxying it into a container — the container is the thing that is gone when
+anyone asks, and `getContainer(...).fetch()` would start a replacement just to
+be asked why its predecessor died.
+
+`CaddieRunner.onStop` logs the platform's reason and now also writes it to the
+lane's Durable Object storage, which outlives the instance. Before that the
+reason existed only in `wrangler tail`, so the cause of a lost run was
+recoverable only by whoever happened to be tailing at that moment — on
+2026-12-08, nobody. The orchestrator reads it on a loss and puts it in its own
+log beside the 404. Best-effort throughout: a lane whose container has never
+stopped, or a Worker from before this route, answers with nothing, and nothing
+about handling a lost run depends on it.
 
 ## The coding sub-agent
 

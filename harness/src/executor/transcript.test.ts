@@ -5,6 +5,7 @@ import { resolve } from "path";
 import {
   exportSession,
   hasTranscript,
+  lastAssistantText,
   projectDirFor,
   restoreSession,
   transcriptPath,
@@ -168,5 +169,74 @@ describe("restoreSession", () => {
 
     const landed = await exportSession("sess-1", { workspace: orchestrator, home });
     expect(JSON.parse(landed!.jsonl.trim().split("\n")[0]).cwd).toBe(orchestrator);
+  });
+});
+
+/**
+ * What a lost run leaves behind. These are the lines Claude Code actually
+ * writes, pared down to the fields that decide the answer — a run killed
+ * mid-turn has no `AgentResult`, so this file is the only account of it there
+ * is (MAT-181).
+ */
+describe("lastAssistantText", () => {
+  const assistant = (blocks: unknown[], extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ type: "assistant", message: { role: "assistant", content: blocks }, ...extra });
+  const text = (t: string) => ({ type: "text", text: t });
+
+  it("returns the most recent thing the agent said", () => {
+    const jsonl = [
+      assistant([text("Looking at the failing test now.")]),
+      JSON.stringify({ type: "user", message: { role: "user", content: "ok" } }),
+      assistant([text("The fix is in `remote.ts`; pushing it.")]),
+    ].join("\n");
+
+    expect(lastAssistantText(jsonl)).toBe("The fix is in `remote.ts`; pushing it.");
+  });
+
+  it("ignores tool calls and thinking, which were never addressed to anyone", () => {
+    const jsonl = [
+      assistant([text("Running the suite.")]),
+      assistant([{ type: "thinking", thinking: "the poll loop is the problem" }]),
+      assistant([{ type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } }]),
+    ].join("\n");
+
+    expect(lastAssistantText(jsonl)).toBe("Running the suite.");
+  });
+
+  it("does not hand back a subagent's words as the turn's own", () => {
+    const jsonl = [
+      assistant([text("Delegating the search.")]),
+      assistant([text("I found it in placement.ts.")], { isSidechain: true }),
+    ].join("\n");
+
+    expect(lastAssistantText(jsonl)).toBe("Delegating the search.");
+  });
+
+  it("joins the text blocks of one message and skips the empty ones", () => {
+    const jsonl = assistant([text("First."), text("   "), text("Second.")]);
+    expect(lastAssistantText(jsonl)).toBe("First.\n\nSecond.");
+  });
+
+  it("reads a bare string content, which is how a short message is written", () => {
+    const jsonl = JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", content: "Done." },
+    });
+    expect(lastAssistantText(jsonl)).toBe("Done.");
+  });
+
+  it("carries on past a line that doesn't parse", () => {
+    // Same rule as `rewriteCwd`: a transcript with one odd line is still a
+    // transcript, and a truncated last line is exactly what a killed process
+    // leaves.
+    const jsonl = [assistant([text("Said this.")]), '{"type":"assistant", "mess'].join("\n");
+    expect(lastAssistantText(jsonl)).toBe("Said this.");
+  });
+
+  it("is null when the agent never said anything", () => {
+    expect(lastAssistantText("")).toBeNull();
+    expect(
+      lastAssistantText(JSON.stringify({ type: "user", message: { content: "do it" } }))
+    ).toBeNull();
   });
 });

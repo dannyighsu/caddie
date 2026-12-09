@@ -16,6 +16,12 @@
  *   GET  /run/{runId}?awaitControl=1 -> RunStatus   the same, held open until
  *                                                   the run finishes or a
  *                                                   control call is queued
+ *   GET  /run/{runId}?partial=1      -> RunStatus   the same, with the
+ *                                                   transcript as it stands
+ *                                                   mid-run (MAT-181)
+ *   GET  /lane/stop-reason           -> LaneStop    why this lane's container
+ *                                                   last stopped, if the
+ *                                                   platform recorded it
  *   POST /run/{runId}/control-results              the answers to those calls
  *
  * `POST /run/{runId}/steer` is MAT-177. A lane runs one run at a time and that
@@ -160,9 +166,16 @@ export interface RunStatus {
   /** Present once `status` is "done". A failed *run* is still a completed one. */
   result?: AgentResult;
   /**
-   * The session transcript as it stands at the end of the run, so the
-   * orchestrator can answer "what happened in that run?" and resume the
-   * conversation later. Absent if the CLI wrote none.
+   * The session transcript as it stands, so the orchestrator can answer "what
+   * happened in that run?" and resume the conversation later. Absent if the
+   * CLI wrote none.
+   *
+   * Always present on a `done` status that wrote one. Present on a `running`
+   * one **only when the poll asked for it** (`?partial=1`), because it is the
+   * whole conversation and sending it on every five-second poll would cost a
+   * megabyte a minute for a snapshot nobody reads. The orchestrator asks
+   * occasionally so that a run killed mid-turn leaves a partial record rather
+   * than nothing at all, which is the third of MAT-181's compounding causes.
    */
   transcript?: SessionTranscript;
   /**
@@ -205,6 +218,43 @@ export interface ControlResult {
   status: number;
   body: unknown;
 }
+
+/**
+ * The response body of `GET /lane/stop-reason`: why the container behind this
+ * lane last stopped, as the platform reported it.
+ *
+ * Read by the orchestrator when a run is lost, and for that one purpose. The
+ * container's own `onStop` reason is the only account of *why* an instance went
+ * away — a deploy replacing it, the platform reclaiming it, the process exiting
+ * — and until MAT-181 it existed solely in `wrangler tail`, which means the
+ * next occurrence was diagnosable only by someone who happened to be tailing
+ * at the time.
+ *
+ * Every field is optional and the whole call is best-effort: the record lives
+ * in the lane's Durable Object storage, so a lane whose container has never
+ * stopped, or a runner from before this route existed, answers with nothing.
+ * Nothing about a lost run depends on it.
+ */
+export interface LaneStop {
+  /** Whatever the platform handed `onStop`, as a string. */
+  reason?: string;
+  /** When it stopped, epoch milliseconds. */
+  at?: number;
+}
+
+/**
+ * How often the orchestrator asks a running container for its transcript so
+ * far (`?partial=1`).
+ *
+ * A compromise with one side much more expensive than the other. The poll
+ * itself is every five seconds; a transcript is the entire conversation and
+ * grows through the run, so snapshotting on every poll would move the same
+ * megabytes twelve times a minute to improve the recency of a record that is
+ * only ever read when a run dies. A minute is the most work a lost run can
+ * take with it, and it is work the retry redoes anyway — what the snapshot is
+ * for is the partial answer and the diagnostic trail.
+ */
+export const PARTIAL_TRANSCRIPT_INTERVAL_MS = 60_000;
 
 /** The request body of `POST /run/{runId}/control-results`. */
 export interface ControlResultsRequest {
