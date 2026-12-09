@@ -58,6 +58,15 @@
  *    MAT-177. A steer carries its own attachments, for the same reason a run
  *    does: the files it names were downloaded here.
  *
+ * 9. **It waits out a cold start instead of failing it.** A run that needs a
+ *    lane nobody has warmed can be refused by the platform before the
+ *    container exists, with a 503 that is true for about two minutes and then
+ *    isn't — the time it takes to pull the image onto a replacement instance.
+ *    That one refusal is retried, with one notice into the conversation so the
+ *    wait isn't silence; every other refusal still fails immediately,
+ *    including the concurrency ceiling it is easily mistaken for. See
+ *    `isContainerWarmupRefusal`.
+ *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
  * thrown error: a cloud outage should fail one run the way any other run fails,
@@ -105,6 +114,52 @@ const DEFAULT_POLL_INTERVAL_MS = 5_000;
  * ceiling moves — the two crossing turns a reported timeout into a silent one.
  */
 const DEFAULT_RUN_CEILING_MS = 70 * 60 * 1000;
+
+/**
+ * How long to keep retrying a dispatch the container platform refused for want
+ * of a warm instance.
+ *
+ * Measured, not guessed. Cloudflare's `default` scheduling policy keeps about
+ * one pre-warmed spare; when a Durable Object claims it a replacement is placed
+ * straight away, but it is not usable until its image has been pulled, and
+ * nearly all of the gap is that pull. Placement events for
+ * `caddie-runner-caddierunner` on 2026-12-09 UTC (`GET
+ * /accounts/{id}/containers/applications/{app}/deployments`): SchedulerPlaced
+ * 06:15:25 → ImagePulled 06:17:36 → VMStarted 06:17:40, a 2m11s pull;
+ * 06:20:16 → 06:22:39 → 06:22:42, a 2m23s pull; earlier placements 1m46s to
+ * 2m27s, with a ~3s VM boot after each. Four real dispatch failures that
+ * evening (06:15:41, 06:20:10, 06:20:11, 06:20:33) all fell inside those gaps,
+ * so a 30–60s window would have recovered none of them. Four minutes clears
+ * the slowest measured pull with margin.
+ *
+ * It bounds the time spent *waiting* between attempts, not wall clock, so the
+ * requests themselves push the real total slightly past it. Shrinking the
+ * runner image (containers/) is what makes this number smaller; raising it is
+ * not a fix.
+ */
+const CONTAINER_WARMUP_BUDGET_MS = 4 * 60 * 1000;
+
+/** First backoff step, doubling up to `CONTAINER_WARMUP_MAX_DELAY_MS`. */
+const CONTAINER_WARMUP_INITIAL_DELAY_MS = 5_000;
+/**
+ * The ceiling on one backoff step. Small relative to the budget on purpose: a
+ * replacement instance becomes usable at a moment nothing here can observe, and
+ * the cost of noticing late is a person waiting.
+ */
+const CONTAINER_WARMUP_MAX_DELAY_MS = 20_000;
+
+/**
+ * Don't say anything about a wait shorter than this. Most dispatches that hit
+ * the 503 at all recover on the first or second retry, and a notice for a
+ * five-second wait is noise in the conversation the moment before the answer
+ * arrives.
+ */
+const CONTAINER_WARMUP_NOTICE_AFTER_MS = 15_000;
+
+/** What the conversation is told while it waits. One line, once per dispatch. */
+const CONTAINER_WARMUP_NOTICE =
+  "Warming up a container for this conversation — it can take a couple of " +
+  "minutes before the turn starts.";
 
 export interface RemoteDispatcherConfig {
   /** Base URL of the executor service, e.g. `https://caddie-runner.example.workers.dev`. */
@@ -269,6 +324,75 @@ export function describeExecutorRefusal(
         ? " The executor rejected the bearer token: EXECUTOR_TOKEN has to match the secret set on the runner."
         : "";
   return `Executor refused the run: ${status}${detail ? ` (${detail})` : ""}.${hint}`;
+}
+
+/**
+ * Whether this refusal is the platform saying "come back in a moment", as
+ * opposed to anything that will still be true in four minutes.
+ *
+ * Exactly one refusal qualifies: a 503 whose body says there is no container
+ * instance available. That is Cloudflare's scheduler reporting that the
+ * pre-warmed spare has been claimed and the replacement is still pulling its
+ * image — a condition that clears on its own, which nothing else here does.
+ *
+ * Two near neighbours deliberately do **not** match, because retrying them
+ * would turn a fast, legible failure into a four-minute one:
+ *
+ *   - The real concurrency ceiling, which arrives as `500 (Failed to start
+ *     container: Maximum number of running container instances exceeded)`. The
+ *     fix is `max_instances` or fewer lanes, and no amount of waiting helps.
+ *   - The Worker's own `503 {"error":"executor not configured"}`, which means
+ *     `EXECUTOR_TOKEN` is unset on the runner. A `.env` fix, not a wait.
+ *
+ * Note the body's own guess ("likely because you have reached your max
+ * concurrent instance count…") is not to be believed: it was wrong for every
+ * observed occurrence — the app's `max_instances` is 20 and 7 lanes were
+ * active. The status code is what distinguishes the two cases.
+ *
+ * **Safe to repeat.** The 503 comes from `getContainer(...).fetch()` in
+ * `containers/worker/src/index.ts`, which fails before the request reaches
+ * `containers/runner/server.mjs` at all — so there is no run id, no workspace
+ * claim and nothing started. A retry cannot double-start a run because the
+ * executor never accepted the first one. Any refusal that might have been
+ * accepted-then-reported fails through the path above instead.
+ */
+export function isContainerWarmupRefusal(status: number, body: string): boolean {
+  return status === 503 && /no container instance available/i.test(body);
+}
+
+/**
+ * The waits between dispatch attempts: exponential from
+ * `CONTAINER_WARMUP_INITIAL_DELAY_MS`, capped at
+ * `CONTAINER_WARMUP_MAX_DELAY_MS`, and cut off so the total never exceeds the
+ * budget.
+ *
+ * A schedule rather than a wall-clock deadline, so the number of attempts is
+ * fixed and the loop is bounded by something a test can assert on without
+ * owning the clock.
+ */
+export function containerWarmupBackoff(
+  budgetMs: number = CONTAINER_WARMUP_BUDGET_MS,
+  initialMs: number = CONTAINER_WARMUP_INITIAL_DELAY_MS,
+  maxMs: number = CONTAINER_WARMUP_MAX_DELAY_MS
+): number[] {
+  const delays: number[] = [];
+  let total = 0;
+  let delay = initialMs;
+  while (total + delay <= budgetMs) {
+    delays.push(delay);
+    total += delay;
+    delay = Math.min(delay * 2, maxMs);
+  }
+  return delays;
+}
+
+/** A duration a person reads, for the message a timed-out retry fails with. */
+function formatWaited(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest > 0 ? `${minutes}m${rest}s` : `${minutes}m`;
 }
 
 export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispatcher {
@@ -591,6 +715,98 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     };
   }
 
+  /**
+   * Tell the conversation it is waiting on a cold container.
+   *
+   * Through the broker a run's own `reply` goes through, with the destination
+   * supplied from the orchestrator's record (`scope.replyTarget`) exactly as
+   * `authorizeControlCall` does for the container — the dispatcher has no other
+   * way to reach the conversation, and a second delivery path would be a second
+   * thing to keep correct. A run with no conversation (scheduled, one-off) has
+   * no target, so there is nobody to tell and nothing is posted.
+   *
+   * Best effort: a notice that fails to post must not fail the run it was about.
+   */
+  async function postWarmupNotice(scope: BrokerScope): Promise<void> {
+    if (scope.replyTarget === undefined) return;
+    const notice: ControlCall = {
+      callId: `warmup-${Date.now()}`,
+      action: "reply",
+      payload: { message: CONTAINER_WARMUP_NOTICE },
+    };
+    try {
+      const result = await executeControlCall(notice, scope, { controlUrl, fetchImpl });
+      if (result.status >= 300) {
+        console.warn(
+          `[RemoteExecutor] Couldn't post the container warm-up notice: ` +
+            `${result.status} ${JSON.stringify(result.body).slice(0, 200)}`
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `[RemoteExecutor] Couldn't post the container warm-up notice: ${
+          err instanceof Error ? err.message : err
+        }`
+      );
+    }
+  }
+
+  /**
+   * `POST /run`, retrying the one refusal that clears on its own.
+   *
+   * Returns the response to act on — a 2xx to poll, or a 409 to steer — or the
+   * failure message to fail the run with. Every refusal except the warm-up 503
+   * comes back on the first attempt, unchanged; see `isContainerWarmupRefusal`
+   * for why that one is both transient and safe to repeat.
+   */
+  async function postRun(
+    lane: string,
+    request: RunRequest,
+    scope: BrokerScope
+  ): Promise<{ res: Response } | { refusal: string }> {
+    const backoff = containerWarmupBackoff();
+    let waitedMs = 0;
+    let noticePosted = false;
+
+    for (let attempt = 0; ; attempt++) {
+      const res = await call("/run", lane, { method: "POST", body: JSON.stringify(request) });
+      if (res.ok || res.status === 409) return { res };
+
+      const body = await res.text().catch(() => "");
+      if (!isContainerWarmupRefusal(res.status, body)) {
+        return { refusal: describeExecutorRefusal(res.status, body, base) };
+      }
+
+      const delay = backoff[attempt];
+      if (delay === undefined) {
+        // The budget is spent. Fail through the ordinary refusal path, saying
+        // what was tried — otherwise this reads as an instant refusal and the
+        // next person to look spends the four minutes again by hand.
+        return {
+          refusal:
+            `${describeExecutorRefusal(res.status, body, base)} Retried for ` +
+            `${formatWaited(waitedMs)} over ${attempt + 1} attempts while the ` +
+            `platform placed a container, and no instance became available. ` +
+            `See docs/EXECUTORS.md § Cold starts.`,
+        };
+      }
+
+      if (!noticePosted && waitedMs + delay >= CONTAINER_WARMUP_NOTICE_AFTER_MS) {
+        // Once per dispatch, not once per attempt, and only when the wait is
+        // already known to be long enough to be worth mentioning.
+        noticePosted = true;
+        await postWarmupNotice(scope);
+      }
+
+      console.warn(
+        `[RemoteExecutor] No warm container for lane "${lane}" (attempt ` +
+          `${attempt + 1}); retrying in ${Math.round(delay / 1000)}s`
+      );
+      await sleep(delay);
+      waitedMs += delay;
+    }
+  }
+
   async function launch(input: AgentInput): Promise<AgentResult> {
     const lane = laneOf(input);
     // Fired once, as soon as this run has either claimed the lane or finally
@@ -679,17 +895,17 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
 
     let runId: string;
     try {
-      const res = await call("/run", lane, { method: "POST", body: JSON.stringify(request) });
+      // Retries the platform's "no warm instance" 503 and nothing else; every
+      // other refusal comes back here as a message to fail with.
+      const posted = await postRun(lane, request, scope);
+      if ("refusal" in posted) return failed(input, posted.refusal);
+      const { res } = posted;
       if (res.status === 409) {
         // The lane is one container with one workspace, and it is already
         // running something. That invariant stands: two coding runs in one
         // clone corrupt each other. What this message gets is not a second run
         // but a place in the turn that already owns the clone — see `steer`.
         return await steer(input, lane, res);
-      }
-      if (!res.ok) {
-        const body = await res.text().catch(() => "");
-        return failed(input, describeExecutorRefusal(res.status, body, base));
       }
       ({ runId } = (await res.json()) as RunAccepted);
       if (!runId) return failed(input, "Executor accepted the run without a run id.");

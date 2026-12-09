@@ -17,3 +17,31 @@ harness/.agent-venv/
 evals/results/
 artifacts/
 mounts/
+
+# Build, test and tool caches. None of it is read at runtime, and every byte in
+# the context is a byte on the cold-start image pull — which is the thing that
+# makes a new lane take two and a half minutes (docs/EXECUTORS.md § Cold
+# starts). Untracked files are deliberately in this context, because the image
+# carries the install's own agent definition, so .gitignore does not cover this.
+**/coverage/
+**/.turbo/
+**/.vite/
+**/*.tsbuildinfo
+**/.wrangler/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.log
+evals/.sandbox/
+.claude/worktrees/
+
+# Editor and OS droppings.
+.vscode/
+.idea/
+**/.DS_Store
+
+# Local ticket files an older install wrote into the repo (AGENTS.md § Why the
+# local tickets went away). Out of the image for the same reason they are kept
+# out of RAG and out of published artifacts.
+tickets/
