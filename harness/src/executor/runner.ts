@@ -91,7 +91,7 @@
  * ./interruption.ts.
  */
 
-import { mkdir, writeFile } from "fs/promises";
+import { mkdir, readFile, writeFile } from "fs/promises";
 import { resolve } from "path";
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
@@ -116,12 +116,14 @@ import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
 import {
   exportSession,
+  projectDirFor,
   restoreSession,
   type SessionTranscript,
 } from "./transcript.js";
 import {
   backgroundWorkNudge,
   describeUnfinishedBackgroundWork,
+  MAX_NUDGES_PER_WORK,
   pendingBackgroundWork,
   type PendingBackgroundWork,
 } from "./background-work.js";
@@ -217,6 +219,11 @@ const DEFAULT_RESULT_TTL_MS = 10 * 60 * 1000;
 /**
  * How many synthetic continuation turns the runner will spend getting a turn to
  * collect the background work it walked away from.
+ *
+ * A bound on the run, alongside the per-item one: `MAX_NUDGES_PER_WORK` caps
+ * how often any one piece of work is asked about across the *session*, counted
+ * from the nudges already in its transcript so a restart cannot reset it. This
+ * caps how many turns one run spends, whatever it is asked about.
  *
  * Two, because this is a nudge and not a negotiation. The first one is the one
  * that works: the agent is told its shells are unread, it reads them, and it
@@ -365,6 +372,18 @@ export async function setupGitIdentity(): Promise<void> {
  */
 function laneLabel(input: { lane?: string; sessionId?: string }): string {
   return input.lane ?? input.sessionId ?? "unknown";
+}
+
+/** Where a turn began in its session's transcript. */
+interface TurnStart {
+  sessionId: string;
+  line: number;
+}
+
+/** How many complete lines a JSONL file holds — the index the next entry lands at. */
+function completeLines(jsonl: string): number {
+  const parts = jsonl.split("\n");
+  return jsonl.endsWith("\n") ? parts.length - 1 : parts.length;
 }
 
 /** Why the continuation loop gave up with work still pending. */
@@ -781,11 +800,15 @@ export function createRunner(config: RunnerConfig) {
     // before it finishes is the only reason anyone asks for it (MAT-181).
     if (tracked) runs.set(runId, { ...tracked, session, sessionId: session.sessionId });
     try {
+      // Where this turn begins in the session's transcript, so only work it
+      // launched is chased — not a launch from a turn the person has since
+      // moved on from (MAT-186).
+      const start = await turnStart(input.sessionId || session.sessionId);
       let result = (
         await session.send(prompt, { currentTime: input.context?.currentTime })
       ).result;
 
-      let pending = await pendingFor(result.sessionId);
+      let pending = await pendingFor(result.sessionId, start);
       let stoppedBecause: ContinuationStop | undefined;
       let cutShort = false;
       for (let spent = 0; pending.length > 0; spent++) {
@@ -795,7 +818,10 @@ export function createRunner(config: RunnerConfig) {
           cutShort = true;
           break;
         }
-        if (spent >= MAX_CONTINUATION_TURNS) {
+        // Only what has not already had its two nudges this session. The rest
+        // goes to the note: asking a third time is a turn billed for nothing.
+        const nudgeable = pending.filter((w) => w.nudges < MAX_NUDGES_PER_WORK);
+        if (spent >= MAX_CONTINUATION_TURNS || nudgeable.length === 0) {
           stoppedBecause = "cap";
           break;
         }
@@ -805,13 +831,13 @@ export function createRunner(config: RunnerConfig) {
           break;
         }
         console.log(
-          `[Runner] Run ${runId} ended a turn with ${pending.length} background ` +
-            `task(s) nobody collected (${pending
+          `[Runner] Run ${runId} ended a turn with ${nudgeable.length} background ` +
+            `task(s) nobody collected (${nudgeable
               .map((w) => w.id ?? w.tool)
               .join(", ")}); continuation ${spent + 1}/${MAX_CONTINUATION_TURNS}`
         );
         const continued = await withinBudget(
-          session.send(backgroundWorkNudge(pending)),
+          session.send(backgroundWorkNudge(nudgeable)),
           remaining
         );
         if (!continued && shuttingDown) {
@@ -840,7 +866,7 @@ export function createRunner(config: RunnerConfig) {
           break;
         }
         result = supersede(result, continued.result);
-        pending = await pendingFor(result.sessionId);
+        pending = await pendingFor(result.sessionId, start);
       }
 
       return {
@@ -878,8 +904,9 @@ export function createRunner(config: RunnerConfig) {
    * `no-session`.
    */
   async function oneShotOutcome(input: AgentInput): Promise<TurnOutcome> {
+    const start = await turnStart(input.sessionId ?? "");
     const result = await launcher.launch(input);
-    const unfinished = await pendingFor(result.sessionId);
+    const unfinished = await pendingFor(result.sessionId, start);
     return {
       result,
       unfinished,
@@ -897,12 +924,24 @@ export function createRunner(config: RunnerConfig) {
    * pending: silence is the right answer when there is nothing to read, since
    * the alternative is nudging a turn over work we cannot name.
    */
-  async function pendingFor(sessionId: string): Promise<PendingBackgroundWork[]> {
+  async function pendingFor(
+    sessionId: string,
+    start?: TurnStart
+  ): Promise<PendingBackgroundWork[]> {
     if (!sessionId) return [];
     const transcript = await exportSession(sessionId, { workspace, home }).catch(() => null);
     if (!transcript) return [];
+    // A turn that began in a different session (a fresh one minted this turn)
+    // owns the whole of the one it ended in.
+    const fromLine = start && start.sessionId === sessionId ? start.line : 0;
     try {
-      return pendingBackgroundWork(transcript.jsonl);
+      const pending = pendingBackgroundWork(transcript.jsonl, { fromLine });
+      // A subagent still pending may simply have finished: its own transcript
+      // says so, even when nothing in the main one does.
+      const subagentTranscripts = await readSubagentTranscripts(sessionId, pending);
+      return subagentTranscripts.size > 0
+        ? pendingBackgroundWork(transcript.jsonl, { fromLine, subagentTranscripts })
+        : pending;
     } catch (err) {
       console.warn(
         `[Runner] Couldn't scan the transcript for background work: ` +
@@ -910,6 +949,33 @@ export function createRunner(config: RunnerConfig) {
       );
       return [];
     }
+  }
+
+  /** Where a turn began: its session, and how many transcript lines preceded it. */
+  async function turnStart(sessionId: string): Promise<TurnStart> {
+    if (!sessionId) return { sessionId, line: 0 };
+    const transcript = await exportSession(sessionId, { workspace, home }).catch(() => null);
+    return { sessionId, line: transcript ? completeLines(transcript.jsonl) : 0 };
+  }
+
+  /** The engine's own transcripts for the pending subagents it kept one for. */
+  async function readSubagentTranscripts(
+    sessionId: string,
+    pending: PendingBackgroundWork[]
+  ): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    const dir = resolve(projectDirFor(workspace, home), sessionId, "subagents");
+    for (const work of pending) {
+      if (!work.id || (work.tool !== "Agent" && work.tool !== "Task")) continue;
+      // The id is the engine's, but it becomes a path here: refuse anything
+      // that could step outside the directory.
+      if (!/^[A-Za-z0-9_-]+$/.test(work.id)) continue;
+      const jsonl = await readFile(resolve(dir, `agent-${work.id}.jsonl`), "utf-8").catch(
+        () => null
+      );
+      if (jsonl) found.set(work.id, jsonl);
+    }
+    return found;
   }
 
   /** Execute one run to completion. Never throws: a crash is a failed result. */

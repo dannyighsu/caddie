@@ -60,9 +60,35 @@
  *   entry whose `attachment.type` is `queued_command` and whose prompt is a
  *   `<task-notification>` block naming `<task-id>` and `<status>`.
  *
- * Entries from a subagent's own transcript (`isSidechain: true`) are skipped: a
- * subagent's background shell is not the main agent's to collect, and it dies
- * with the subagent.
+ * - An `Agent` call records its outcome on `toolUseResult.status`:
+ *   `async_launched` (running in the background, with `agentId` and an
+ *   `outputFile`) or `completed` (it ran in the foreground and has finished).
+ *   A finished agent that reports through `SubagentHandback` leaves only a
+ *   pointer in the tool result — `toolUseResult.handback` is `send` or
+ *   `flagged` — and the report itself arrives as a queued message opening
+ *   `<agent-message from="<agentId>" …>`, stamped
+ *   `origin: { kind: "peer", senderTaskId: <agentId> }`. That message *is* the
+ *   collection, and it carries no `<task-notification>`; missing it is what
+ *   made every later turn of a session nudge over a report the agent had
+ *   already read and acted on (MAT-186).
+ *
+ * Entries from a subagent's own transcript (`isSidechain: true`) are skipped as
+ * launches: a subagent's background shell is not the main agent's to collect,
+ * and it dies with the subagent. They are read for one thing only — whether
+ * the subagent itself finished.
+ *
+ * ## Whose work, and how often to ask
+ *
+ * The transcript is the whole session, not the turn. Two consequences:
+ *
+ * - **Only this turn's launches count** (`fromLine`). A launch from an earlier
+ *   turn was nudged, or reported in a note, in the turn that made it; carrying
+ *   it into a turn that answers a new message from the person nags them about
+ *   work they already heard about.
+ * - **The cap is counted from the transcript** (`nudges`). The nudges the
+ *   runner sent are user messages in the same file, so how many times an item
+ *   has been asked about survives a container restart for free — the
+ *   transcript is what a restored session travels with.
  */
 
 /** One piece of background work a turn started and nobody accounted for. */
@@ -81,7 +107,43 @@ export interface PendingBackgroundWork {
    * read it and has to re-run the work in the foreground instead.
    */
   diesWithTurn: boolean;
+  /**
+   * How many continuation nudges in this session have already named this
+   * work. The runner stops nudging at `MAX_NUDGES_PER_WORK`.
+   */
+  nudges: number;
 }
+
+/** What `pendingBackgroundWork` needs besides the session transcript. */
+export interface PendingBackgroundWorkOptions {
+  /**
+   * The line of the transcript the current turn began at. Launches before it
+   * belong to earlier turns and are not this turn's to chase. Evidence that
+   * resolves a launch is read from the whole file regardless.
+   */
+  fromLine?: number;
+  /**
+   * Subagent transcripts by agent id (`subagents/agent-<id>.jsonl` next to the
+   * session's own file), for the agents still pending. One that shows the
+   * subagent finished resolves it: there is nothing left running to collect.
+   */
+  subagentTranscripts?: ReadonlyMap<string, string>;
+}
+
+/**
+ * The opening line of every continuation nudge. Exported so the transcript
+ * scan can recognise the nudges it has already sent, which is how the cap
+ * survives a restart.
+ */
+export const NUDGE_HEADER = "Your turn ended with background work that nobody collected:";
+
+/**
+ * How many nudges any one piece of background work gets in a session. Two, as
+ * the agent's own instructions promise: the first is the one that works, a
+ * second covers collecting it having started one more job, and past that it is
+ * a note to the person rather than another billed turn.
+ */
+export const MAX_NUDGES_PER_WORK = 2;
 
 /** Tools that start work which outlives the tool call. */
 const BACKGROUND_AGENT_TOOLS = new Set(["Agent", "Task"]);
@@ -102,6 +164,12 @@ const STOP_TOOLS = new Set(["TaskStop", "KillShell", "KillBash"]);
  */
 const ID_FIELDS = ["backgroundTaskId", "taskId", "agentId"] as const;
 
+/** What the engine says when asked about a task it no longer has. */
+const TASK_GONE = /No task found/i;
+
+/** `<agent-message from="…">`, capturing the sender's address. */
+const AGENT_MESSAGE_FROM = /<agent-message\b[^>]*?\bfrom="([^"]+)"/g;
+
 /** A status in a task notification that means the task is over. */
 const TERMINAL_STATUS = /<status>\s*(completed|failed|killed|stopped|cancelled)\s*<\/status>/i;
 
@@ -113,6 +181,8 @@ interface ToolUse {
 
 interface Launch {
   toolUseId: string;
+  /** Transcript line of the result that registered it. */
+  line: number;
   tool: string;
   id?: string;
   outputPath?: string;
@@ -149,6 +219,105 @@ function labelFor(tool: string, input: Record<string, unknown>): string {
   return flat.length > 120 ? `${flat.slice(0, 117)}...` : flat;
 }
 
+/** The plain text of a user entry that is not a tool result, or "". */
+function userText(entry: Record<string, unknown>): string {
+  const message = asRecord(entry.message);
+  if (typeof message?.content === "string") return message.content;
+  return blocksOf(entry)
+    .filter((b) => b.type === "text")
+    .map((b) => str(b.text) ?? "")
+    .join("\n");
+}
+
+/** Agent ids an entry's text or origin says a subagent message came from. */
+function agentMessageSenders(entry: Record<string, unknown>, text: string): string[] {
+  const senders: string[] = [];
+  for (const match of text.matchAll(AGENT_MESSAGE_FROM)) senders.push(match[1]);
+  for (const holder of [entry, asRecord(entry.attachment)]) {
+    const origin = asRecord(holder?.origin);
+    const sender = origin?.kind === "peer" ? str(origin.senderTaskId) : undefined;
+    if (sender) senders.push(sender);
+  }
+  return senders;
+}
+
+/**
+ * Whether a subagent's own transcript shows it finished: it handed its report
+ * back, or its last assistant message ended its turn.
+ */
+export function subagentFinished(jsonl: string): boolean {
+  let lastStop: unknown;
+  for (const line of jsonl.split("\n")) {
+    let entry: Record<string, unknown> | null;
+    try {
+      entry = asRecord(JSON.parse(line));
+    } catch {
+      continue;
+    }
+    if (!entry || entry.type !== "assistant") continue;
+    if (blocksOf(entry).some((b) => b.type === "tool_use" && b.name === "SubagentHandback")) {
+      return true;
+    }
+    lastStop = asRecord(entry.message)?.stop_reason;
+  }
+  return lastStop === "end_turn";
+}
+
+/** A tool result's content as text, whether a string or a list of blocks. */
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((b) => str(asRecord(b)?.text) ?? "")
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Whether an `Agent` call's result is something still to be collected, and if
+ * so under which id.
+ *
+ * - `async_launched`: running in the background. Collected by its task
+ *   notification, a hand-back from its id, or a read of its `outputFile`.
+ * - `completed` with a hand-back pointer (`handback` `send`/`flagged`, or the
+ *   result text pointing at a `SubagentHandback`): it finished, and its report
+ *   is the `<agent-message>` from its id. Collected when that arrives.
+ * - `completed` otherwise: the result *was* the report, or (`withheld`)
+ *   nothing will ever be delivered. Either way there is nothing to collect.
+ * - No status at all: an older engine. Background unless the call asked for
+ *   the foreground, as before.
+ */
+function agentLaunch(
+  call: ToolUse,
+  result: Record<string, unknown> | null,
+  content: string
+): Omit<Launch, "toolUseId" | "line"> | null {
+  const id = result ? ID_FIELDS.map((f) => str(result[f])).find(Boolean) : undefined;
+  const status = result ? str(result.status) : undefined;
+  const base = { tool: call.name, ...(id ? { id } : {}), diesWithTurn: false };
+
+  if (status === "async_launched") {
+    const outputPath = str(result?.outputFile) ?? str(result?.backgroundOutputPath);
+    return { ...base, ...(outputPath ? { outputPath } : {}) };
+  }
+  const handback = result ? str(result.handback) : undefined;
+  if (handback === "withheld") return null;
+  const pointsAtHandback =
+    handback === "send" || handback === "flagged" || /SubagentHandback/.test(content);
+  if (pointsAtHandback) return id ? base : null;
+  if (status !== undefined) return null;
+  return call.input.run_in_background === false ? null : base;
+}
+
+/** Whether the subagent's own transcript, when the runner found one, shows it finished. */
+function finishedPerOwnTranscript(
+  id: string,
+  transcripts: ReadonlyMap<string, string> | undefined
+): boolean {
+  const own = transcripts?.get(id);
+  return own !== undefined && subagentFinished(own);
+}
+
 /**
  * The background work this turn started and left unaccounted for.
  *
@@ -166,6 +335,11 @@ function labelFor(tool: string, input: Record<string, unknown>): string {
  *   `grep` of it. Weaker than the others, since the file may still be being
  *   written, but an agent that went to the file did go after the result, and
  *   treating that as stranded would nudge every turn that tails a log;
+ * - for a subagent, an `<agent-message>` from its id — its `SubagentHandback`
+ *   report reaching the conversation — or its own transcript showing it
+ *   finished;
+ * - any tool result saying the engine has **no such task** (`No task found`)
+ *   for a call that named its id: nothing is left to collect;
  * - for a subagent whose id the engine never reported, any terminal task
  *   notification delivered after it — the weakest of the rules, and chosen
  *   deliberately so that a collected subagent does not provoke a continuation
@@ -174,8 +348,17 @@ function labelFor(tool: string, input: Record<string, unknown>): string {
  * Everything else is pending, including a launch that was polled mid-flight and
  * never read again: a `BashOutput` on a still-running shell is not the result.
  */
-export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
+export function pendingBackgroundWork(
+  jsonl: string,
+  { fromLine = 0, subagentTranscripts }: PendingBackgroundWorkOptions = {}
+): PendingBackgroundWork[] {
   const launches: Launch[] = [];
+  /** tool_use id -> the transcript line it was made on. */
+  const toolUseLines = new Map<string, number>();
+  /** The nudges already sent in this session, with where they landed. */
+  const nudges: { line: number; text: string }[] = [];
+  /** Agent ids a sidechain entry shows handing back its report. */
+  const handedBack = new Set<string>();
   /** tool_use id -> the call, for labelling and for spotting uncollected ones. */
   const toolUses = new Map<string, ToolUse>();
   /**
@@ -194,8 +377,9 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
   /** tool_use ids that got a result. */
   const answered = new Set<string>();
 
-  for (const line of jsonl.split("\n")) {
-    const trimmed = line.trim();
+  const lines = jsonl.split("\n");
+  for (let lineNo = 0; lineNo < lines.length; lineNo++) {
+    const trimmed = lines[lineNo].trim();
     if (!trimmed) continue;
     let entry: Record<string, unknown> | null;
     try {
@@ -206,8 +390,19 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
       continue;
     }
     if (!entry) continue;
-    // A subagent's own background work is not the main agent's to collect.
-    if (entry.isSidechain === true) continue;
+    // A subagent's own background work is not the main agent's to collect —
+    // but a subagent handing its report back means it finished.
+    if (entry.isSidechain === true) {
+      const agentId = str(entry.agentId);
+      if (
+        agentId &&
+        entry.type === "assistant" &&
+        blocksOf(entry).some((b) => b.type === "tool_use" && b.name === "SubagentHandback")
+      ) {
+        handedBack.add(agentId);
+      }
+      continue;
+    }
 
     if (entry.type === "assistant") {
       for (const block of blocksOf(entry)) {
@@ -217,6 +412,7 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
         if (!id || !name) continue;
         const input = asRecord(block.input) ?? {};
         toolUses.set(id, { id, name, input });
+        toolUseLines.set(id, lineNo);
         // Anything this call named. The launching call cannot name its own task
         // id (the engine mints it afterwards), so there is no need to exclude
         // it from either set.
@@ -232,37 +428,49 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
 
     if (entry.type === "user") {
       const result = asRecord(entry.toolUseResult);
-      for (const block of blocksOf(entry)) {
+      const blocks = blocksOf(entry);
+      if (!blocks.some((b) => b.type === "tool_result")) {
+        // A message rather than a result: a nudge this runner sent, or a
+        // subagent's hand-back delivered as a user turn.
+        const text = userText(entry);
+        if (text.startsWith(NUDGE_HEADER)) nudges.push({ line: lineNo, text });
+        for (const sender of agentMessageSenders(entry, text)) notified.add(sender);
+        continue;
+      }
+      for (const block of blocks) {
         if (block.type !== "tool_result") continue;
         const forId = str(block.tool_use_id);
         if (!forId) continue;
         answered.add(forId);
         const call = toolUses.get(forId);
         if (!call) continue;
+        const content = resultText(block.content);
 
-        const taskId = result
-          ? ID_FIELDS.map((f) => str(result[f])).find(Boolean)
-          : undefined;
-        const outputPath = result ? str(result.backgroundOutputPath) : undefined;
-        const diesWithTurn = result?.backgroundEndsWithFinalResponse === true;
-        const isBackgroundShell = Boolean(taskId) || Boolean(outputPath);
-        const isBackgroundAgent =
-          BACKGROUND_AGENT_TOOLS.has(call.name) && call.input.run_in_background !== false;
-
-        if (isBackgroundShell || isBackgroundAgent) {
-          launches.push({
-            toolUseId: forId,
-            tool: call.name,
-            id: taskId,
-            outputPath,
-            diesWithTurn,
-          });
+        if (BACKGROUND_AGENT_TOOLS.has(call.name)) {
+          const launch = agentLaunch(call, result, content);
+          if (launch) launches.push({ toolUseId: forId, line: lineNo, ...launch });
+        } else {
+          const taskId = result
+            ? ID_FIELDS.map((f) => str(result[f])).find(Boolean)
+            : undefined;
+          const outputPath = result ? str(result.backgroundOutputPath) : undefined;
+          if (taskId || outputPath) {
+            launches.push({
+              toolUseId: forId,
+              line: lineNo,
+              tool: call.name,
+              id: taskId,
+              outputPath,
+              diesWithTurn: result?.backgroundEndsWithFinalResponse === true,
+            });
+          }
         }
 
         // A BashOutput that reported a terminal status is the result being
-        // read, which resolves whatever it was read for.
-        const content = typeof block.content === "string" ? block.content : "";
-        if (TERMINAL_STATUS.test(content)) {
+        // read, which resolves whatever it was read for. And the engine saying
+        // it has no such task means there is nothing left to collect: asking
+        // again would send the agent after output that does not exist.
+        if (TERMINAL_STATUS.test(content) || TASK_GONE.test(content)) {
           for (const value of Object.values(call.input)) {
             const s = str(value);
             if (s) notified.add(s);
@@ -276,6 +484,8 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
       const attachment = asRecord(entry.attachment);
       if (!attachment || attachment.type !== "queued_command") continue;
       const prompt = str(attachment.prompt) ?? "";
+      // A subagent's hand-back: its report reached the conversation.
+      for (const sender of agentMessageSenders(entry, prompt)) notified.add(sender);
       if (!TERMINAL_STATUS.test(prompt)) continue;
       anyTerminalNotification = true;
       for (const match of prompt.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)) {
@@ -284,11 +494,22 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
     }
   }
 
+  /** How many nudges after `line` named this work. */
+  const nudgesFor = (line: number, id: string | undefined, label: string): number =>
+    nudges.filter(
+      (n) => n.line > line && (id ? n.text.includes(`(id \`${id}\`)`) : n.text.includes(`: ${label}`))
+    ).length;
+
   const pending: PendingBackgroundWork[] = [];
   for (const launch of launches) {
+    if (launch.line < fromLine) continue;
     const call = toolUses.get(launch.toolUseId);
     const resolvedById = Boolean(
-      launch.id && (notified.has(launch.id) || stopped.has(launch.id))
+      launch.id &&
+        (notified.has(launch.id) ||
+          stopped.has(launch.id) ||
+          handedBack.has(launch.id) ||
+          finishedPerOwnTranscript(launch.id, subagentTranscripts))
     );
     // Substring rather than equality: the path is usually an argument inside a
     // longer command (`tail -f /tmp/.../abc.output`, or a `grep` of it), so an
@@ -305,12 +526,14 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
 
     if (resolvedById || resolvedByPath || resolvedByAnyNotification) continue;
 
+    const label = call ? labelFor(launch.tool, call.input) : launch.tool;
     pending.push({
       ...(launch.id ? { id: launch.id } : {}),
       tool: launch.tool,
-      label: call ? labelFor(launch.tool, call.input) : launch.tool,
+      label,
       ...(launch.outputPath ? { outputPath: launch.outputPath } : {}),
       diesWithTurn: launch.diesWithTurn,
+      nudges: nudgesFor(launch.line, launch.id, label),
     });
   }
 
@@ -322,10 +545,14 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
     if (answered.has(call.id)) continue;
     if (!BACKGROUND_AGENT_TOOLS.has(call.name)) continue;
     if (call.input.run_in_background === false) continue;
+    const line = toolUseLines.get(call.id) ?? 0;
+    if (line < fromLine) continue;
+    const label = labelFor(call.name, call.input);
     pending.push({
       tool: call.name,
-      label: labelFor(call.name, call.input),
+      label,
       diesWithTurn: false,
+      nudges: nudgesFor(line, undefined, label),
     });
   }
 
@@ -355,7 +582,7 @@ export function backgroundWorkNudge(pending: PendingBackgroundWork[]): string {
   const alive = pending.filter((w) => !w.diesWithTurn);
 
   const parts: string[] = [
-    "Your turn ended with background work that nobody collected:",
+    NUDGE_HEADER,
     "",
     pending.map(bullet).join("\n"),
     "",
