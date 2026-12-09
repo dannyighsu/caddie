@@ -50,7 +50,7 @@ A job's `action` decides what a tick does:
 |---|---|
 | `run` (default) | Launches a full agent run with the job's `prompt`. |
 | `notify` | Sends a message on the job's notification channel. No agent run. |
-| `command` | Runs a shell command (`lib/command-job.ts`). Stdout decides what happens next, per the job's `onOutput`: wake the agent, send a notification, or just log. **Empty stdout ends the tick** — which is the point: a frequent poller costs a subprocess per quiet tick instead of an agent turn. |
+| `command` | Runs a shell command (`lib/command-job.ts`). Stdout decides what happens next, per the job's `onOutput`: wake the agent, send a notification, or just log. **Empty stdout ends the tick** — which is the point: a frequent poller costs a subprocess per quiet tick instead of an agent turn. The command gets `PATH`/`HOME`/`LANG`/`TZ` plus only the variables the job names in `commandEnv`, each resolved from the portal's environment first and then `harness/agent/.env` (read per tick). |
 
 A `command` tick runs **in the portal process**, not inside an agent run, so it
 is not subject to the Claude Code hooks that police an agent's `bash`. It is

@@ -42,8 +42,9 @@ export interface CommandSpec {
   timeoutMs: number;
   onOutput: OnOutput;
   /**
-   * Names of environment variables to forward from the portal process. The
-   * command otherwise gets a minimal env — see `buildEnv`.
+   * Names of environment variables to forward to the command, resolved from
+   * the portal process first and the agent's `.env` second. The command
+   * otherwise gets a minimal env — see `buildEnv`.
    */
   env: string[];
 }
@@ -159,12 +160,24 @@ export function truncateOutput(
  *
  * The portal process holds every configured secret, and a command job is a
  * stored string that runs unattended — so the default is to forward nothing and
- * make each needed variable opt in by name on the job. A name that isn't set in
- * the portal's env is skipped rather than forwarded as undefined.
+ * make each needed variable opt in by name on the job.
+ *
+ * A named variable is looked up in the portal's own environment first, then in
+ * the agent's `.env` (`agentEnv`). The second source exists because the two
+ * stopped being the same place: a vault secret named `AGENT__<NAME>` lands only
+ * in `harness/agent/.env`, so a token an agent run can see was invisible to a
+ * command job on the same install, and the job failed every tick saying the
+ * variable wasn't set. The portal's env still wins where both have the name —
+ * a value put in `.env.local` on purpose is the more specific one.
+ *
+ * The opt-in model is unchanged: only names the job lists are looked up at all,
+ * so nothing else from the agent's `.env` reaches the command, and a name set in
+ * neither place is skipped rather than forwarded as undefined.
  */
 export function buildEnv(
   spec: CommandSpec,
-  source: NodeJS.ProcessEnv = process.env
+  source: NodeJS.ProcessEnv = process.env,
+  agentEnv: Record<string, string> = {}
 ): NodeJS.ProcessEnv {
   // A plain record, not NodeJS.ProcessEnv: Next.js types NODE_ENV as required
   // there, and this env deliberately omits it unless the job names it.
@@ -175,7 +188,7 @@ export function buildEnv(
     TZ: source.TZ,
   };
   for (const name of spec.env) {
-    const value = source[name];
+    const value = source[name] ?? agentEnv[name];
     if (value !== undefined) base[name] = value;
   }
   return base as NodeJS.ProcessEnv;
@@ -223,13 +236,22 @@ export function describeResult(result: CommandResult): string {
  *
  * The child is started in its own process group and the whole group is killed on
  * timeout, so a shell that spawned children doesn't leave them running.
+ *
+ * `opts.agentEnv` is the agent's `.env`, read by the caller for this run — see
+ * `buildEnv` for why there are two sources and which one wins. It is passed in
+ * rather than read here so this module stays free of filesystem and harness
+ * dependencies, and so the read happens per run: a vault pull that rewrites the
+ * agent's `.env` takes effect on the next tick without restarting the portal.
  */
-export function runCommand(spec: CommandSpec): Promise<CommandResult> {
+export function runCommand(
+  spec: CommandSpec,
+  opts: { agentEnv?: Record<string, string> } = {}
+): Promise<CommandResult> {
   return new Promise((resolvePromise) => {
     const child = spawn(spec.command, {
       cwd: spec.cwd,
       shell: true,
-      env: buildEnv(spec),
+      env: buildEnv(spec, process.env, opts.agentEnv),
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
