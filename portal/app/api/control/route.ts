@@ -34,7 +34,14 @@ import { sendMessage, replyInThread, uploadFile, recordOutboundSlackThread, isSl
 import { normalizeBlocks, withAttribution } from "@/lib/slack-blocks";
 import { sendTelegramMessage, isTelegramConfigured } from "@/lib/telegram";
 import { createAgentActivity } from "@/lib/linear";
-import { sendEmail, replyToEmail, recordEmailReply, isEmailConfigured, htmlToText } from "@/lib/email";
+import {
+  sendEmail,
+  replyToEmail,
+  recordEmailReply,
+  isEmailConfigured,
+  htmlToText,
+  type OutboundAttachment,
+} from "@/lib/email";
 import type { NotificationChannel } from "@/lib/notification-channels";
 import type { ReplyTarget } from "@/lib/messaging";
 import { freshestReplyTarget } from "@/lib/reply-targets";
@@ -127,6 +134,14 @@ interface ControlRequest {
   /** Additional email recipients, comma-separated (email channel only). */
   cc?: string;
   bcc?: string;
+  /**
+   * Files to attach to an outbound email (email channel only), sent as bytes
+   * for the same reason as `file` above — the portal never reads a
+   * caller-supplied path off disk, and a path would not resolve at all when
+   * the run lives in a container. The caller (harness/tools/email-mcp.mjs) is
+   * what turns workspace paths into these, and what enforces the size caps.
+   */
+  attachments?: OutboundAttachment[];
   /**
    * Continue an existing Gmail thread (email channel only) rather than starting
    * a new one — for a follow-up on a thread the agent itself opened. Without
@@ -705,6 +720,11 @@ async function executeNotify(req: ControlRequest): Promise<Record<string, unknow
     if (req.file) {
       return { success: false, error: "file attachments can't be scheduled; post them immediately" };
     }
+    // Same reason as `file`: the scheduled job payload carries text only, so
+    // the bytes would be dropped and the mail would go out without them.
+    if (req.attachments?.length) {
+      return { success: false, error: "email attachments can't be scheduled; send them immediately" };
+    }
     if (req.blocks) {
       return { success: false, error: "Block Kit blocks can't be scheduled; post them immediately" };
     }
@@ -846,6 +866,7 @@ async function executeNotify(req: ControlRequest): Promise<Record<string, unknow
       cc: req.cc,
       bcc: req.bcc,
       threadId: req.threadId,
+      attachments: req.attachments,
     });
     return {
       success: true,
@@ -854,6 +875,9 @@ async function executeNotify(req: ControlRequest): Promise<Record<string, unknow
       ...(req.cc && { cc: req.cc }),
       messageId: sent.messageId,
       threadId: sent.threadId,
+      ...(req.attachments?.length && {
+        attachments: req.attachments.map((a) => a.filename),
+      }),
     };
   }
 

@@ -21,8 +21,12 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { collectAttachments, MAX_ATTACHMENTS, MAX_TOTAL_BYTES } from "./email-attachments.mjs";
 
 const PORTAL_URL = process.env.PORTAL_URL || "http://localhost:3000";
+// The agent's working directory, injected by the launcher. Attachment paths
+// resolve inside it, so the tool cannot mail arbitrary files off the host.
+const WORKSPACE = process.env.CADDIE_WORKSPACE || process.cwd();
 
 const server = new Server(
   { name: "email", version: "0.1.0" },
@@ -40,6 +44,7 @@ const tools = [
       "Any reply the recipient sends comes back to you with the full thread history attached, so you don't need to restate context you've already sent. " +
       "`to`, `cc` and `bcc` each accept several addresses, so \"send this and copy me\" puts everyone on one thread. " +
       "Pass `html` instead of `message` when the mail benefits from real formatting. " +
+      "`attachments` takes workspace-relative file paths and sends the real files, so a photo or a PDF goes in the mail itself rather than as a link. " +
       "Returns the sent message's `messageId` and `threadId` — keep the `threadId` if you may need to follow up.",
     inputSchema: {
       type: "object",
@@ -94,6 +99,19 @@ const tools = [
           description:
             "The email body as plain text. Omit this if you are supplying `html` — the plain-text " +
             "version is then derived from your HTML automatically.",
+        },
+        attachments: {
+          description:
+            "Optional files to attach, as paths relative to your working directory (e.g. " +
+            "[\"runs/2026-12/9_wednesday/artifacts/photo.jpeg\"]). The files are sent with the " +
+            "message, so use this rather than describing a file you can't include. Paths must " +
+            `resolve inside your working directory; max ${MAX_ATTACHMENTS} files and ` +
+            `${MAX_TOTAL_BYTES} bytes total. A path that doesn't exist fails the call rather ` +
+            "than sending the mail without it.",
+          anyOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" } },
+          ],
         },
         html: {
           type: "string",
@@ -151,6 +169,19 @@ async function handleSendEmail(args) {
     };
   }
 
+  // Read the attachments before sending. A bad path has to fail the whole call:
+  // mail that went out silently missing its attachment is the bug this exists
+  // to prevent.
+  let attachments;
+  try {
+    attachments = await collectAttachments(WORKSPACE, args.attachments);
+  } catch (err) {
+    return {
+      content: [{ type: "text", text: `Email not sent: ${err.message}` }],
+      isError: true,
+    };
+  }
+
   // If this run was launched by a task, the harness passes the source-task facts
   // via CADDIE_THREAD_CONTEXT (inherited from the run env). Forward them so
   // the control API can attach them to the created thread for reply continuity.
@@ -173,6 +204,7 @@ async function handleSendEmail(args) {
       ...(threadId && { threadId }),
       ...(message && { message }),
       ...(html && { html }),
+      ...(attachments && { attachments }),
       ...(threadContext && { threadContext }),
     }),
   });
@@ -189,6 +221,9 @@ async function handleSendEmail(args) {
   // Hand back the ids: `threadId` is what a later turn passes to `send_email`
   // to follow up on this same thread rather than opening a second one.
   const recipients = to + (cc ? ` (cc ${cc})` : "") + (bcc ? ` (bcc ${bcc})` : "");
+  const attached = attachments?.length
+    ? ` with ${attachments.map((a) => a.filename).join(", ")} attached`
+    : "";
   const ids = [
     result.threadId ? `threadId: ${result.threadId}` : null,
     result.messageId ? `messageId: ${result.messageId}` : null,
@@ -201,7 +236,7 @@ async function handleSendEmail(args) {
       {
         type: "text",
         text:
-          `Email sent to ${recipients}.` +
+          `Email sent to ${recipients}${attached}.` +
           (ids ? `\n${ids}\nTo follow up in this same thread, call send_email again with threadId.` : ""),
       },
     ],
