@@ -3,7 +3,12 @@ import { execFileSync } from "child_process";
 import { mkdtemp, mkdir, rm, writeFile, readFile } from "fs/promises";
 import { tmpdir } from "os";
 import { dirname, resolve } from "path";
-import { createRemoteDispatcher, describeExecutorRefusal } from "./remote.js";
+import {
+  containerWarmupBackoff,
+  createRemoteDispatcher,
+  describeExecutorRefusal,
+  isContainerWarmupRefusal,
+} from "./remote.js";
 import { createRunner as makeRunner } from "./runner.js";
 import type { SecretPolicy } from "./secrets.js";
 import { projectDirFor, transcriptPath } from "./transcript.js";
@@ -618,6 +623,224 @@ describe("describeExecutorRefusal", () => {
 
   it("treats malformed JSON as text instead of throwing", () => {
     expect(describeExecutorRefusal(500, '{"error":', endpoint)).toContain('{"error":');
+  });
+});
+
+describe("a dispatch refused for want of a warm container", () => {
+  /**
+   * Cloudflare's placement refusal, verbatim from the failures of 2026-12-09
+   * UTC. Note it guesses at the concurrency ceiling in its own body and was
+   * wrong about it every time — the app allows 20 instances and 7 lanes were
+   * active. Matching on that text instead of the status would conflate it with
+   * the ceiling below.
+   */
+  const NO_INSTANCE =
+    "There is no Container instance available at this time. This is likely " +
+    "because you have reached your max concurrent instance count (set in " +
+    "wrangler config) or are you currently provisioning the Container.";
+
+  /** The real ceiling, which waiting cannot clear. */
+  const CEILING =
+    "Failed to start container: Maximum number of running container instances " +
+    "exceeded. Please wait for other instances to stop.";
+
+  const CONTROL_URL = "http://control.test/api/control";
+
+  const warmup = { status: 503, body: NO_INSTANCE };
+
+  /**
+   * An executor that refuses `POST /run` with `refusals`, in order, before
+   * accepting it — plus the local control API the warm-up notice goes to, so
+   * the test can count the notices.
+   */
+  function warmupService(refusals: { status: number; body: string }[]) {
+    const notices: Record<string, unknown>[] = [];
+    let attempts = 0;
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target === CONTROL_URL) {
+        notices.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      const path = target.replace("https://runner.test", "");
+      if (path === "/run" && init?.method === "POST") {
+        const refusal = refusals[attempts++];
+        if (refusal) return new Response(refusal.body, { status: refusal.status });
+        return new Response(JSON.stringify({ runId: "run-1" }), { status: 200 });
+      }
+      if (path.startsWith("/run/")) {
+        return new Response(JSON.stringify({ status: "done", result: okResult }), {
+          status: 200,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+    return { fetchImpl, notices, attempts: () => attempts };
+  }
+
+  /**
+   * The dispatcher with its clock replaced: `sleep` records the backoff and
+   * returns immediately, so a four-minute retry window costs the suite
+   * nothing and the schedule itself is what gets asserted. The retry is
+   * bounded by that schedule rather than by wall clock precisely so this
+   * works — see `containerWarmupBackoff`.
+   */
+  function warmupDispatcher(fetchImpl: typeof fetch) {
+    const slept: number[] = [];
+    const dispatch = createRemoteDispatcher({
+      endpoint: "https://runner.test",
+      token: "tok",
+      secrets: async () => ({ ANTHROPIC_API_KEY: "sk-x" }),
+      policy: async () => policy,
+      workspace: ORCHESTRATOR,
+      home,
+      controlUrl: CONTROL_URL,
+      pollIntervalMs: 0,
+      fetchImpl,
+      sleep: async (ms: number) => {
+        if (ms > 0) slept.push(ms);
+      },
+    });
+    return { dispatch, slept };
+  }
+
+  /** A run with a conversation to post the notice back to. */
+  const replying: AgentInput = {
+    ...input,
+    additionalEnv: {
+      CADDIE_REPLY_TARGET: JSON.stringify({ channel: "C123", ts: "1733.0001" }),
+    },
+  };
+
+  it("retries and runs the turn once an instance becomes available", async () => {
+    const svc = warmupService([warmup, warmup]);
+    const { dispatch, slept } = warmupDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(true);
+    expect(svc.attempts()).toBe(3);
+    expect(slept).toEqual([5_000, 10_000]);
+  });
+
+  it("gives up after the budget and says it retried, and for how long", async () => {
+    // More refusals than any schedule has attempts, so the bound under test is
+    // the dispatcher's and not the fake's.
+    const svc = warmupService(Array.from({ length: 200 }, () => warmup));
+    const { dispatch, slept } = warmupDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("503");
+    expect(result.error).toContain("Retried for");
+    expect(result.error).toContain("attempts");
+    // Bounded: one attempt per scheduled wait, plus the one that found no
+    // instance after the last of them.
+    const schedule = containerWarmupBackoff();
+    expect(svc.attempts()).toBe(schedule.length + 1);
+    expect(slept).toEqual(schedule);
+    // About four minutes of waiting, and never more.
+    const waited = slept.reduce((a, b) => a + b, 0);
+    expect(waited).toBeLessThanOrEqual(4 * 60 * 1000);
+    expect(waited).toBeGreaterThan(3 * 60 * 1000);
+  });
+
+  it("does not retry the concurrency ceiling, which is a 500", async () => {
+    const svc = warmupService([{ status: 500, body: CEILING }]);
+    const { dispatch, slept } = warmupDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("Maximum number of running container instances");
+    expect(result.error).not.toContain("Retried for");
+    expect(svc.attempts()).toBe(1);
+    expect(slept).toEqual([]);
+  });
+
+  it("does not retry a 503 that means the runner is misconfigured", async () => {
+    const svc = warmupService([{ status: 503, body: '{"error":"executor not configured"}' }]);
+    const { dispatch } = warmupDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("executor not configured");
+    expect(result.error).not.toContain("Retried for");
+    expect(svc.attempts()).toBe(1);
+  });
+
+  it("posts the warm-up notice once, however many attempts it takes", async () => {
+    const svc = warmupService(Array.from({ length: 200 }, () => warmup));
+    const { dispatch } = warmupDispatcher(svc.fetchImpl);
+
+    await dispatch.launch(replying);
+
+    expect(svc.notices).toHaveLength(1);
+    expect(svc.notices[0]).toMatchObject({
+      action: "reply",
+      message: expect.stringContaining("Warming up a container"),
+    });
+    // The destination is the orchestrator's own record, never the container's.
+    expect(svc.notices[0].replyTarget).toEqual({ channel: "C123", ts: "1733.0001" });
+  });
+
+  it("says nothing for a wait too short to be worth mentioning", async () => {
+    const svc = warmupService([warmup]);
+    const { dispatch } = warmupDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(replying);
+
+    expect(result.success).toBe(true);
+    expect(svc.notices).toEqual([]);
+  });
+
+  it("has nobody to notify on a run with no conversation", async () => {
+    const svc = warmupService([warmup, warmup, warmup, warmup]);
+    const { dispatch } = warmupDispatcher(svc.fetchImpl);
+
+    const result = await dispatch.launch(input);
+
+    expect(result.success).toBe(true);
+    expect(svc.notices).toEqual([]);
+  });
+});
+
+describe("isContainerWarmupRefusal", () => {
+  it("matches the placement 503 whatever its casing", () => {
+    expect(isContainerWarmupRefusal(503, "There is no Container instance available")).toBe(true);
+    expect(isContainerWarmupRefusal(503, "no container instance available at this time")).toBe(
+      true
+    );
+  });
+
+  it("refuses to match any other status with the same text", () => {
+    expect(isContainerWarmupRefusal(500, "There is no Container instance available")).toBe(false);
+    expect(isContainerWarmupRefusal(429, "There is no Container instance available")).toBe(false);
+  });
+
+  it("refuses to match another 503", () => {
+    expect(isContainerWarmupRefusal(503, '{"error":"executor not configured"}')).toBe(false);
+    expect(isContainerWarmupRefusal(503, "")).toBe(false);
+  });
+});
+
+describe("containerWarmupBackoff", () => {
+  it("never plans more waiting than the budget allows", () => {
+    const schedule = containerWarmupBackoff();
+    expect(schedule.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(4 * 60 * 1000);
+    expect(schedule.length).toBeGreaterThan(5);
+  });
+
+  it("backs off exponentially up to the cap and no further", () => {
+    expect(containerWarmupBackoff(100_000, 5_000, 20_000)).toEqual([
+      5_000, 10_000, 20_000, 20_000, 20_000, 20_000,
+    ]);
+  });
+
+  it("plans nothing when the budget cannot afford one wait", () => {
+    expect(containerWarmupBackoff(1_000, 5_000, 20_000)).toEqual([]);
   });
 });
 

@@ -647,6 +647,72 @@ Every request for one run must carry the same lane. A poll on the wrong lane
 reaches an instance that never had the run and reads as "the container slept
 mid-run".
 
+### Cold starts, and why a 503 is not the ceiling
+
+A lane that nobody has warmed does not start instantly, and for a while the
+harness treated the delay as a refusal. The two failures look almost identical
+and mean opposite things:
+
+| What came back | What it means | What happens |
+|---|---|---|
+| `503 (There is no Container instance available at this time…)` | Cloudflare has no warm instance *yet*. Clears on its own. | Retried, up to about four minutes |
+| `500 (Failed to start container: Maximum number of running container instances exceeded)` | `max_instances` is genuinely reached. | Fails immediately |
+
+The 503's own body guesses at the second explanation — "likely because you have
+reached your max concurrent instance count" — and on 2026-12-09 it was wrong
+every time: the app allows 20 instances and 7 lanes were active. **The status
+code is what distinguishes them**, so `isContainerWarmupRefusal`
+(`harness/src/executor/remote.ts`) matches on it and not on the body's theory.
+
+Why there is a gap at all: `scheduling_policy` is `default`, which keeps about
+*one* pre-warmed spare. A Durable Object claiming that spare triggers a
+replacement placement straight away, but the replacement is not usable until it
+has pulled the image — and that pull is nearly all of the wait. From the
+placement events (`GET
+/accounts/{id}/containers/applications/{app}/deployments`) on 2026-12-09 UTC:
+
+```
+SchedulerPlaced 06:15:25  →  ImagePulled 06:17:36  →  VMStarted 06:17:40   (pull 2m11s)
+SchedulerPlaced 06:20:16  →  ImagePulled 06:22:39  →  VMStarted 06:22:42   (pull 2m23s)
+```
+
+Pulls ranged from 1m46s to 2m27s; the VM itself boots in about three seconds.
+Four dispatch failures that evening (06:15:41, 06:20:10, 06:20:11, 06:20:33)
+all fell inside one of those gaps, and each one delivered nothing to the
+conversation. A 30–60 second retry window would have recovered none of them,
+which is why the budget is four minutes
+(`CONTAINER_WARMUP_BUDGET_MS`): exponential backoff from 5s, capped at 20s per
+step, with the number of attempts fixed by the schedule rather than by a clock.
+
+Three things that are part of the behaviour and not incidental:
+
+- **A retry cannot double-start a run.** The 503 comes from
+  `getContainer(...).fetch()` in `containers/worker/src/index.ts`, which fails
+  before the request reaches `containers/runner/server.mjs` at all — no run id,
+  no workspace claim, nothing started. Every refusal that *might* have been
+  accepted-then-reported fails through the ordinary path instead, immediately.
+- **The wait is not silence.** Once it is clear the wait will pass ~15 seconds,
+  the dispatcher posts one line into the conversation ("Warming up a
+  container…") through the same broker a run's own `reply` goes through, with
+  the destination supplied from the orchestrator's record. Once per dispatch,
+  not once per attempt, and not at all for a run with no conversation. This is a
+  second line after `CLOUD_TURN_ACK` (§ Telling the person a turn is working),
+  which the portal posts before launching and which cannot know a cold start is
+  coming.
+- **Running out of the window still fails.** It fails through the existing
+  refusal path, with the original 503 and how long it was retried for — so it
+  reads as what it was, and nobody spends the four minutes again by hand.
+
+**The real fix is a smaller image**, because the pull is the wait. What has been
+done is in `containers/Dockerfile`: the harness is compiled in a build stage so
+its TypeScript and test tooling never ship, the runtime install is `--prod`, and
+npm's cache no longer travels (it was 203 MB of it). What has deliberately *not*
+been done, because each needs a decision rather than a cleanup: Chromium (381
+MB, and runs use it for screenshots), the Claude Code binary (409 MB, which is
+the agent), `build-essential` (a repo's `pnpm install` can compile a native
+module), and the ParadeDB base, whose Postgres a repo's manifest pins by digest.
+Raising `CONTAINER_WARMUP_BUDGET_MS` is not an alternative to any of that.
+
 ## The coding sub-agent
 
 The `coding` profile is what an ephemeral run normally is: `executor:
