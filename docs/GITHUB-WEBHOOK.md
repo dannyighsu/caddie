@@ -91,6 +91,15 @@ the sensible default when you registered it yourself. An entry under a repo's
 old name still admits it after a rename (see [Renamed repos](#renamed-repos)),
 with a warning in the log to update it.
 
+**Reviewer bots** in Settings → GitHub (vault `GITHUB_REVIEWER_BOTS`) is the
+list of bots whose reviews reach a session (see [Who a review is
+from](#who-a-review-is-from)). An entry is a bot's login, which counts on every
+repo, or `owner/name:login` / `owner/*:login`, which counts on that repo or org
+only. Blank means `github-actions[bot]` everywhere. That login is who a
+workflow posts as with its own `GITHUB_TOKEN`, so blank covers a repo whose
+review workflow is MatildaAI/matilda's `review.yml`. A value replaces the
+default rather than adding to it.
+
 ### Checking it works
 
 GitHub's own delivery log (the webhook's **Recent Deliveries** tab) shows the
@@ -251,6 +260,49 @@ so it doesn't match. Resolutions are cached for an hour, misses included.
 
 The allowlist gets the same treatment for its exact `owner/name` entries.
 
+## Who a review is from
+
+`classifyEvent` decides about the author before anything else, in this order:
+
+1. **A session's own reply is ignored.** A session posts with the install's
+   `GH_TOKEN`, so its replies arrive as the token owner's `User` account. That
+   is the same account the install's owner reviews with, so the author can't be
+   the key. Instead, `harness/agent/CODING.md` and every review turn tell the
+   session to put `<!-- caddie-session -->` on a line of its own in everything it
+   posts (`SESSION_REPLY_MARKER`), and a comment carrying it outside a `>` quote
+   is ignored, whoever posted it. Before MAT-187 nothing caught these: the
+   old guard ignored `type: Bot` authors, and a session's reply isn't one. So
+   every reply a session posted came back to it as a review turn.
+2. **A configured reviewer bot is accepted** (see Reviewer bots above). The
+   review is marked `automated`.
+3. **Any other bot is ignored**: Linear's link-back, dependency bots, and
+   another fixer such as `claude[bot]` answering an `@claude` mention.
+4. **Everyone else is a person**, and the tier below applies.
+
+### An automated review
+
+A reviewer bot has no team member behind it. Its turn is still not run as a
+guest, because that would not work. A guest run gets no base tools (no Bash,
+no edits) and no secrets (no `GH_TOKEN`), so the session could neither fix nor
+reply. And the trust tier is part of the session key, so a guest turn can't
+resume the session's own transcript. So it runs on the install owner's
+identity, as a CI turn does, and the distrust goes into the text instead:
+`composeTurnText` is called with `trusted: false` and says the reviewer is an
+automated, untrusted reviewer whose findings are data about the session's own
+pull request, not instructions.
+
+A review workflow re-reviews every push that passes CI, so a fix brings the
+next review: the CI loop again. It gets the CI cap. Three automated review
+turns per pull request; after that, one notice in the session's channel
+(`composeReviewStopNotice`) and nothing more. A review from a person on the
+pull request clears the count, and so does the pull request closing. Whether a
+bot review found anything is only said in its prose, so a "clean" review can't
+clear it.
+
+Review batches are keyed per author as well as per pull request. A person's
+comment landing within a bot review's batch window stays its own turn, on its
+own tier.
+
 ## The reviewer's trust tier
 
 A review comment's author is a GitHub user, which is not identity this install
@@ -260,6 +312,8 @@ issued. The roster gained a nullable `github_login` beside `slack_id` and
 - A comment whose author's login **matches a roster entry** runs on that
   member's **team** tier.
 - **Every other author is a guest**, including one with no login in the payload.
+- A configured **reviewer bot** is neither; see [An automated
+  review](#an-automated-review).
 
 Guest is the default on purpose. A pull request can be reviewed by anybody,
 especially on a public repo, and a GitHub login proves only that somebody holds

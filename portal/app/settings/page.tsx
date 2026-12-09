@@ -157,7 +157,8 @@ export default function SettingsPage() {
           <>
             Register an organization webhook at &lt;PUBLIC_URL&gt;/api/github/webhook with this secret. Repos limit which
             ones are accepted, as owner/name or owner/* separated by commas; blank accepts every repo the webhook covers.
-            See docs/GITHUB-WEBHOOK.md.
+            Reviewer bots are the bots whose reviews reach a session, as a login or owner/name:login; blank means
+            github-actions[bot] on every repo. See docs/GITHUB-WEBHOOK.md.
           </>
         }
       />

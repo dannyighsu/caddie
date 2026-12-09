@@ -76,7 +76,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ status: "ignored" }, { status: 200 });
   }
 
-  const classified = classifyEvent(event, payload);
+  const classified = classifyEvent(event, payload, { reviewerBots: settings.reviewerBots });
   if (classified.kind === "ignored") {
     console.log(`[GitHub] Ignoring delivery: ${classified.reason}`);
     return NextResponse.json({ status: "ignored" }, { status: 200 });

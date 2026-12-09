@@ -28,5 +28,23 @@ export const GITHUB = {
         return bad ? { error: `"${bad}" isn't owner/name or owner/*` } : { value: entries.join(",") };
       },
     },
+    // Which bots' reviews reach a session — see `reviewerBotAllowed` in
+    // ./github-webhook. Blank means `github-actions[bot]` on every repo.
+    reviewerBots: {
+      label: "Reviewer bots",
+      optional: true,
+      placeholder: "github-actions[bot], owner/name:some-app[bot]",
+      // Normalized to the comma-separated form reviewerBotAllowed reads.
+      check: (value: string) => {
+        const entries = value.split(/[\s,]+/).filter(Boolean);
+        const bad = entries.find((e) => !REVIEWER_BOT_ENTRY.test(e));
+        return bad
+          ? { error: `"${bad}" isn't a bot login, owner/name:login or owner/*:login` }
+          : { value: entries.join(",") };
+      },
+    },
   },
-} satisfies IntegrationSpec<"webhookSecret" | "webhookRepos">;
+} satisfies IntegrationSpec<"webhookSecret" | "webhookRepos" | "reviewerBots">;
+
+/** `login`, `owner/name:login` or `owner/*:login`. Neither half can hold a colon. */
+const REVIEWER_BOT_ENTRY = /^(?:[\w.-]+\/(?:\*|[\w.-]+):)?[\w.-]+(?:\[bot\])?$/;

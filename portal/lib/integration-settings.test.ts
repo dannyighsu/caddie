@@ -38,7 +38,7 @@ test("the view never carries a secret, only whether it is set", () => {
 
 test("an unset integration is a blank, unconfigured view", () => {
   const v = viewOf(GITHUB, null);
-  assert.deepEqual(v, { values: { webhookRepos: "" }, secretsSet: { webhookSecret: false }, configured: false });
+  assert.deepEqual(v, { values: { webhookRepos: "", reviewerBots: "" }, secretsSet: { webhookSecret: false }, configured: false });
 });
 
 test("a blank secret keeps the stored one; a blank non-secret clears it", () => {
@@ -74,6 +74,20 @@ test("GitHub repos normalize to the comma list repoAllowed reads", () => {
   const s = ok(applyUpdate(GITHUB, null, { webhookSecret: "s", webhookRepos: "MatildaAI/*,  owner/name\nother/x" }));
   assert.equal(s.webhookRepos, "MatildaAI/*,owner/name,other/x");
   assert.match(err(applyUpdate(GITHUB, null, { webhookSecret: "s", webhookRepos: "just-a-name" })), /owner\/name/);
+});
+
+test("GitHub reviewer bots normalize to the comma list reviewerBotAllowed reads", () => {
+  const s = ok(
+    applyUpdate(GITHUB, null, {
+      webhookSecret: "s",
+      reviewerBots: "github-actions[bot],  MatildaAI/matilda:reviewer[bot]\nowner/*:x[bot]",
+    }),
+  );
+  assert.equal(s.reviewerBots, "github-actions[bot],MatildaAI/matilda:reviewer[bot],owner/*:x[bot]");
+  assert.match(
+    err(applyUpdate(GITHUB, null, { webhookSecret: "s", reviewerBots: "owner/name:" })),
+    /bot login/,
+  );
 });
 
 test("complete is null until every required field is set", () => {

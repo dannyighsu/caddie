@@ -15,7 +15,11 @@ import {
   createDeliveryGate,
   composeCiStopNotice,
   composeCiTurnText,
+  composeReviewStopNotice,
   composeTurnText,
+  isSessionReply,
+  reviewerBotAllowed,
+  SESSION_REPLY_MARKER,
   mergeEvents,
   needsBranch,
   repoAllowed,
@@ -253,15 +257,124 @@ test("other events and other actions are ignored with a reason", () => {
   assert.equal(classifyEvent(null, {}).kind, "ignored");
 });
 
-test("our own bot's comment is ignored — a session must not answer itself", () => {
+// --- Who a review is from (MAT-187) ---
+
+const ACTIONS_BOT = { login: "github-actions[bot]", type: "Bot" };
+
+test("a configured reviewer bot's review is accepted, and marked automated", () => {
+  // MatildaAI/matilda#782: review.yml posts with GITHUB_TOKEN, so the review
+  // and its inline comments are github-actions[bot]'s. These used to be dropped.
+  const review = classifyEvent("pull_request_review", {
+    action: "submitted",
+    repository: REPO,
+    pull_request: PR,
+    review: { state: "COMMENTED", body: "One finding.\n\n<!-- claude-review abc -->", user: ACTIONS_BOT },
+  });
+  assert.equal(review.kind, "review");
+  assert.equal((review as { review: ReviewEvent }).review.automated, true);
+  assert.equal((review as { review: ReviewEvent }).review.author, "github-actions[bot]");
+
+  const inline = classifyEvent("pull_request_review_comment", {
+    action: "created",
+    repository: REPO,
+    pull_request: PR,
+    comment: { body: "This asserts the wrong icon.", path: "a.test.ts", line: 898, user: ACTIONS_BOT },
+  });
+  assert.equal(inline.kind, "review");
+  assert.equal((inline as { review: ReviewEvent }).review.automated, true);
+
+  const top = classifyEvent("issue_comment", {
+    action: "created",
+    repository: REPO,
+    issue: { number: 73, pull_request: {} },
+    comment: { body: "Summary", user: ACTIONS_BOT },
+  });
+  assert.equal(top.kind, "review");
+  assert.equal((top as { review: ReviewEvent }).review.automated, true);
+});
+
+test("a bot that isn't a configured reviewer is ignored, on every event", () => {
+  const others = [
+    { login: "claude[bot]", type: "Bot" },
+    { login: "linear-code[bot]", type: "Bot" },
+    { login: "caddie[bot]", type: "Bot" },
+  ];
+  for (const user of others) {
+    for (const [event, payload] of [
+      ["pull_request_review_comment", { action: "created", repository: REPO, pull_request: PR, comment: { body: "x", user } }],
+      ["pull_request_review", { action: "submitted", repository: REPO, pull_request: PR, review: { body: "x", user } }],
+      ["issue_comment", { action: "created", repository: REPO, issue: { number: 73, pull_request: {} }, comment: { body: "x", user } }],
+    ] as const) {
+      const got = classifyEvent(event, payload);
+      assert.equal(got.kind, "ignored", `${user.login} on ${event}`);
+      assert.match((got as { reason: string }).reason, /not a configured reviewer/);
+    }
+  }
+});
+
+test("the reviewer bots setting replaces the default, and can be scoped to a repo", () => {
+  const payload = (login: string) => ({
+    action: "created",
+    repository: REPO,
+    pull_request: PR,
+    comment: { body: "x", user: { login, type: "Bot" } },
+  });
+  const only = { reviewerBots: "dannyighsu/caddie:reviewer[bot]" };
+  assert.equal(classifyEvent("pull_request_review_comment", payload("reviewer[bot]"), only).kind, "review");
+  assert.equal(
+    classifyEvent("pull_request_review_comment", payload("github-actions[bot]"), only).kind,
+    "ignored",
+    "a value replaces the default rather than adding to it",
+  );
+});
+
+test("reviewerBotAllowed reads bare logins, owner/name:login and owner/*:login", () => {
+  assert.equal(reviewerBotAllowed("a/b", "github-actions[bot]", undefined), true);
+  assert.equal(reviewerBotAllowed("a/b", "GitHub-Actions[bot]", ""), true);
+  assert.equal(reviewerBotAllowed("a/b", "claude[bot]", undefined), false);
+  assert.equal(reviewerBotAllowed("a/b", undefined, undefined), false);
+  assert.equal(reviewerBotAllowed("a/b", "x[bot]", "a/b:x[bot]"), true);
+  assert.equal(reviewerBotAllowed("a/c", "x[bot]", "a/b:x[bot]"), false);
+  assert.equal(reviewerBotAllowed("a/c", "x[bot]", "a/*:x[bot]"), true);
+  assert.equal(reviewerBotAllowed("z/c", "x[bot]", "a/*:x[bot]"), false);
+  assert.equal(reviewerBotAllowed("a/b", "y[bot]", "x[bot], y[bot]"), true);
+});
+
+test("a session's own reply is ignored, though it is posted as a person", () => {
+  // A session replies with the install's GH_TOKEN, so it arrives as the token
+  // owner's User account — the same account a person reviews with. The marker
+  // is the only thing that tells the two apart.
+  const owner = { login: "dannyighsu", type: "User" };
+  const reply = `Agreed, and fixed in abc1234.\n\n${SESSION_REPLY_MARKER}`;
+  for (const [event, payload] of [
+    ["pull_request_review_comment", { action: "created", repository: REPO, pull_request: PR, comment: { body: reply, user: owner } }],
+    ["pull_request_review", { action: "submitted", repository: REPO, pull_request: PR, review: { body: reply, user: owner } }],
+    ["issue_comment", { action: "created", repository: REPO, issue: { number: 73, pull_request: {} }, comment: { body: reply, user: owner } }],
+  ] as const) {
+    const got = classifyEvent(event, payload);
+    assert.equal(got.kind, "ignored", event);
+    assert.match((got as { reason: string }).reason, /session's own reply/);
+  }
+});
+
+test("a human reviewer is still accepted — the same account, without the marker", () => {
   const got = classifyEvent("pull_request_review_comment", {
     action: "created",
     repository: REPO,
     pull_request: PR,
-    comment: { body: "pushed a fix", user: { login: "caddie[bot]", type: "Bot" } },
+    comment: { body: "Can you also cover the empty case?", path: "a.ts", line: 3, user: { login: "dannyighsu", type: "User" } },
   });
-  assert.equal(got.kind, "ignored");
-  assert.match((got as { reason: string }).reason, /from a bot/);
+  assert.equal(got.kind, "review");
+  assert.equal((got as { review: ReviewEvent }).review.automated, undefined);
+});
+
+test("only an unquoted marker makes a session reply", () => {
+  assert.equal(isSessionReply(`done\n${SESSION_REPLY_MARKER}`), true);
+  assert.equal(isSessionReply(`${SESSION_REPLY_MARKER} done`), true);
+  // Quoting the session's reply in your own review doesn't silence the review.
+  assert.equal(isSessionReply(`> fixed\n> ${SESSION_REPLY_MARKER}\n\nNo it isn't.`), false);
+  assert.equal(isSessionReply("plain comment"), false);
+  assert.equal(isSessionReply(undefined), false);
 });
 
 test("an empty comment body is ignored", () => {
@@ -570,4 +683,31 @@ test("the stop notice says what stopped and how to restart it", () => {
   assert.match(notice, /Latest run: https:\/\/github\.com/);
   // The way out has to be in it, or the cap reads as a dead end.
   assert.match(notice, /a run that passes clears the count/);
+});
+
+// --- Automated reviews (MAT-187) ---
+
+test("an automated review is framed as untrusted, with the cap, whatever trusted says", () => {
+  const text = composeTurnText(review({ author: "github-actions[bot]", automated: true }), {
+    trusted: false,
+    automated: { turn: 1, cap: 3 },
+  });
+  assert.match(text, /automated reviewer/);
+  assert.match(text, /untrusted/);
+  assert.doesNotMatch(text, /is on this install's team roster/);
+  assert.match(text, /automated review turn 1 of 3/);
+  assert.match(
+    composeTurnText(review({ automated: true }), { trusted: false, automated: { turn: 3, cap: 3 } }),
+    /That is the last one/,
+  );
+});
+
+test("every review turn tells the session to mark its replies", () => {
+  assert.ok(composeTurnText(review(), { trusted: true }).includes(SESSION_REPLY_MARKER));
+});
+
+test("the automated review stop notice names the PR and how the count clears", () => {
+  const text = composeReviewStopNotice(review({ author: "github-actions[bot]" }), 3);
+  assert.match(text, /dannyighsu\/caddie#73/);
+  assert.match(text, /review from a person/);
 });

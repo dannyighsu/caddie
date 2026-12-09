@@ -45,6 +45,10 @@
  * PR update prompts a mergeability check (`checkMergeConflicts`) — and since
  * resolving one is another push, it is the other capped loop.
  *
+ * **A review from a reviewer bot** (MAT-187) is the third capped loop: the bot
+ * re-reviews every push that passes CI, so a fix brings the next review. It
+ * runs on the session's own identity, framed as untrusted — see `deliverReview`.
+ *
  * Every one of them finds its session through `findSessionAcrossRenames`, so a
  * repo renamed after its session opened still reaches it.
  */
@@ -61,6 +65,7 @@ import {
   composeClosedTurnText,
   composeConflictStopNotice,
   composeConflictTurnText,
+  composeReviewStopNotice,
   composeTurnText,
   createDeliveryGate,
   mergeEvents,
@@ -218,6 +223,12 @@ const GITHUB_CHANNEL = "slack" as const;
  * The window is short on purpose: a session should hear about a review within a
  * few seconds, and a comment left a minute later is genuinely a second piece of
  * feedback rather than part of the first.
+ *
+ * The key includes the author. A merged batch is delivered under its first
+ * event's author, and since reviewer bots are accepted (MAT-187) the turn's
+ * identity and framing follow that author — so a person's comment landing in
+ * the same few seconds as the bot's review must not be merged into it, or one
+ * would arrive under the other's trust tier.
  */
 const BATCH_MS = 4000;
 
@@ -246,6 +257,8 @@ export interface ReviewDeps {
    * Defaults to `flushArchive` — see ./session-close.
    */
   flushArchive?: (channel: string) => Promise<unknown>;
+  /** Overrides `BOT_REVIEW_CAP`. Tests only. */
+  botReviewCap?: number;
 }
 
 function batches(): Map<string, Batch> {
@@ -286,7 +299,7 @@ export async function handleGitHubReview(
   }
 
   const deliver = deps.deliver ?? ((merged: ReviewEvent) => deliverReview(merged, deps));
-  const key = `${event.repo.toLowerCase()}#${event.prNumber}`;
+  const key = `${event.repo.toLowerCase()}#${event.prNumber}@${event.author ?? "unknown"}`;
   const map = batches();
   const existing = map.get(key);
   if (existing) {
@@ -341,16 +354,57 @@ export async function deliverReview(
     return;
   }
 
-  const identity = resolveGitHubIdentity(event.author);
-  const trusted = identity.kind === "authenticated";
-  const text = composeTurnText(event, { trusted });
   const externalId = session.external_id;
+  const reviewKey = conflictKey(event.repo, event.prNumber);
+  const { tallies } = botReviewState();
+
+  // A person's review means somebody is in the loop again, so the bot gets its
+  // budget back.
+  if (!event.automated && tallies.delete(reviewKey)) {
+    console.log(`[GitHub Handler] ${reviewKey} reviewed by a person; automated review count cleared`);
+  }
+
+  let automated: { turn: number; cap: number } | undefined;
+  if (event.automated) {
+    const cap = deps.botReviewCap ?? BOT_REVIEW_CAP;
+    const tally = tallies.get(reviewKey) ?? { turns: 0, notified: false };
+    tally.turns += 1;
+    tallies.set(reviewKey, tally);
+    if (tally.turns > cap) {
+      if (!tally.notified) {
+        tally.notified = true;
+        console.warn(
+          `[GitHub Handler] ${event.author ?? "a reviewer bot"} has reviewed ${reviewKey} again after ` +
+            `${cap} turns; not starting another`,
+        );
+        const channel = codeChannelFromExternalId(externalId);
+        if (channel) await post(channel, composeReviewStopNotice(event, cap));
+      }
+      return;
+    }
+    automated = { turn: tally.turns, cap };
+  }
+
+  // A reviewer bot has no roster entry and no person behind it, so it can't be
+  // given a team member's tier — but a guest tier is unworkable: guest runs get
+  // no base tools and no secrets, so the session could neither edit, push nor
+  // reply, and a guest turn can't resume the session's own transcript (the
+  // trust tier is part of `sessionKeyOf`). So the turn runs on the session's own
+  // identity, as a CI turn does, and the untrusting is done where the text is
+  // read: `composeTurnText` frames the findings as data from an automated,
+  // untrusted reviewer. See docs/GITHUB-WEBHOOK.md.
+  const identity = event.automated
+    ? portalIdentity(defaultPortalOwner())
+    : resolveGitHubIdentity(event.author);
+  const trusted = !event.automated && identity.kind === "authenticated";
+  const text = composeTurnText(event, { trusted, ...(automated && { automated }) });
 
   console.log(
     `[GitHub Handler] ${event.event} on ${event.repo}#${event.prNumber} → session ${session.id} ` +
       `(${externalId}, branch ${event.branch}) author=${event.author ?? "unknown"} ` +
       `identity=${identity.kind}${identity.kind === "authenticated" ? `:${identity.userId}` : ""} ` +
-      `comments=${event.comments.length}`,
+      `comments=${event.comments.length}` +
+      (automated ? ` automated turn ${automated.turn}/${automated.cap}` : ""),
   );
 
   await startTurn({
@@ -366,6 +420,7 @@ export async function deliverReview(
       ...(event.state && { state: event.state }),
       author: event.author ?? "unknown",
       comments: String(event.comments.length),
+      ...(automated && { automatedTurn: String(automated.turn) }),
     },
     context: { originChannel: "slack" },
     deliveryMode: "auto",
@@ -453,6 +508,34 @@ function ciState(): { tallies: Map<string, CiTally>; firstRun: (id: string | nul
 
 function ciKey(run: WorkflowRunEvent): string {
   return `${run.repo.toLowerCase()}@${run.branch.toLowerCase()}#${run.workflow.toLowerCase()}`;
+}
+
+/**
+ * How many automated reviews of one pull request get a turn before this stops
+ * starting them — the CI cap, because it is the CI loop again. A reviewer bot
+ * such as MatildaAI/matilda's `review.yml` reviews every head that passes CI,
+ * so the session's fix is a push that brings the next review, and nothing in
+ * that loop is a person.
+ *
+ * Counted per pull request. A review from a person on it clears the count, and
+ * so does the pull request closing; a restart does too, as with CI. A "clean"
+ * review can't clear it, because whether a review found anything is only said
+ * in its prose.
+ */
+const BOT_REVIEW_CAP = CI_FAILURE_CAP;
+
+interface BotReviewTally {
+  /** Turns started for this PR's automated reviews since a person last reviewed it. */
+  turns: number;
+  /** Whether the channel has been told the cap was reached. */
+  notified: boolean;
+}
+
+/** On `globalThis`, and lost on restart, for the reasons `ciState` gives. */
+function botReviewState(): { tallies: Map<string, BotReviewTally> } {
+  const g = globalThis as { __caddieGitHubBotReviews?: { tallies: Map<string, BotReviewTally> } };
+  g.__caddieGitHubBotReviews ??= { tallies: new Map() };
+  return g.__caddieGitHubBotReviews;
 }
 
 /**
@@ -585,8 +668,10 @@ export async function handlePullRequestClosed(
   const post = deps.post ?? realPost;
   const flush = deps.flushArchive ?? realFlushArchive;
 
-  // Whatever happens next, this PR can no longer conflict.
+  // Whatever happens next, this PR can no longer conflict, and its automated
+  // reviews are over.
   conflictState().tallies.delete(conflictKey(pr.repo, pr.prNumber));
+  botReviewState().tallies.delete(conflictKey(pr.repo, pr.prNumber));
 
   const session = await findSession(pr.repo, pr.branch);
   const what = pr.merged ? "merge" : "close";
@@ -843,6 +928,12 @@ export function resetGitHubConflictState(): void {
 export function resetGitHubBatches(): void {
   for (const batch of batches().values()) clearTimeout(batch.timer);
   batches().clear();
+}
+
+/** Forget every automated review count. Tests only. */
+export function resetGitHubBotReviewState(): void {
+  const g = globalThis as { __caddieGitHubBotReviews?: unknown };
+  delete g.__caddieGitHubBotReviews;
 }
 
 /** Forget every failure count and handled run. Tests only. */
