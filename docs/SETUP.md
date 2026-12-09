@@ -84,7 +84,7 @@ The secret's name decides where it goes. The routing is
 | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET`, `LINEAR_WEBHOOK_SECRET` | Postgres, `app_settings` key `linear_config`: the OAuth app in Settings → Linear |
 | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_CODE_CHANNEL_PROFILE` | Postgres, `app_settings` key `slack_config`: Settings → Slack |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Postgres, `app_settings` key `langfuse_config`: Settings → Langfuse |
-| `GITHUB_WEBHOOK_SECRET`, `GITHUB_WEBHOOK_REPOS` | Postgres, `app_settings` key `github_config`: Settings → GitHub |
+| `GITHUB_WEBHOOK_SECRET`, `GITHUB_WEBHOOK_REPOS`, `GITHUB_REVIEWER_BOTS` | Postgres, `app_settings` key `github_config`: Settings → GitHub |
 | `PERSONA_MD` | `harness/agent/PERSONA.md` |
 | `GOOGLE_TOKENS_JSON` | `harness/credentials/google-calendar-tokens.json` |
 | `PRE_RUN` | `harness/agent/pre-run`, executable |
@@ -93,7 +93,8 @@ The secret's name decides where it goes. The routing is
 A settings group is written whole or not at all, through the same validation as
 its Settings page, so it needs every one of its required secrets and a reachable
 Postgres. The optional ones are `SLACK_SIGNING_SECRET`,
-`SLACK_CODE_CHANNEL_PROFILE`, `LANGFUSE_BASE_URL` and `GITHUB_WEBHOOK_REPOS`.
+`SLACK_CODE_CHANNEL_PROFILE`, `LANGFUSE_BASE_URL`, `GITHUB_WEBHOOK_REPOS` and
+`GITHUB_REVIEWER_BOTS`.
 
 These describe the machine, not the install, and never travel in either
 direction: `POSTGRES_URL`, `REDIS_URL`, `WORKSPACE_DIR`, `PORTAL_URL`,

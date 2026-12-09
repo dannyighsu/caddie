@@ -14,8 +14,10 @@ import assert from "node:assert/strict";
 import {
   deliverReview,
   handleGitHubReview,
+  handlePullRequestClosed,
   handleWorkflowRun,
   resetGitHubBatches,
+  resetGitHubBotReviewState,
   resetGitHubCiState,
   resolveGitHubIdentity,
   type ReviewDeps,
@@ -39,6 +41,7 @@ beforeEach(() => {
   primeTeamRoster(ROSTER);
   resetGitHubBatches();
   resetGitHubCiState();
+  resetGitHubBotReviewState();
 });
 
 const review = (over: Partial<ReviewEvent> = {}): ReviewEvent => ({
@@ -390,4 +393,85 @@ test("a session in a thread rather than a code channel has nowhere to post the c
   for (let i = 0; i < 4; i++) await handleWorkflowRun(ciRun(), { ...deps, cap: 3 });
   assert.equal(turns.length, 3);
   assert.deepEqual(posts, [], "no channel to warn in; the log is the record");
+});
+
+// --- Automated reviews (MAT-187) ---
+
+const botReview = (over: Partial<ReviewEvent> = {}): ReviewEvent =>
+  review({
+    author: "github-actions[bot]",
+    automated: true,
+    state: "commented",
+    body: "One finding.",
+    comments: [{ body: "This asserts the wrong icon.", path: "build.test.ts", line: 898 }],
+    ...over,
+  });
+
+test("a reviewer bot's review reaches the session, framed as untrusted, on the session's own identity", async () => {
+  // Not a guest: a guest run has no base tools and no GH_TOKEN, so it could
+  // neither fix nor reply, and it couldn't resume the session's transcript.
+  const { deps, turns } = spies(SESSION);
+  await deliverReview(botReview(), deps);
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].identity, {
+    kind: "authenticated",
+    userId: "danny",
+    channel: "portal",
+    rawSender: "control-portal",
+  });
+  const text = turns[0].text as string;
+  assert.match(text, /automated reviewer/);
+  assert.match(text, /untrusted/);
+  assert.doesNotMatch(text, /is on this install's team roster/);
+  assert.match(text, /automated review turn 1 of 3/);
+});
+
+test("automated reviews are capped per pull request, and the channel is told once", async () => {
+  const { deps, turns, posts } = spies(SESSION);
+  for (let i = 0; i < 5; i++) await deliverReview(botReview(), { ...deps, botReviewCap: 2 });
+  assert.equal(turns.length, 2);
+  assert.equal(posts.length, 1, "one notice, not one per review");
+  assert.equal(posts[0][0], "C0CQKFE3WP7");
+  assert.match(posts[0][1], /Automated reviews keep coming/);
+
+  // Another pull request has its own budget.
+  await deliverReview(botReview({ prNumber: 74, branch: "other" }), { ...deps, botReviewCap: 2 });
+  assert.equal(turns.length, 3);
+});
+
+test("a person's review clears the automated count, and is not itself counted", async () => {
+  const { deps, turns } = spies(SESSION);
+  const capped = { ...deps, botReviewCap: 1 };
+  await deliverReview(botReview(), capped);
+  await deliverReview(botReview(), capped);
+  assert.equal(turns.length, 1, "capped");
+  await deliverReview(review({ author: "dannyighsu" }), capped);
+  assert.equal(turns.length, 2, "the person's review is delivered");
+  await deliverReview(botReview(), capped);
+  assert.equal(turns.length, 3, "and the bot has its budget back");
+});
+
+test("closing the pull request clears the automated count", async () => {
+  const { deps, turns } = spies(SESSION);
+  const capped = { ...deps, botReviewCap: 1 };
+  await deliverReview(botReview(), capped);
+  await handlePullRequestClosed(
+    { repo: "dannyighsu/caddie", branch: "github-webhook-and-self-post-guard", prNumber: 73, merged: false },
+    deps,
+  );
+  const before = turns.length;
+  await deliverReview(botReview(), capped);
+  assert.equal(turns.length, before + 1);
+});
+
+test("a person's comment in a bot review's batch window stays its own turn", async () => {
+  // A merged batch is delivered under its first author, so mixing them would
+  // put one author's text on the other's trust tier.
+  const delivered: ReviewEvent[] = [];
+  const deps = { batchMs: 5, deliver: async (e: ReviewEvent) => void delivered.push(e) };
+  await handleGitHubReview(botReview(), deps);
+  await handleGitHubReview(review({ author: "dannyighsu", comments: [{ body: "and this" }] }), deps);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(delivered.map((e) => e.automated ?? false).sort(), [false, true]);
 });
