@@ -34,8 +34,9 @@
  * from there. The container never reaches the control API itself; see
  * ./control-broker.ts and MAT-161.
  *
- * **And it holds the run's agent process open, so the turn can be steered**
- * (MAT-177). The run is executed through `launchSession` rather than `launch`:
+ * **And it holds the agent process open — for the turn, so it can be steered
+ * (MAT-177), and then between turns, for as long as this instance lives
+ * (MAT-180).** The run is executed through `launchSession` rather than `launch`:
  * same placement, same policy, same skills, but the engine is fed on stdin
  * instead of by argument, which is the only way a message that arrives
  * mid-turn has anywhere to go. `steer()` injects it into that process as
@@ -44,6 +45,24 @@
  * clone and one transcript per container. A runtime that cannot hold a session
  * open falls back to the one-shot `launch`, and `steer()` then refuses, which
  * is what the dispatcher's floor is for.
+ *
+ * Keeping it open *past* the turn is MAT-180. The container is awake anyway —
+ * it sleeps after 30 idle minutes, not after a turn — so a second turn landing
+ * on this instance continues the conversation in the process that already holds
+ * it: no engine restart, no system prompt re-sent, and no transcript written
+ * out and read back in to say what the process never forgot. The two kinds of
+ * continuity are layered, not alternatives. Within one instance it is the held
+ * process; across instances (a container that slept, a turn placed on a fresh
+ * one) it is still `--resume` and the exported transcript, which is the floor
+ * this optimizes on top of and never replaces — hence the export at the end of
+ * every run, held session or not.
+ *
+ * What it is *not* is a second run. `start` still refuses while a run is in
+ * flight, a steer still has to find a turn actually running (`steer` reads the
+ * tracked run, and that is cleared the moment the turn ends), and a message
+ * arriving between turns is the next run of the lane rather than an injection
+ * into an idle process. One run at a time, one clone, one transcript — all
+ * untouched.
  *
  * Runs are tracked in memory by `runId` because the container is the thing that
  * holds them: it stays awake between turns (its inactivity timeout), and if it
@@ -74,7 +93,11 @@ import {
 } from "./attachments.js";
 import { createControlBroker } from "./control-broker.js";
 import { SECRETS_FILE } from "./secrets.js";
-import { exportSession, restoreSession } from "./transcript.js";
+import {
+  exportSession,
+  restoreSession,
+  type SessionTranscript,
+} from "./transcript.js";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
 import { trustWorkspace } from "./workspace-trust.js";
 import { writeSeededGitExclude } from "./seeded-paths.js";
@@ -103,9 +126,30 @@ export interface RunnerConfig {
    * problem — not the conversation, which lives on the orchestrator.
    */
   resultTtlMs?: number;
+  /**
+   * How long the held agent session may sit idle before its process is shut
+   * down. Defaults to this container's own sleep window.
+   */
+  heldSessionIdleMs?: number;
 }
 
 const DEFAULT_RESULT_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * How long the held session may sit idle — the container's own 30-minute
+ * `sleepAfter` (containers/worker/src/index.ts), deliberately the same figure.
+ *
+ * This is the ephemeral answer to `SESSION_IDLE_MS` in
+ * portal/lib/live-sessions.ts, and it is longer on purpose rather than by
+ * oversight. That five minutes bounds a subprocess on the orchestrator, a
+ * long-lived machine where an idle conversation holding the install's secrets
+ * in a process is a cost worth ending early. Here the process dies with the
+ * instance no matter what, and the instance is going to sleep at 30 minutes
+ * anyway — so shutting the engine down sooner buys nothing and costs the next
+ * turn a cold start. The two numbers are reconciled by each bounding its own
+ * host, and only one of them applies to any given session.
+ */
+const DEFAULT_HELD_SESSION_IDLE_MS = 30 * 60 * 1000;
 
 /** Quote a value for an `.env` line. */
 function envLine(name: string, value: string): string {
@@ -176,9 +220,24 @@ interface TrackedRun {
    * The live agent process this run is executing in, while it is running. What
    * `steer()` injects into, and null for a run executing one-shot because the
    * runtime cannot hold a session open. Cleared when the run ends, so a steer
-   * can never reach a process that has already answered.
+   * can never reach a process that has already answered — which is what keeps
+   * a session held open between turns (MAT-180) from being steerable while it
+   * sits idle. The process outlives the run; its *steerability* does not.
    */
   session?: LaunchedSession | null;
+}
+
+/** The engine process this container is holding, and what it may be reused for. */
+interface HeldSession {
+  session: LaunchedSession;
+  key: string;
+}
+
+/** Why a held session was not the one this run could continue. */
+interface HeldDecision {
+  reuse: boolean;
+  /** Null when there was nothing to refuse — no held session at all. */
+  refusal: string | null;
 }
 
 export function createRunner(config: RunnerConfig) {
@@ -189,6 +248,7 @@ export function createRunner(config: RunnerConfig) {
     home,
     controlUrl,
     resultTtlMs = DEFAULT_RESULT_TTL_MS,
+    heldSessionIdleMs = DEFAULT_HELD_SESSION_IDLE_MS,
   } = config;
 
   const runs = new Map<string, TrackedRun>();
@@ -227,18 +287,121 @@ export function createRunner(config: RunnerConfig) {
   }
 
   /**
-   * Run the turn, with the engine process held open so it can be steered.
+   * The engine process this container is holding between turns, or null.
+   *
+   * One, not a map: the container has one workspace and one Claude config
+   * directory, so it can only ever hold the conversation of the lane it serves.
+   * Nothing here persists — the instance sleeping is what ends it, and the
+   * orchestrator's transcript is what continues it afterwards.
+   */
+  let held: HeldSession | null = null;
+
+  /**
+   * What the held session may be reused for.
+   *
+   * The ephemeral counterpart of `SessionKey` in portal/lib/live-sessions.ts,
+   * and for the same reason: the trust tier and the profile chose the
+   * capabilities, the secrets, the permission policy and the system prompt that
+   * were baked into this process when it started, and none of them can be
+   * changed afterwards. A run under a different key is therefore not this
+   * process's to execute, however convenient the reuse would be. The lane is in
+   * the key as a floor rather than because it is expected to vary: one lane is
+   * one container, so a differing lane means something upstream is wrong and
+   * the right response is a fresh process, not a shared one.
+   *
+   * Delivery mode and executor, the other two halves of `SessionKey`, are
+   * constant here — the portal forces `auto` for every ephemeral conversation,
+   * and everything in this file is `ephemeral` by definition.
+   */
+  function heldSessionKey(input: AgentInput): string {
+    return [
+      input.identity.trustTier,
+      input.profile ?? "(base)",
+      input.lane ?? "(default)",
+    ].join("|");
+  }
+
+  /**
+   * Is the session this container is holding the one this run asks to continue?
+   *
+   * Three conditions, each necessary:
+   *
+   *   - **The orchestrator asked to resume a session at all.** `sessionId` is
+   *     the authority on what this turn is carrying: the portal sends the new
+   *     message alone *because* it decided to resume, and sends the thread
+   *     rendered as text when it didn't (portal/lib/session-resume.ts). So a
+   *     run that arrives cold must get a cold process — feeding a rendered
+   *     thread to the process that lived through it replays the conversation at
+   *     itself, which is the one way to make continuity worse than not having
+   *     it. The prompt and the process are one decision, taken on the
+   *     orchestrator; this only honours it.
+   *   - **It is this very session.** The held process *is* its transcript. A
+   *     different session id is a different conversation, and it has to be
+   *     resumed from the file the request brought.
+   *   - **The key matches.** See `heldSessionKey`.
+   */
+  function heldSessionFor(input: AgentInput): HeldDecision {
+    if (!held) return { reuse: false, refusal: null };
+    if (held.session.closed) return { reuse: false, refusal: "its process has exited" };
+    if (!input.sessionId) {
+      return {
+        reuse: false,
+        refusal:
+          "this turn arrived with no session to continue, so it carries the " +
+          "thread as text and needs a process that hasn't heard it",
+      };
+    }
+    if (input.sessionId !== held.session.sessionId) {
+      return {
+        reuse: false,
+        refusal: `it is session ${held.session.sessionId}, and this turn continues ${input.sessionId}`,
+      };
+    }
+    const key = heldSessionKey(input);
+    if (held.key !== key) {
+      return { reuse: false, refusal: `it ran as ${held.key}, and this turn is ${key}` };
+    }
+    return { reuse: true, refusal: null };
+  }
+
+  /** Close the held session and forget it. Never throws. */
+  async function dropHeldSession(why: string): Promise<void> {
+    const current = held;
+    held = null;
+    if (!current) return;
+    console.log(
+      `[Runner] Closing the held session ${current.session.sessionId}: ${why}`
+    );
+    await current.session.close().catch((err) => {
+      console.warn(
+        `[Runner] Couldn't close the held session: ` +
+          `${err instanceof Error ? err.message : err}`
+      );
+    });
+  }
+
+  /**
+   * Run the turn, in the engine process this container holds open.
    *
    * `launchSession` is the same run as `launch` — same placement check, same
    * capabilities, same permission policy, same prompt composition — differing
-   * only in that the engine reads its messages from stdin. That difference is
-   * the entire feature: a message arriving while this turn works has somewhere
-   * to go (`steer`), instead of being refused and dropped.
+   * only in that the engine reads its messages from stdin. That difference
+   * buys two things: a message arriving while this turn works has somewhere to
+   * go (`steer`) instead of being refused and dropped, and the process can be
+   * left running afterwards for the lane's next turn (MAT-180).
+   *
+   * Which is this turn's first job: decide whether the session already here is
+   * the one to continue, and *restore the transcript only if it isn't*. Those
+   * are deliberately one step, in this order, with no await between the check
+   * and the use of what it found. Restoring a transcript over a session whose
+   * engine is still appending to that same file would corrupt the conversation
+   * it is trying to preserve — so a reused session doesn't restore, and a
+   * session that is dropped is closed before the file is written.
    *
    * The session is registered on the tracked run *before* the first message, so
-   * a steer that arrives in the first seconds of a long turn finds it. It is
-   * closed, and unregistered, in the `finally` — a run that has answered must
-   * not be steerable.
+   * a steer that arrives in the first seconds of a long turn finds it, and
+   * unregistered in the `finally` — a run that has answered must not be
+   * steerable, even though its process is still up.
    *
    * Falls back to the one-shot `launch` when a session can't be opened at all:
    * a runtime with no streaming input, an engine that wouldn't start, or a run
@@ -249,21 +412,70 @@ export function createRunner(config: RunnerConfig) {
    * result with its own message, which is better than this guessing which kind
    * of throw it was holding.
    */
-  async function runTurn(runId: string, input: AgentInput): Promise<AgentResult> {
+  async function runTurn(
+    runId: string,
+    input: AgentInput,
+    transcript?: SessionTranscript
+  ): Promise<AgentResult> {
     const { prompt, ...sessionInput } = input;
+    const decision = heldSessionFor(input);
     let session: LaunchedSession | null = null;
-    try {
-      // `idleTimeoutMs: 0` disables the idle shutdown: this session's lifetime
-      // is exactly this run's, and it is closed below. An idle timer would
-      // otherwise race the turn's own completion.
-      session = (await launcher.launchSession?.(sessionInput, { idleTimeoutMs: 0 })) ?? null;
-    } catch (err) {
-      console.warn(
-        `[Runner] Run ${runId} could not hold a session open, so this turn ` +
-          `cannot be steered: ${err instanceof Error ? err.message : err}`
+
+    if (decision.reuse && held) {
+      console.log(
+        `[Runner] Run ${runId} continues the session this container is already ` +
+          `holding (${held.session.sessionId})` +
+          (transcript ? " — not restoring the transcript it travelled with" : "")
       );
+      session = held.session;
+    } else {
+      if (decision.refusal) await dropHeldSession(decision.refusal);
+      if (transcript) {
+        const path = await restoreSession(transcript, { workspace, home });
+        console.log(`[Runner] Restored session ${transcript.sessionId} to ${path}`);
+      }
+      try {
+        // The idle bound is the container's, not the turn's: this process is
+        // meant to outlive the run. The launcher's own timer never fires with a
+        // turn in flight, so it cannot race the turn's completion the way a
+        // short timeout once could.
+        const opened =
+          (await launcher.launchSession?.(sessionInput, {
+            idleTimeoutMs: heldSessionIdleMs,
+            onExit: (reason) => {
+              console.log(
+                `[Runner] The held session ended (${reason}); the next turn ` +
+                  `will start a fresh one`
+              );
+              if (held?.session.closed) held = null;
+            },
+          })) ?? null;
+        if (opened) {
+          held = { session: opened, key: heldSessionKey(input) };
+          session = opened;
+        }
+      } catch (err) {
+        console.warn(
+          `[Runner] Run ${runId} could not hold a session open, so this turn ` +
+            `cannot be steered: ${err instanceof Error ? err.message : err}`
+        );
+      }
     }
     if (!session) return launcher.launch(input);
+
+    // The held session's idle timer could in principle have fired in the
+    // moment between the check above and here. One-shot is then the honest
+    // answer, and a correct one: the engine wrote its transcript to this
+    // container's own disk as it went, so `--resume` inside `launch` finds the
+    // conversation without anything being restored.
+    if (session.closed) {
+      console.warn(
+        `[Runner] The held session closed before run ${runId} could send to ` +
+          `it; running one-shot against the transcript it left on disk`
+      );
+      held = null;
+      return launcher.launch(input);
+    }
 
     const tracked = runs.get(runId);
     if (tracked) runs.set(runId, { ...tracked, session });
@@ -273,14 +485,10 @@ export function createRunner(config: RunnerConfig) {
       });
       return turn.result;
     } finally {
+      // Unregistered, not closed. The process stays up for the lane's next
+      // turn; what ends here is this run's claim on it.
       const current = runs.get(runId);
       if (current) runs.set(runId, { ...current, session: null });
-      await session.close().catch((err) => {
-        console.warn(
-          `[Runner] Couldn't close the session for run ${runId}: ` +
-            `${err instanceof Error ? err.message : err}`
-        );
-      });
     }
   }
 
@@ -349,11 +557,11 @@ export function createRunner(config: RunnerConfig) {
               : "")
         );
       }
-      if (request.transcript) {
-        const path = await restoreSession(request.transcript, { workspace, home });
-        console.log(`[Runner] Restored session ${request.transcript.sessionId} to ${path}`);
-      }
-      result = await runTurn(runId, input);
+      // The transcript is handed to `runTurn` rather than restored here: it is
+      // only needed when the session isn't already open in this container, and
+      // writing it over a live engine's own file is the one thing that would
+      // lose the conversation. See `runTurn`.
+      result = await runTurn(runId, input, request.transcript);
     } catch (err) {
       const message = err instanceof Error ? err.stack || err.message : String(err);
       console.error(`[Runner] Run ${runId} threw: ${message}`);
