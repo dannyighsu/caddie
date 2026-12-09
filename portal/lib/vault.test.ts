@@ -32,6 +32,11 @@ test("routes each kind of vault name to its destination", () => {
     field: "clientSecret",
   });
   assert.equal(routeOf("PERSONA_MD").kind, "file");
+  assert.deepEqual(routeOf("SECRETS_LOCAL_JSON"), {
+    kind: "file",
+    path: "harness/secrets.local.json",
+    mode: 0o644,
+  });
   assert.deepEqual(routeOf("POSTGRES_URL"), { kind: "per-machine", name: "POSTGRES_URL" });
 });
 

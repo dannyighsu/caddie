@@ -5,6 +5,8 @@ import {
   hostOnlyRefs,
   loadSecretPolicy,
   provisionRunEnv,
+  SECRET_POLICY_FILE,
+  SECRET_POLICY_LOCAL_FILE,
   secretScope,
   type SecretPolicy,
 } from "./secrets.js";
@@ -54,6 +56,129 @@ describe("loadSecretPolicy", () => {
 
   it("is deny-all when the file is malformed", async () => {
     mockReadFile.mockImplementation(async () => "{ not json");
+    await expect(loadSecretPolicy("/harness")).resolves.toEqual(DENY_ALL_POLICY);
+  });
+});
+
+describe("loadSecretPolicy with an install's own overlay", () => {
+  /**
+   * Serve the two policy files separately. Anything not named is ENOENT with
+   * the `code` the real `readFile` sets, because "the overlay isn't there" and
+   * "the overlay is unreadable" are deliberately different answers.
+   */
+  function onDisk(files: Partial<Record<string, unknown>>): void {
+    mockReadFile.mockImplementation((async (path: string) => {
+      for (const [name, content] of Object.entries(files)) {
+        if (!path.endsWith(name)) continue;
+        return typeof content === "string" ? content : JSON.stringify(content);
+      }
+      const err = new Error(`ENOENT: no such file, open '${path}'`);
+      (err as NodeJS.ErrnoException).code = "ENOENT";
+      throw err;
+    }) as never);
+  }
+
+  const committed = {
+    exportable: { CLAUDE_CODE_OAUTH_TOKEN: "the subscription a container can't inherit" },
+    conflicts: { ANTHROPIC_API_KEY: "CLAUDE_CODE_OAUTH_TOKEN" },
+    harnessProvided: ["HARNESS_ROOT"],
+  };
+
+  it("is the committed policy when the install has no overlay", async () => {
+    onDisk({ [SECRET_POLICY_FILE]: committed });
+    const policy = await loadSecretPolicy("/harness");
+    expect(policy.exportable).toEqual(committed.exportable);
+    expect(policy.conflicts).toEqual(committed.conflicts);
+    expect(policy.harnessProvided).toEqual(["HARNESS_ROOT"]);
+  });
+
+  it("exports the install's own secret without touching the committed file", async () => {
+    // The case this exists for: a secret no other install has heard of.
+    onDisk({
+      [SECRET_POLICY_FILE]: committed,
+      [SECRET_POLICY_LOCAL_FILE]: {
+        exportable: { VENDOR_CLI_TOKEN: "vendor CLI session a coding run needs" },
+      },
+    });
+    const policy = await loadSecretPolicy("/harness");
+    expect(secretScope("VENDOR_CLI_TOKEN", policy)).toBe("exportable");
+    expect(secretScope("CLAUDE_CODE_OAUTH_TOKEN", policy)).toBe("exportable");
+    const { env, withheld } = provisionRunEnv({
+      executor: "ephemeral",
+      secrets: { VENDOR_CLI_TOKEN: "tok-x", NOTION_INTERNAL_TOKEN: "ntn-x" },
+      policy,
+    });
+    expect(env).toEqual({ VENDOR_CLI_TOKEN: "tok-x" });
+    expect(withheld).toEqual(["NOTION_INTERNAL_TOKEN"]);
+  });
+
+  it("still keeps everything the install didn't name at home", async () => {
+    onDisk({
+      [SECRET_POLICY_FILE]: committed,
+      [SECRET_POLICY_LOCAL_FILE]: { exportable: { VENDOR_CLI_TOKEN: "one integration" } },
+    });
+    const policy = await loadSecretPolicy("/harness");
+    for (const name of ["NOTION_INTERNAL_TOKEN", "GOOGLE_CLIENT_SECRET", "SLACK_BOT_TOKEN"]) {
+      expect(secretScope(name, policy), `${name} must stay host-only`).toBe("host");
+    }
+  });
+
+  it("drops an entry with no stated reason rather than exporting it", async () => {
+    // One line in a file is a low enough bar that the line can say why.
+    onDisk({
+      [SECRET_POLICY_FILE]: committed,
+      [SECRET_POLICY_LOCAL_FILE]: {
+        exportable: { QUIET_TOKEN: "   ", TYPED_WRONG: 1, FINE: "says what it's for" },
+      },
+    });
+    const policy = await loadSecretPolicy("/harness");
+    expect(secretScope("QUIET_TOKEN", policy)).toBe("host");
+    expect(secretScope("TYPED_WRONG", policy)).toBe("host");
+    expect(secretScope("FINE", policy)).toBe("exportable");
+  });
+
+  it("lets the install add a conflict, and restate a committed reason", async () => {
+    onDisk({
+      [SECRET_POLICY_FILE]: committed,
+      [SECRET_POLICY_LOCAL_FILE]: {
+        exportable: { CLAUDE_CODE_OAUTH_TOKEN: "this install's own wording" },
+        conflicts: { VENDOR_STAGING_TOKEN: "VENDOR_CLI_TOKEN" },
+      },
+    });
+    const policy = await loadSecretPolicy("/harness");
+    expect(policy.exportable.CLAUDE_CODE_OAUTH_TOKEN).toBe("this install's own wording");
+    expect(policy.conflicts).toEqual({
+      ANTHROPIC_API_KEY: "CLAUDE_CODE_OAUTH_TOKEN",
+      VENDOR_STAGING_TOKEN: "VENDOR_CLI_TOKEN",
+    });
+  });
+
+  it("ignores harnessProvided from the overlay — that's an export with no reason", async () => {
+    // `secretScope` treats a harness-provided name as exportable, so this
+    // would otherwise be a way to ship a secret without saying why.
+    onDisk({
+      [SECRET_POLICY_FILE]: committed,
+      [SECRET_POLICY_LOCAL_FILE]: { harnessProvided: ["NOTION_INTERNAL_TOKEN"] },
+    });
+    const policy = await loadSecretPolicy("/harness");
+    expect(policy.harnessProvided).toEqual(["HARNESS_ROOT"]);
+    expect(secretScope("NOTION_INTERNAL_TOKEN", policy)).toBe("host");
+  });
+
+  it("is deny-all when the overlay exists but is malformed", async () => {
+    // Not a fallback to the committed policy: that would leave the install's
+    // own secret silently unexported while every cloud run kept working.
+    onDisk({ [SECRET_POLICY_FILE]: committed, [SECRET_POLICY_LOCAL_FILE]: "{ not json" });
+    await expect(loadSecretPolicy("/harness")).resolves.toEqual(DENY_ALL_POLICY);
+  });
+
+  it("is deny-all when the overlay is there but can't be read", async () => {
+    mockReadFile.mockImplementation((async (path: string) => {
+      if (path.endsWith(SECRET_POLICY_FILE)) return JSON.stringify(committed);
+      const err = new Error("EACCES: permission denied");
+      (err as NodeJS.ErrnoException).code = "EACCES";
+      throw err;
+    }) as never);
     await expect(loadSecretPolicy("/harness")).resolves.toEqual(DENY_ALL_POLICY);
   });
 });

@@ -30,6 +30,24 @@ import type { ExecutorClass } from "./types.js";
 export const SECRET_POLICY_FILE = "secrets.json";
 
 /**
+ * The install's own additions to that policy, beside it and untracked.
+ *
+ * `secrets.json` is shared by every install, so it can only name the secrets
+ * every install has — model credentials and a git token. An install with its
+ * own integration had no way to port that secret to its cloud runs except by
+ * editing a committed file, which means carrying a local diff on a repo that
+ * upgrades by `git pull` and re-resolving it on every upgrade. In practice that
+ * means the secret never travels and the capability that needs it is refused
+ * ephemeral placement forever.
+ *
+ * So the policy is the committed file plus this one. Same shape, same
+ * default-deny, same requirement that every exported name state why — an
+ * overlay is a shorter list, not a weaker one. It holds names and reasons only,
+ * exactly like the file it extends; the values stay in `harness/agent/.env`.
+ */
+export const SECRET_POLICY_LOCAL_FILE = "secrets.local.json";
+
+/**
  * The agent's own secrets: API tokens its jobs use, as `NAME=value` lines in
  * the agent directory. Not tracked (gitignored by `.env*`), and kept apart from
  * the portal's `.env.local` so the agent's environment holds only what was put
@@ -75,38 +93,120 @@ export const DENY_ALL_POLICY: SecretPolicy = {
   harnessProvided: [],
 };
 
-/**
- * Read `harness/secrets.json`.
- *
- * A missing or malformed policy file is deny-all, not allow-all: the failure
- * mode of a typo in this file is "cloud runs can't start", never "the install's
- * Google credentials went to a container".
- */
-export async function loadSecretPolicy(harnessRoot: string): Promise<SecretPolicy> {
-  let raw: unknown;
+/** One policy file's contents, or why it isn't there. */
+type PolicyRead =
+  | { found: true; obj: Partial<SecretPolicy> }
+  | { found: false; absent: boolean; why: string };
+
+async function readPolicyFile(path: string): Promise<PolicyRead> {
+  let text: string;
   try {
-    raw = JSON.parse(await readFile(resolve(harnessRoot, SECRET_POLICY_FILE), "utf-8"));
+    text = await readFile(path, "utf-8");
   } catch (err) {
-    console.warn(
-      `[Secrets] Couldn't read ${SECRET_POLICY_FILE} (${
-        err instanceof Error ? err.message : err
-      }) — treating every value as host-only.`
-    );
-    return DENY_ALL_POLICY;
+    const absent = (err as NodeJS.ErrnoException)?.code === "ENOENT";
+    return { found: false, absent, why: err instanceof Error ? err.message : String(err) };
   }
-  const obj = (raw ?? {}) as Partial<SecretPolicy>;
+  try {
+    return { found: true, obj: (JSON.parse(text) ?? {}) as Partial<SecretPolicy> };
+  } catch (err) {
+    // Present but unparseable is never "absent": somebody meant to say
+    // something here and the file doesn't say it.
+    return {
+      found: false,
+      absent: false,
+      why: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** The `name -> reason` entries of one `exportable` block that are usable. */
+function readExportable(obj: Partial<SecretPolicy>, file: string): Record<string, string> {
   const exportable: Record<string, string> = {};
   for (const [name, reason] of Object.entries(obj.exportable ?? {})) {
-    if (typeof reason === "string") exportable[name] = reason;
+    // A stated reason is the whole discipline of this file: the point of
+    // porting a secret being one line is that the line says why. An entry
+    // without one is dropped rather than honoured, because an export nobody
+    // can account for is the thing the file exists to prevent.
+    if (typeof reason === "string" && reason.trim().length > 0) {
+      exportable[name] = reason;
+      continue;
+    }
+    console.warn(
+      `[Secrets] ${file} lists ${name} with no stated reason — not exporting it. ` +
+        `Give it one sentence saying what a cloud run needs it for.`
+    );
   }
+  return exportable;
+}
+
+function readConflicts(obj: Partial<SecretPolicy>): Record<string, string> {
   const conflicts: Record<string, string> = {};
   for (const [loser, winner] of Object.entries(obj.conflicts ?? {})) {
     if (typeof winner === "string") conflicts[loser] = winner;
   }
+  return conflicts;
+}
+
+/**
+ * Read the export policy: `harness/secrets.json`, plus this install's
+ * `harness/secrets.local.json` if it has one.
+ *
+ * A missing or malformed policy file is deny-all, not allow-all: the failure
+ * mode of a typo in this file is "cloud runs can't start", never "the install's
+ * Google credentials went to a container". That holds for the overlay too — an
+ * overlay that is *absent* is the normal case and means "no local additions",
+ * but one that exists and can't be read is a deny-all with the reason logged.
+ * Falling back to the committed policy there would be the worst of the three
+ * outcomes: the install's own secret quietly stops travelling, every cloud run
+ * keeps working, and nothing anybody reads says why.
+ *
+ * The overlay may add to `exportable` and `conflicts`, and may restate a
+ * committed name's reason. It may **not** add to `harnessProvided`, which is
+ * also an export path (see `secretScope`) but a bare list of names with no
+ * reason attached. Everything an install exports goes through the one door
+ * that makes it say why.
+ */
+export async function loadSecretPolicy(harnessRoot: string): Promise<SecretPolicy> {
+  const base = await readPolicyFile(resolve(harnessRoot, SECRET_POLICY_FILE));
+  if (!base.found) {
+    console.warn(
+      `[Secrets] Couldn't read ${SECRET_POLICY_FILE} (${base.why}) — ` +
+        `treating every value as host-only.`
+    );
+    return DENY_ALL_POLICY;
+  }
+
+  const policy: SecretPolicy = {
+    exportable: readExportable(base.obj, SECRET_POLICY_FILE),
+    conflicts: readConflicts(base.obj),
+    harnessProvided: (base.obj.harnessProvided ?? []).filter((n) => typeof n === "string"),
+  };
+
+  const local = await readPolicyFile(resolve(harnessRoot, SECRET_POLICY_LOCAL_FILE));
+  if (!local.found) {
+    if (local.absent) return policy;
+    console.warn(
+      `[Secrets] ${SECRET_POLICY_LOCAL_FILE} is there but unusable (${local.why}) — ` +
+        `treating every value as host-only rather than silently ignoring this ` +
+        `install's additions.`
+    );
+    return DENY_ALL_POLICY;
+  }
+
+  if (local.obj.harnessProvided?.length) {
+    console.warn(
+      `[Secrets] ${SECRET_POLICY_LOCAL_FILE} sets harnessProvided, which an install ` +
+        `doesn't supply — ignoring it. Put the name in exportable, with a reason.`
+    );
+  }
+
   return {
-    exportable,
-    conflicts,
-    harnessProvided: (obj.harnessProvided ?? []).filter((n) => typeof n === "string"),
+    ...policy,
+    exportable: {
+      ...policy.exportable,
+      ...readExportable(local.obj, SECRET_POLICY_LOCAL_FILE),
+    },
+    conflicts: { ...policy.conflicts, ...readConflicts(local.obj) },
   };
 }
 
