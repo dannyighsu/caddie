@@ -713,7 +713,7 @@ describe("the runner's workspace trust", () => {
 });
 
 /**
- * Not finishing a turn with background work still pending (MAT-137).
+ * Not finishing a turn with background work still pending.
  *
  * The bug: a cloud turn ended with "waiting on the matilda suite and the
  * convention review — I'll report both results, act on any findings, and open

@@ -1,5 +1,5 @@
 /**
- * Detecting background work a turn walked away from (MAT-137).
+ * Detecting background work a turn walked away from.
  *
  * The fixtures here are the shapes Claude Code actually writes — a background
  * `Bash` launch recording `backgroundTaskId` / `backgroundOutputPath` on the

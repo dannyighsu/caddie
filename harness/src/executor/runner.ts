@@ -22,7 +22,7 @@
  *      at all.
  *   4. Launch.
  *   5. Not let the turn finish while it still has background work nobody
- *      collected — see background-work.ts and MAT-137. A cloud turn is one
+ *      collected — see background-work.ts. A cloud turn is one
  *      shot, so "I'll report back when the suite finishes" is a promise
  *      nothing can keep; the runner continues the same session until the work
  *      is accounted for, or says plainly that it isn't.
@@ -566,7 +566,7 @@ export function createRunner(config: RunnerConfig) {
     // couldn't get it to collect. Same treatment and same reason as the
     // branch note below: a turn whose account of itself is incomplete is a
     // thing the *person* needs told, and giving up on it silently is how a
-    // session stalls with nobody the wiser (MAT-137). See background-work.ts.
+    // session stalls with nobody the wiser. See background-work.ts.
     if (unfinished.length > 0 && stoppedBecause) {
       const pendingNote = describeUnfinishedBackgroundWork(unfinished, stoppedBecause);
       console.log(`[Runner] ${pendingNote.replace(/\s+/g, " ")}`);

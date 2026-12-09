@@ -7,7 +7,7 @@
  * I'll report back" has promised something that can never happen: the results
  * are never read, the findings are never acted on, the pull request is never
  * opened, and the session sits silent until a human types into its channel.
- * That is MAT-137's real failure, and the work surviving on a branch (the
+ * That is the real failure, and the work surviving on a branch (the
  * `secureWorkTree` backstop) does not fix it — it only means the code wasn't
  * lost while the turn stalled with nobody told.
  *
