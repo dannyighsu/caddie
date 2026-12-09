@@ -240,6 +240,9 @@ const CHANNEL_NAME_LIMIT = 80;
  * The ticket is stripped out of the summary when it already opens it, so the
  * key isn't printed twice.
  *
+ * A second or later channel for one ticket says so — `MAT-161 (part 2): ...`.
+ * See `codeChannelAttempt` for why a ticket ends up with more than one.
+ *
  * Unticketed work is the common case now that every session gets a channel, and
  * the name then comes entirely from the brief's own first line — which is prose
  * someone typed, not a title they wrote. So it is tidied (see `tidy`) and always
@@ -247,12 +250,25 @@ const CHANNEL_NAME_LIMIT = 80;
  * refuse one of those, and the whole session would drop to a thread over a
  * cosmetic detail.
  */
-export function codeChannelName(opts: { ticket?: string; task: string; title?: string }): string {
+export function codeChannelName(opts: { ticket?: string; task: string; title?: string; part?: number }): string {
   const summary = firstLine(opts.title ?? opts.task, opts.ticket);
-  const prefix = opts.ticket ? `${opts.ticket}: ` : "";
+  const prefix = opts.ticket ? `${opts.ticket}${partSuffix(opts.part)}: ` : "";
   const room = CHANNEL_NAME_LIMIT - prefix.length;
   const trimmed = summary.length > room ? `${summary.slice(0, Math.max(0, room - 3)).trimEnd()}...` : summary;
   return `${prefix}${trimmed}`.trim() || "Coding session";
+}
+
+/**
+ * ` (part 2)` for a ticket's second or later channel, and nothing at all for its
+ * first. See `codeChannelAttempt` for why a ticket gets more than one.
+ *
+ * It follows the key rather than being folded into it, so `ticketFromChannelName`
+ * in ./session-sweep still reads `MAT-161` off the name: the sweep, the closing
+ * report and `list_sessions` all name a ticket, and all of them mean the ticket
+ * rather than which of its channels this is.
+ */
+function partSuffix(part: number | undefined): string {
+  return part !== undefined && part > 1 ? ` (part ${part})` : "";
 }
 
 /**
@@ -294,9 +310,12 @@ function firstLine(text: string, ticket?: string): string {
  * as an idempotency key: a second create with the same one returns the existing
  * channel instead of making another.
  *
- * **Ticketed work keys on the ticket**, so one ticket is one channel however
- * many times a session is opened for it — the property we want and would
- * otherwise have to enforce ourselves.
+ * **Ticketed work keys on the ticket and the part**, so one ticket is one
+ * *live* channel however many times a session is opened for it — the property
+ * we want and would otherwise have to enforce ourselves. Part 1 keys on the
+ * ticket alone, so the key an install has already used doesn't change under it;
+ * reopening work whose channel has been archived moves to part 2 and a channel
+ * of its own (`codeChannelAttempt`).
  *
  * **Unticketed work keys on a per-open nonce**, because the ticket's property is
  * the wrong one here: two ad-hoc sessions are two pieces of work and must not
@@ -308,13 +327,113 @@ function firstLine(text: string, ticket?: string): string {
  * why this is never simply omitted: with no `session_id` at all, that retry can
  * leave two channels behind.
  */
-export function codeChannelSessionId(opts: { ticket?: string; nonce?: string }): string {
-  if (opts.ticket) return `caddie-${opts.ticket.toLowerCase()}`;
+export function codeChannelSessionId(opts: { ticket?: string; nonce?: string; part?: number }): string {
+  if (opts.ticket) {
+    const part = opts.part !== undefined && opts.part > 1 ? `-part-${opts.part}` : "";
+    return `caddie-${opts.ticket.toLowerCase()}${part}`;
+  }
   return `caddie-adhoc-${(opts.nonce ?? "").toLowerCase() || "session"}`;
 }
 
+/**
+ * How many channels one ticket may have.
+ *
+ * Reopening a ticket's work walks parts upwards from 1 until it reaches one that
+ * isn't archived (./sessions), and each step costs a create-and-post round trip,
+ * so the walk is bounded. A ticket that has honestly been through this many
+ * closed sessions is telling us something, and the thread fallback is still
+ * there at the end of it.
+ */
+export const CODE_CHANNEL_PART_LIMIT = 20;
+
+/**
+ * The display name and idempotency key for one attempt at a session's channel.
+ *
+ * `part` is 1 for the first channel a ticket gets and counts up from there.
+ * **Work on a ticket is reopened for real** — a review comes back, a follow-up
+ * lands, the first PR turned out to be half of it — and `close_session` has
+ * archived the channel by then. Slack refuses the opening post into an archived
+ * channel, and this app cannot reopen one: `agents.conversations.unarchive` does
+ * not exist, `conversations.unarchive` refuses bot tokens in so many words, and
+ * `admin.conversations.unarchive` wants an Enterprise admin *user* token. Adding
+ * a user token to every install to reopen a channel is a much larger grant than
+ * the job needs.
+ *
+ * So the second session on a ticket gets a second channel, `MAT-161 (part 2)`,
+ * and one-ticket-one-channel becomes **one ticket, one live channel at a time**
+ * — which is the property that was actually wanted. It also sidesteps the
+ * hazard a reopened channel would have had: the channel *is* the conversation
+ * (`codeChannelExternalId`), so reusing an archived one would have handed the
+ * new session the closed session's history, branch and resumable `session_id`.
+ * A new channel is a new conversation, with nothing to reset.
+ *
+ * Unticketed work ignores `part`: its key is a fresh nonce per open, so it never
+ * lands on an existing channel to begin with.
+ */
+export function codeChannelAttempt(input: {
+  task: string;
+  title?: string;
+  ticket?: string;
+  nonce?: string;
+  part?: number;
+}): { name: string; sessionId: string; part: number } {
+  const part = Math.max(1, Math.trunc(input.part ?? 1));
+  return {
+    part,
+    sessionId: codeChannelSessionId({ ticket: input.ticket, nonce: input.nonce, part }),
+    name: codeChannelName({ ticket: input.ticket, task: input.task, title: input.title, part }),
+  };
+}
+
+/**
+ * What one attempt at a channel came back with: whatever the caller's attempt
+ * produced, or an archived channel — the one outcome that is neither success nor
+ * failure, since the ticket's next part is worth trying.
+ */
+export type PartAttempt<T> = { kind: "done"; result: T } | { kind: "archived"; channel: string };
+
+/**
+ * Open a session in the first of a ticket's channels that isn't archived,
+ * walking parts upwards from 1.
+ *
+ * The walk is here, with the Slack side injected, because *which channel a
+ * reopened piece of work gets* is a rule: start at part 1 so an install's
+ * existing channels are found rather than stepped over, treat an archived
+ * channel as this part being spent rather than as a failure, and give up at
+ * `CODE_CHANNEL_PART_LIMIT` so a pathological ticket can't spin. Slack's
+ * idempotency table is the only record of which parts exist, so there is nothing
+ * to read and the walk is the lookup.
+ *
+ * **Unticketed work never walks.** Its key is a fresh nonce per open, so a
+ * channel that comes back archived under it is not something another part would
+ * fix — it means Slack returned a channel this open didn't create, and the right
+ * answer is to say so.
+ */
+export async function walkCodeChannelParts<T>(
+  input: { task: string; title?: string; ticket?: string; nonce?: string; limit?: number },
+  attempt: (target: { name: string; sessionId: string; part: number }) => Promise<PartAttempt<T>>,
+): Promise<{ kind: "done"; result: T } | { kind: "exhausted"; error: string }> {
+  const limit = input.ticket ? Math.max(1, input.limit ?? CODE_CHANNEL_PART_LIMIT) : 1;
+  let lastArchived: string | undefined;
+  let parts = 0;
+  for (let part = 1; part <= limit; part++) {
+    parts = part;
+    const outcome = await attempt(codeChannelAttempt({ ...input, part }));
+    if (outcome.kind === "done") return outcome;
+    lastArchived = outcome.channel;
+  }
+  return {
+    kind: "exhausted",
+    error: codeChannelArchivedFallback({
+      ticket: input.ticket,
+      channel: lastArchived ?? "unknown",
+      parts,
+    }),
+  };
+}
+
 export type SessionRoute =
-  | { kind: "code-channel"; ticket?: string; name: string; sessionId: string }
+  | { kind: "code-channel"; ticket?: string; name: string; sessionId: string; part: number }
   | { kind: "thread" };
 
 /**
@@ -354,8 +473,10 @@ export function decideSessionRoute(input: {
   return {
     kind: "code-channel",
     ...(ticket ? { ticket } : {}),
-    sessionId: codeChannelSessionId({ ticket, nonce: input.nonce }),
-    name: codeChannelName({ ticket, task: input.task, title: input.title }),
+    // The first attempt. A ticket whose channel turns out to be archived is
+    // retried at part 2 and upwards in ./sessions, which recomputes both of
+    // these through `codeChannelAttempt`.
+    ...codeChannelAttempt({ task: input.task, title: input.title, ticket, nonce: input.nonce }),
   };
 }
 
@@ -370,13 +491,29 @@ export function decideSessionRoute(input: {
  * look up, and the brief follows it — which is the right first screen for
  * someone Slack has just dropped into a brand-new channel.
  */
-export function codeChannelSeedPost(opts: { task: string; profile: string; ticket?: string }): string {
-  const what = opts.ticket ? `*Coding session for ${opts.ticket}* — \`${opts.profile}\`` : `*Coding session* — \`${opts.profile}\``;
+export function codeChannelSeedPost(opts: {
+  task: string;
+  profile: string;
+  ticket?: string;
+  part?: number;
+}): string {
+  const part = partSuffix(opts.part);
+  const what = opts.ticket
+    ? `*Coding session for ${opts.ticket}${part}* — \`${opts.profile}\``
+    : `*Coding session* — \`${opts.profile}\``;
+  // A part 2 channel needs one line of explanation, because somebody who knows
+  // the ticket will look for the channel they remember and find an archived one
+  // next to this. It also says the thing that is easy to assume wrongly: this is
+  // a new session, not the old one continued, so it carries none of its history.
+  const reopened = opts.ticket && part
+    ? `Earlier code channels for ${opts.ticket} are archived, so this session has one of its own${part}. It starts fresh — its own branch, none of the earlier session's history.`
+    : undefined;
   return [
     what,
     "",
     opts.task.trim(),
     "",
+    ...(reopened ? [reopened, ""] : []),
     "Working on the first turn now; it runs in a container, so give it a few minutes. Every message in this channel is a turn of this session — no mention needed — and its work lives on a branch.",
   ].join("\n");
 }
@@ -423,6 +560,29 @@ export function codeChannelRefusal(code: string | undefined, needed?: string, ti
     default:
       return `Slack refused it with \`${code}\``;
   }
+}
+
+/**
+ * What to say when a session couldn't have a code channel because the ones it
+ * could have had are archived.
+ *
+ * Reopening a ticket's work normally just takes the next part
+ * (`codeChannelAttempt`), so reaching this means every part up to
+ * `CODE_CHANNEL_PART_LIMIT` is archived — or, with no ticket, that a key meant
+ * to be unique per open somehow found an existing channel. Either way the
+ * session opens in a thread, so this explains rather than errors, and it names
+ * the one thing a person can do about it: a channel in Slack can be unarchived
+ * by hand, which this app cannot do with a bot token.
+ */
+export function codeChannelArchivedFallback(opts: {
+  ticket?: string;
+  channel: string;
+  parts: number;
+}): string {
+  if (!opts.ticket) {
+    return `the code channel Slack returned (${opts.channel}) is archived, so the opening post was refused; this session has no ticket, so it keys on a fresh id per open and should not have landed on an existing channel at all`;
+  }
+  return `every code channel for ${opts.ticket} is archived, up to part ${opts.parts} (${opts.channel} last) — this app can't reopen one, since Slack only unarchives for a user token, so somebody has to unarchive one in Slack or this ticket has had its ${opts.parts} channels`;
 }
 
 /**
