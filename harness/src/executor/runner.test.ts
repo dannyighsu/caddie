@@ -14,7 +14,7 @@ import { execFileSync } from "child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { createRunner as makeRunner } from "./runner.js";
+import { createRunner as makeRunner, withinBudget } from "./runner.js";
 import { serializeInput } from "./protocol.js";
 import { transcriptPath } from "./transcript.js";
 import type { RunRequest } from "./protocol.js";
@@ -957,5 +957,331 @@ describe("the runner's workspace trust", () => {
 
     expect(result.success).toBe(true);
     expect(result.rawText).toContain("done");
+  });
+});
+
+/**
+ * Not finishing a turn with background work still pending.
+ *
+ * The bug: a cloud turn ended with "waiting on the matilda suite and the
+ * convention review — I'll report both results, act on any findings, and open
+ * the PR". A cloud turn is one shot, so nothing ever re-invoked the model: the
+ * results were never read, the findings never acted on, the PR never opened,
+ * and the session sat silent until a human typed into its channel. The work
+ * survived on a branch, which is exactly what made it hard to notice.
+ *
+ * The fix is a continuation turn in the session the runner is *already* holding
+ * open for steering, so what these prove is the loop's shape: it fires when
+ * work was stranded, it stays out of the way when it wasn't, and when it runs
+ * out of continuations or clock it says so in the answer rather than giving up
+ * quietly — which would recreate the same silent stall one level up.
+ *
+ * The detection itself is background-work.test.ts, against real transcript
+ * shapes.
+ */
+describe("finishing the background work a turn walked away from", () => {
+  const SESSION = "sess-bg";
+
+  /** A transcript in which a background suite was launched and never read. */
+  function strandedTranscript(): string {
+    return [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_1",
+              name: "Bash",
+              input: {
+                command: "pnpm test --filter matilda",
+                run_in_background: true,
+              },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              content: "Command running in background with ID: suite-1.",
+            },
+          ],
+        },
+        toolUseResult: { backgroundTaskId: "suite-1", backgroundOutputPath: "/tmp/suite-1.out" },
+      }),
+    ].join("\n");
+  }
+
+  /** A transcript with nothing outstanding. */
+  function collectedTranscript(): string {
+    return `${strandedTranscript()}\n${JSON.stringify({
+      type: "attachment",
+      attachment: {
+        type: "queued_command",
+        prompt: "<task-notification>\n<task-id>suite-1</task-id>\n<status>completed</status>\n</task-notification>",
+      },
+    })}`;
+  }
+
+  interface Continuing {
+    runner: ReturnType<typeof createRunner>;
+    runId: string;
+    /** Every message the session was sent, in order. */
+    sent: string[];
+    result: () => AgentResult | undefined;
+    done: () => Promise<void>;
+  }
+
+  /**
+   * A runner whose session writes a chosen transcript to disk on each send —
+   * which is how the real engine makes the turn's background work visible, and
+   * the only input the loop has.
+   */
+  function continuing(opts: {
+    /** What is on disk after the nth send. The last entry repeats. */
+    after: string[];
+    runTimeoutMs?: number;
+  }): Continuing {
+    const sent: string[] = [];
+    const path = transcriptPath(SESSION, { workspace: ws, home: root });
+
+    const session = {
+      sessionId: SESSION,
+      busy: false,
+      closed: false,
+      async send(message: string) {
+        const nth = sent.length;
+        sent.push(message);
+        mkdirSync(join(path, ".."), { recursive: true });
+        writeFileSync(path, opts.after[Math.min(nth, opts.after.length - 1)]);
+        return {
+          steered: false,
+          result: {
+            success: true,
+            output: null,
+            rawText: nth === 0 ? "Waiting on the matilda suite." : `Collected it (turn ${nth}).`,
+            sessionId: SESSION,
+          } satisfies AgentResult,
+        };
+      },
+      async close() {},
+    };
+
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      ...(opts.runTimeoutMs !== undefined ? { runTimeoutMs: opts.runTimeoutMs } : {}),
+      launcher: {
+        launch: async () => ok("one-shot"),
+        launchSession: async () => session as never,
+      },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest)!;
+
+    return {
+      runner,
+      runId,
+      sent,
+      result: () => runner.status(runId)?.result,
+      done: async () => {
+        for (let i = 0; i < 400 && runner.status(runId)?.status !== "done"; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(runner.status(runId)?.status).toBe("done");
+      },
+    };
+  }
+
+  it("sends a continuation turn when the turn stranded its background work", async () => {
+    const run = continuing({ after: [strandedTranscript(), collectedTranscript()] });
+    await run.done();
+
+    // Two messages in one session: the turn's own prompt, then the nudge. Not a
+    // second run — the point of using the session already held open.
+    expect(run.sent).toHaveLength(2);
+    expect(run.sent[1]).toContain("background work that nobody collected");
+    expect(run.sent[1]).toContain("suite-1");
+    expect(run.sent[1]).toContain("pnpm test --filter matilda");
+
+    // The continuation's account replaces the promise it falsified, so what
+    // reaches the person is the report rather than "waiting on the suite".
+    expect(run.result()?.rawText).toContain("Collected it (turn 1).");
+    expect(run.result()?.rawText).not.toContain("Waiting on the matilda suite");
+    // And nothing is appended: the loop did its job, so there is nothing to
+    // correct the agent about.
+    expect(run.result()?.rawText).not.toContain("⚠️");
+  });
+
+  it("leaves a turn that collected its own work alone", async () => {
+    const run = continuing({ after: [collectedTranscript()] });
+    await run.done();
+
+    // One message. A turn that read its suite must not be made to pay for a
+    // second model turn — every false positive is billed to the run.
+    expect(run.sent).toHaveLength(1);
+    expect(run.result()?.rawText).toBe("Waiting on the matilda suite.");
+  });
+
+  it("leaves a turn with no background work at all alone", async () => {
+    const run = continuing({ after: ["{}"] });
+    await run.done();
+
+    expect(run.sent).toHaveLength(1);
+    expect(run.result()?.rawText).toBe("Waiting on the matilda suite.");
+  });
+
+  it("stops at the cap and says so in the answer", async () => {
+    // A turn that strands the work again however often it is asked.
+    const run = continuing({ after: [strandedTranscript()] });
+    await run.done();
+
+    // The prompt plus a bounded number of nudges, not an unbounded loop.
+    expect(run.sent).toHaveLength(3);
+
+    // The person is told the agent's account is incomplete. Giving up silently
+    // here is the original bug with an extra step.
+    const text = run.result()?.rawText ?? "";
+    expect(text).toContain("⚠️");
+    expect(text).toContain("background work nobody collected");
+    expect(text).toContain("pnpm test --filter matilda");
+    expect(text).toContain("still didn't");
+  });
+
+  it("stops when the run is out of wall-clock budget, and says so", async () => {
+    // No budget left for a nudge turn: the run's ceiling is the hard stop, and
+    // this loop never extends it.
+    const run = continuing({ after: [strandedTranscript()], runTimeoutMs: 0 });
+    await run.done();
+
+    expect(run.sent).toHaveLength(1);
+    const text = run.result()?.rawText ?? "";
+    expect(text).toContain("⚠️");
+    expect(text).toContain("wall-clock budget");
+    expect(text).toContain("pnpm test --filter matilda");
+  });
+
+  it("does not keep a process whose continuation turn it abandoned", async () => {
+    // The meeting point of this with MAT-180: the process is now held open
+    // *between* turns, so abandoning a continuation at the run's ceiling would
+    // otherwise leave a `busy` session held for the lane. A `send()` into a
+    // busy session steers the turn in flight, so the next turn's message would
+    // be absorbed into a turn nobody is reading and lost — MAT-177, silently.
+    // The only safe thing to hold is nothing.
+    const path = transcriptPath(SESSION, { workspace: ws, home: root });
+    let closed = 0;
+    const sent: string[] = [];
+    const session = {
+      sessionId: SESSION,
+      busy: false,
+      closed: false,
+      async send(message: string) {
+        const nth = sent.length;
+        sent.push(message);
+        mkdirSync(join(path, ".."), { recursive: true });
+        writeFileSync(path, strandedTranscript());
+        // The nudge turn never comes back: the engine is still running it when
+        // the run's ceiling arrives.
+        if (nth > 0) return new Promise<never>(() => {});
+        return {
+          steered: false,
+          result: {
+            success: true,
+            output: null,
+            rawText: "Waiting on the matilda suite.",
+            sessionId: SESSION,
+          } satisfies AgentResult,
+        };
+      },
+      async close() {
+        closed++;
+        session.closed = true;
+      },
+    };
+
+    const runner = makeRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      // A floor low enough that one continuation is started, and a ceiling it
+      // cannot finish inside. Production uses the real minute.
+      continuationFloorMs: 20,
+      runTimeoutMs: 300,
+      launcher: {
+        launch: async () => ok("one-shot"),
+        launchSession: async () => session as never,
+      },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest)!;
+    for (let i = 0; i < 400 && runner.status(runId)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(runner.status(runId)?.status).toBe("done");
+    // It did try, once, and then gave the budget back rather than hanging on.
+    expect(sent).toHaveLength(2);
+    // And let go of the process, because it no longer knows where its turn is.
+    expect(closed).toBe(1);
+    const text = runner.status(runId)?.result?.rawText ?? "";
+    expect(text).toContain("\u26a0\ufe0f");
+    expect(text).toContain("pnpm test --filter matilda");
+  });
+
+  it("reports stranded work it had no session to continue in", async () => {
+    // The one-shot fallback: the engine process is gone, so there is nothing to
+    // resume into — but the turn can still have promised something.
+    const path = transcriptPath(SESSION, { workspace: ws, home: root });
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        launch: async () => {
+          mkdirSync(join(path, ".."), { recursive: true });
+          writeFileSync(path, strandedTranscript());
+          return { ...ok("Waiting on the suite."), sessionId: SESSION };
+        },
+        launchSession: async () => {
+          throw new Error("no streaming input");
+        },
+      },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest)!;
+    for (let i = 0; i < 400 && runner.status(runId)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const text = runner.status(runId)?.result?.rawText ?? "";
+    expect(text).toContain("⚠️");
+    expect(text).toContain("one-shot");
+  });
+});
+
+/**
+ * The bound on a continuation turn. The run's wall-clock ceiling is the hard
+ * stop, so a nudge turn the loop asked for must not be able to hold the run
+ * open past it.
+ */
+describe("withinBudget", () => {
+  it("returns the work when it finishes in time", async () => {
+    await expect(withinBudget(Promise.resolve("done"), 1_000)).resolves.toBe("done");
+  });
+
+  it("gives up when the budget runs out", async () => {
+    const never = new Promise<string>(() => {});
+    await expect(withinBudget(never, 10)).resolves.toBeNull();
+  });
+
+  it("treats a failed turn as nothing to fold in, rather than throwing", async () => {
+    // The loop's caller has a result already; a continuation that threw must
+    // not take the whole run's result down with it.
+    await expect(withinBudget(Promise.reject(new Error("boom")), 1_000)).resolves.toBeNull();
   });
 });

@@ -45,6 +45,28 @@ Two consequences that matter more than they look:
 - Never force-push, never rewrite pushed history, never push to the default
   branch. Open a pull request when the work is ready for review.
 
+## A turn is one shot, so background work has to land inside it
+
+Your turn is over the moment you write your final message, and nothing
+re-invokes you when a background suite or a background subagent finishes —
+there is no loop here waiting to pick it up, so the result simply sits
+there unread. A background job is still the right way to run
+a slow suite while you read code; what you cannot do is **end the turn waiting
+on one.**
+
+- If you start it, finish it here: poll it, read its output, and act on what it
+  found before you write your final message.
+- Never end a turn with "I'll report back when X finishes." There is no later.
+  The result is never read, whatever you promised to do with it never happens,
+  and the session goes quiet until a person notices.
+- If the work genuinely won't fit, hand it off explicitly — name the command and
+  what the next turn should do first — instead of promising a report.
+
+If you do leave a task uncollected, the runner spends a turn telling you to go
+and read it, and if that doesn't work it appends a note to your answer saying
+your account of the turn was incomplete. Collecting it yourself is cheaper and
+truer.
+
 ## When the work has a ticket, its status is yours to move
 
 Some tasks name a ticket — an identifier in your brief, your branch, or your

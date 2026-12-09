@@ -21,13 +21,18 @@
  *   3. Give git a credential, so pushing to the session's branch is possible
  *      at all.
  *   4. Launch.
- *   5. Get the turn's work onto a remote branch, whether or not the agent
+ *   5. Not let the turn finish while it still has background work nobody
+ *      collected — see background-work.ts. A cloud turn is one shot, so
+ *      "I'll report back when the suite finishes" is a promise nothing can
+ *      keep; the runner continues the same session until the work is
+ *      accounted for, or says plainly that it isn't.
+ *   6. Get the turn's work onto a remote branch, whether or not the agent
  *      remembered to — see worktree.ts and MAT-164. The disk dies with the
  *      instance; the branch is the only state that survives.
- *   6. Report the branch that work is on, so the conversation can hold the
+ *   7. Report the branch that work is on, so the conversation can hold the
  *      name and hand it back on the next turn — the agent remembering it is
  *      exactly what must not be depended on.
- *   7. Export the transcript so the result can carry it home.
+ *   8. Export the transcript so the result can carry it home.
  *
  * It also holds the **control broker** — the queue a run's `reply` or
  * `email_team` lands in, drained by the orchestrator's own poll and answered
@@ -98,6 +103,13 @@ import {
   restoreSession,
   type SessionTranscript,
 } from "./transcript.js";
+import {
+  backgroundWorkNudge,
+  describeUnfinishedBackgroundWork,
+  pendingBackgroundWork,
+  type PendingBackgroundWork,
+} from "./background-work.js";
+import { DEFAULT_TIMEOUT_MS } from "../runtime/claude-code.js";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
 import { trustWorkspace } from "./workspace-trust.js";
 import { writeSeededGitExclude } from "./seeded-paths.js";
@@ -127,6 +139,28 @@ export interface RunnerConfig {
    */
   resultTtlMs?: number;
   /**
+   * The run's wall-clock budget, as the continuation loop sees it.
+   *
+   * Only that loop reads it (see `runTurn`), and only ever to decide whether
+   * there is room for one more nudge turn — it imposes no ceiling of its own
+   * and cannot extend one. The real hard stop stays where it was: the engine's
+   * per-turn timeout, resolved inside the launcher from the agent definition
+   * and the run's profile (`AgentConfig.timeoutMs`), which the runner cannot
+   * see from here. So this defaults to the same value the runtime defaults to,
+   * and is wrong only in the safe directions — a profile with a *longer*
+   * ceiling makes the loop stop continuing earlier than it strictly had to,
+   * and one with a *shorter* ceiling is enforced by the engine first.
+   */
+  runTimeoutMs?: number;
+  /**
+   * The least wall-clock left on the run that is worth starting a continuation
+   * turn with. Defaults to `MIN_CONTINUATION_BUDGET_MS`, which is what every
+   * real run uses; it is settable so a test can reach the branch where a
+   * continuation is abandoned at the ceiling without spending a real minute
+   * waiting for it.
+   */
+  continuationFloorMs?: number;
+  /**
    * How long the held agent session may sit idle before its process is shut
    * down. Defaults to this container's own sleep window.
    */
@@ -134,6 +168,29 @@ export interface RunnerConfig {
 }
 
 const DEFAULT_RESULT_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * How many synthetic continuation turns the runner will spend getting a turn to
+ * collect the background work it walked away from.
+ *
+ * Two, because this is a nudge and not a negotiation. The first one is the one
+ * that works: the agent is told its shells are unread, it reads them, and it
+ * finishes. A second covers the case where collecting the first result starts
+ * one more job. By the third the agent is either stuck in a loop of its own or
+ * the work genuinely doesn't fit in a turn, and both of those are better
+ * reported to a person (`describeUnfinishedBackgroundWork`) than paid for
+ * again. Every continuation is a full model turn billed to the run, so this
+ * number is a cost as much as a bound.
+ */
+const MAX_CONTINUATION_TURNS = 2;
+
+/**
+ * The least wall-clock left on the run that is worth starting a continuation
+ * with. Below this a nudge turn cannot realistically read a result, act on it
+ * and push, so spending the remaining seconds on one buys nothing and risks
+ * being killed mid-tool — reporting the pending work is the better use of them.
+ */
+const MIN_CONTINUATION_BUDGET_MS = 60_000;
 
 /**
  * How long the held session may sit idle — the container's own 30-minute
@@ -213,6 +270,63 @@ function laneLabel(input: { lane?: string; sessionId?: string }): string {
   return input.lane ?? input.sessionId ?? "unknown";
 }
 
+/** Why the continuation loop gave up with work still pending. */
+type ContinuationStop = "cap" | "timeout" | "no-session";
+
+/** What a turn (plus any continuations of it) came to. */
+interface TurnOutcome {
+  result: AgentResult;
+  /** Background work still unaccounted for when the loop stopped. */
+  unfinished: PendingBackgroundWork[];
+  /** Set only when `unfinished` is non-empty: what ended the loop. */
+  stoppedBecause?: ContinuationStop;
+}
+
+/**
+ * Await `work`, or give up when `budgetMs` runs out. Exported for tests.
+ *
+ * Abandoning a turn leaves it running in an engine process that is closed a
+ * moment later, so the rejection that follows has nobody to report it to —
+ * hence the swallow. What must not happen is the loop holding the run open past
+ * its wall-clock ceiling waiting for a nudge turn it asked for.
+ */
+export async function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs);
+  });
+  try {
+    return await Promise.race([
+      work.catch(() => null),
+      expired,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Fold a continuation turn's result into the turn's.
+ *
+ * The continuation **replaces** the account rather than appending to it, and
+ * that is the point: the text it replaces is a promise that has just been made
+ * false ("waiting on the suite, I'll report both results"). Delivering it
+ * alongside the real report would read as both at once. The continuation has
+ * the whole conversation in front of it and is asked to end with what it
+ * actually has, so its last word is the honest one.
+ *
+ * A continuation that said nothing replaces nothing — an empty answer is not a
+ * better account than the one we have — though an error it hit is still carried
+ * forward, because a failed continuation is a fact about the turn.
+ */
+function supersede(previous: AgentResult, continued: AgentResult): AgentResult {
+  if (continued.rawText?.trim()) return continued;
+  if (continued.error && !previous.error) {
+    return { ...previous, error: continued.error };
+  }
+  return previous;
+}
+
 interface TrackedRun {
   status: RunStatus;
   finishedAt?: number;
@@ -248,6 +362,8 @@ export function createRunner(config: RunnerConfig) {
     home,
     controlUrl,
     resultTtlMs = DEFAULT_RESULT_TTL_MS,
+    runTimeoutMs = DEFAULT_TIMEOUT_MS,
+    continuationFloorMs = MIN_CONTINUATION_BUDGET_MS,
     heldSessionIdleMs = DEFAULT_HELD_SESSION_IDLE_MS,
   } = config;
 
@@ -403,6 +519,20 @@ export function createRunner(config: RunnerConfig) {
    * unregistered in the `finally` — a run that has answered must not be
    * steerable, even though its process is still up.
    *
+   * Then it does not let the turn end while background work it started is
+   * still uncollected: `pendingFor` reads that off the transcript the engine is
+   * writing as it goes, and each nudge is another `send` into this same
+   * process, which is where those shells actually live. Bounded by
+   * `MAX_CONTINUATION_TURNS` and by the run's own ceiling, and whatever is
+   * still pending when it stops is reported rather than dropped.
+   *
+   * One of those bounds has to reach back into the held process. A continuation
+   * abandoned at the ceiling leaves the engine still running that turn, so the
+   * session stays `busy` — and a `send()` into a busy session steers the turn
+   * in flight instead of starting a new one. Holding it for the lane's next
+   * turn would feed that turn's message into a turn nobody is reading, which is
+   * MAT-177 by another route, so that one case drops the process instead.
+   *
    * Falls back to the one-shot `launch` when a session can't be opened at all:
    * a runtime with no streaming input, an engine that wouldn't start, or a run
    * the placement check refuses. The turn still runs; it just can't be steered,
@@ -415,8 +545,9 @@ export function createRunner(config: RunnerConfig) {
   async function runTurn(
     runId: string,
     input: AgentInput,
+    deadline: number,
     transcript?: SessionTranscript
-  ): Promise<AgentResult> {
+  ): Promise<TurnOutcome> {
     const { prompt, ...sessionInput } = input;
     const decision = heldSessionFor(input);
     let session: LaunchedSession | null = null;
@@ -461,7 +592,7 @@ export function createRunner(config: RunnerConfig) {
         );
       }
     }
-    if (!session) return launcher.launch(input);
+    if (!session) return oneShotOutcome(input);
 
     // The held session's idle timer could in principle have fired in the
     // moment between the check above and here. One-shot is then the honest
@@ -474,16 +605,67 @@ export function createRunner(config: RunnerConfig) {
           `it; running one-shot against the transcript it left on disk`
       );
       held = null;
-      return launcher.launch(input);
+      return oneShotOutcome(input);
     }
 
     const tracked = runs.get(runId);
     if (tracked) runs.set(runId, { ...tracked, session });
     try {
-      const turn = await session.send(prompt, {
-        currentTime: input.context?.currentTime,
-      });
-      return turn.result;
+      let result = (
+        await session.send(prompt, { currentTime: input.context?.currentTime })
+      ).result;
+
+      let pending = await pendingFor(result.sessionId);
+      let stoppedBecause: ContinuationStop | undefined;
+      for (let spent = 0; pending.length > 0; spent++) {
+        if (spent >= MAX_CONTINUATION_TURNS) {
+          stoppedBecause = "cap";
+          break;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining < continuationFloorMs) {
+          stoppedBecause = "timeout";
+          break;
+        }
+        console.log(
+          `[Runner] Run ${runId} ended a turn with ${pending.length} background ` +
+            `task(s) nobody collected (${pending
+              .map((w) => w.id ?? w.tool)
+              .join(", ")}); continuation ${spent + 1}/${MAX_CONTINUATION_TURNS}`
+        );
+        const continued = await withinBudget(
+          session.send(backgroundWorkNudge(pending)),
+          remaining
+        );
+        if (!continued) {
+          // The nudge turn would have run past the run's own ceiling. The hard
+          // stop is the ceiling, never this loop, so it is abandoned here and
+          // the pending work is reported instead.
+          //
+          // And the process it was abandoned in cannot be held for the lane's
+          // next turn (MAT-180). We stopped waiting on that turn but the engine
+          // did not stop running it, so the session is still `busy` — and a
+          // `send()` into a busy session steers the turn in flight rather than
+          // starting a new one. The next turn's message would be absorbed into
+          // a turn nobody is reading and silently lost, which is MAT-177 again.
+          // A dropped process costs that turn a cold start; this is the only
+          // case where the turn ends without knowing where its session is.
+          stoppedBecause = "timeout";
+          await dropHeldSession(
+            "a continuation turn was abandoned at the run's ceiling, so its " +
+              "turn is still in flight and a later send would steer it"
+          );
+          break;
+        }
+        result = supersede(result, continued.result);
+        pending = await pendingFor(result.sessionId);
+      }
+
+      return {
+        result,
+        unfinished: pending,
+        ...(pending.length > 0 && stoppedBecause ? { stoppedBecause } : {}),
+      };
     } finally {
       // Unregistered, not closed. The process stays up for the lane's next
       // turn; what ends here is this run's claim on it.
@@ -492,10 +674,63 @@ export function createRunner(config: RunnerConfig) {
     }
   }
 
+  /**
+   * Run the turn one-shot, because there is no session to hold.
+   *
+   * The engine process is gone by the time `launch` returns, and with it any
+   * background shell it started, so there is nothing to continue *in* — a
+   * continuation turn here would point the agent at `BashOutput` for a shell
+   * that no longer exists. But the turn can still have walked away from work it
+   * promised to report, and saying so is the whole point of this machinery, so
+   * the detection still runs and the pending work is still reported as
+   * `no-session`.
+   */
+  async function oneShotOutcome(input: AgentInput): Promise<TurnOutcome> {
+    const result = await launcher.launch(input);
+    const unfinished = await pendingFor(result.sessionId);
+    return {
+      result,
+      unfinished,
+      ...(unfinished.length > 0 ? { stoppedBecause: "no-session" as const } : {}),
+    };
+  }
+
+  /**
+   * The background work the session has left unaccounted for, read off the
+   * transcript the engine is writing as it goes.
+   *
+   * The same file `exportSession` carries home at the end of the run, read
+   * mid-run — which is the whole reason this needs no new plumbing. A run with
+   * no session id, or one whose transcript isn't on disk yet, reports nothing
+   * pending: silence is the right answer when there is nothing to read, since
+   * the alternative is nudging a turn over work we cannot name.
+   */
+  async function pendingFor(sessionId: string): Promise<PendingBackgroundWork[]> {
+    if (!sessionId) return [];
+    const transcript = await exportSession(sessionId, { workspace, home }).catch(() => null);
+    if (!transcript) return [];
+    try {
+      return pendingBackgroundWork(transcript.jsonl);
+    } catch (err) {
+      console.warn(
+        `[Runner] Couldn't scan the transcript for background work: ` +
+          `${err instanceof Error ? err.message : err}`
+      );
+      return [];
+    }
+  }
+
   /** Execute one run to completion. Never throws: a crash is a failed result. */
   async function execute(runId: string, request: RunRequest): Promise<void> {
     let input = reviveInput(request.input);
     let result: AgentResult;
+    // The run's wall-clock ceiling, as a moment rather than a duration, so the
+    // continuation loop measures what is left of the *run* and not of its own
+    // turn. Taken before any setup work, because that work spends the budget
+    // too.
+    const deadline = Date.now() + runTimeoutMs;
+    let unfinished: PendingBackgroundWork[] = [];
+    let stoppedBecause: ContinuationStop | undefined;
     try {
       await materializeEnv(request.env, agentDir);
       // Deliberately `process.env` and not the agent's `.env`: it is a local
@@ -561,7 +796,10 @@ export function createRunner(config: RunnerConfig) {
       // only needed when the session isn't already open in this container, and
       // writing it over a live engine's own file is the one thing that would
       // lose the conversation. See `runTurn`.
-      result = await runTurn(runId, input, request.transcript);
+      const outcome = await runTurn(runId, input, deadline, request.transcript);
+      result = outcome.result;
+      unfinished = outcome.unfinished;
+      stoppedBecause = outcome.stoppedBecause;
     } catch (err) {
       const message = err instanceof Error ? err.stack || err.message : String(err);
       console.error(`[Runner] Run ${runId} threw: ${message}`);
@@ -572,6 +810,17 @@ export function createRunner(config: RunnerConfig) {
         sessionId: input.sessionId ?? "",
         error: `The ephemeral runner failed before the agent returned: ${message}`,
       };
+    }
+
+    // Background work the turn walked away from and the continuation loop
+    // couldn't get it to collect. Same treatment and same reason as the
+    // branch note below: a turn whose account of itself is incomplete is a
+    // thing the *person* needs told, and giving up on it silently is how a
+    // session stalls with nobody the wiser. See background-work.ts.
+    if (unfinished.length > 0 && stoppedBecause) {
+      const pendingNote = describeUnfinishedBackgroundWork(unfinished, stoppedBecause);
+      console.log(`[Runner] ${pendingNote.replace(/\s+/g, " ")}`);
+      result = { ...result, rawText: `${result.rawText}\n\n${pendingNote}`.trim() };
     }
 
     // Get the turn's work somewhere that outlives the container, whether or not
