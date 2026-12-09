@@ -73,6 +73,12 @@
  * holds them: it stays awake between turns (its inactivity timeout), and if it
  * sleeps, its runs are gone — which is exactly what the dispatcher's 404 branch
  * means. Nothing here persists; persistence is the orchestrator's job.
+ *
+ * Which leaves one thing this side owes the orchestrator when an instance does
+ * go away mid-run: the turn's transcript as it stands. `snapshot()` hands over
+ * the file the engine is writing as it goes, so a run killed at minute three
+ * leaves a partial record on the orchestrator instead of nothing at all. See
+ * MAT-181 and `RunStatus.transcript`.
  */
 
 import { mkdir, writeFile } from "fs/promises";
@@ -330,6 +336,17 @@ function supersede(previous: AgentResult, continued: AgentResult): AgentResult {
 interface TrackedRun {
   status: RunStatus;
   finishedAt?: number;
+  /**
+   * The engine session this run's turn is in, as soon as anything knows it.
+   *
+   * Kept apart from `session` because the two have different lifetimes and
+   * this one has to outlive the other: `session` is cleared the moment the turn
+   * stops being steerable, while the id is what `snapshot()` needs to find the
+   * transcript on disk — including for a one-shot run, which never has a
+   * `session` at all. Seeded from the conversation being resumed and replaced
+   * with the engine's own id once there is one.
+   */
+  sessionId?: string;
   /**
    * The live agent process this run is executing in, while it is running. What
    * `steer()` injects into, and null for a run executing one-shot because the
@@ -609,7 +626,10 @@ export function createRunner(config: RunnerConfig) {
     }
 
     const tracked = runs.get(runId);
-    if (tracked) runs.set(runId, { ...tracked, session });
+    // The session id as well as the process: `snapshot()` reads the transcript
+    // this engine is writing as it goes, and a run whose container disappears
+    // before it finishes is the only reason anyone asks for it (MAT-181).
+    if (tracked) runs.set(runId, { ...tracked, session, sessionId: session.sessionId });
     try {
       let result = (
         await session.send(prompt, { currentTime: input.context?.currentTime })
@@ -888,7 +908,12 @@ export function createRunner(config: RunnerConfig) {
     start(request: RunRequest): string | null {
       if (busyNow()) return null;
       const runId = randomUUID();
-      runs.set(runId, { status: { status: "running" } });
+      runs.set(runId, {
+        status: { status: "running" },
+        // The conversation being resumed, which is the only session id anything
+        // knows this early. Replaced by the engine's own in `runTurn`.
+        ...(request.input.sessionId ? { sessionId: request.input.sessionId } : {}),
+      });
       // Deliberately not awaited: `POST /run` answers immediately and the
       // dispatcher polls. `execute` never rejects, so there is nothing to
       // unhandle.
@@ -1008,6 +1033,33 @@ export function createRunner(config: RunnerConfig) {
       if (!tracked) return null;
       const pending = control.drain();
       return pending.length > 0 ? { ...tracked.status, pending } : tracked.status;
+    },
+
+    /**
+     * The transcript of a run that is still going, or null.
+     *
+     * The same file `exportSession` carries home at the end of the run, read
+     * mid-run — exactly as `pendingFor` already reads it, and for a related
+     * reason: the engine writes the conversation to disk as it goes, so the
+     * record of an unfinished turn already exists and only has to be handed
+     * over.
+     *
+     * This is the container's half of MAT-181. An instance that disappears
+     * mid-run takes its in-memory run table with it and the orchestrator's
+     * next poll 404s, so **nothing** of that turn survived: no answer, no
+     * transcript, no timings. Handing the snapshot over on request means the
+     * orchestrator holds a copy from at most a minute ago when that happens.
+     *
+     * Null for a finished run (its status carries the real transcript), for a
+     * run nobody here has, and for one whose engine has not written anything
+     * yet — all ordinary outcomes, none of them errors.
+     */
+    async snapshot(runId: string): Promise<SessionTranscript | null> {
+      const tracked = runs.get(runId);
+      if (!tracked || tracked.status.status !== "running") return null;
+      const sessionId = tracked.session?.sessionId ?? tracked.sessionId;
+      if (!sessionId) return null;
+      return exportSession(sessionId, { workspace, home }).catch(() => null);
     },
 
     /**

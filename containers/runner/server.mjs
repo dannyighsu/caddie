@@ -16,6 +16,9 @@
  *   GET  /run/{runId}                -> RunStatus    poll until "done"
  *   GET  /run/{runId}?awaitControl=1 -> RunStatus    the same, held open until
  *                                                    there is something to say
+ *   GET  /run/{runId}?partial=1      -> RunStatus    the same, carrying the
+ *                                                    transcript of the turn as
+ *                                                    it stands right now
  *   POST /run/{runId}/control-results               answers to brokered calls
  *   GET  /health                     -> { ok, busy } liveness
  *
@@ -204,7 +207,18 @@ const server = createServer(async (req, res) => {
       : runner.status(runId);
     // A 404 tells the dispatcher this container never had the run, or forgot
     // it — which is what a container that slept mid-run looks like from outside.
-    return status ? json(res, 200, status) : json(res, 404, { error: "unknown run" });
+    if (!status) return json(res, 404, { error: "unknown run" });
+    // `partial=1` asks for the transcript of a turn still in flight, so that an
+    // instance which disappears mid-run leaves the orchestrator a partial
+    // record instead of nothing (MAT-181). Only on request: it is the whole
+    // conversation, and every poll carrying it would move the same megabytes
+    // twelve times a minute. A finished run's own transcript is already on its
+    // status, so this adds nothing there.
+    if (url.searchParams.get("partial") && status.status === "running") {
+      const transcript = await runner.snapshot(runId);
+      if (transcript) return json(res, 200, { ...status, transcript });
+    }
+    return json(res, 200, status);
   }
 
   return json(res, 404, { error: "not found" });
