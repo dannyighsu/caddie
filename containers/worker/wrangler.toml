@@ -42,6 +42,18 @@ max_instances = 20
 # snapshots live, and is the documented shape for agent sandboxes.
 scheduling_policy = "default"
 
+# Where `dev-env` keeps seeded-database snapshots for cloud coding runs, so a
+# cold container restores in seconds what its setup would otherwise rebuild
+# (docs/DEV-ENV.md, "Kept snapshots"). A binding, not a credential: nothing in
+# the container holds a key; it asks this Worker, which holds the binding.
+# Create the bucket once per install before deploying, and let old snapshots
+# expire, since every change to a repo's keyed paths writes a new one:
+#   pnpm dlx wrangler r2 bucket create caddie-dev-env-cache
+#   pnpm dlx wrangler r2 bucket lifecycle add caddie-dev-env-cache expire-snapshots snapshots/ --expire-days 14
+[[r2_buckets]]
+binding = "DEV_ENV_CACHE"
+bucket_name = "caddie-dev-env-cache"
+
 # EXECUTOR_TOKEN is the container's bearer token. Set it as a secret, never here:
 #   pnpm dlx wrangler secret put EXECUTOR_TOKEN
 # It must match the orchestrator's EXECUTOR_TOKEN.

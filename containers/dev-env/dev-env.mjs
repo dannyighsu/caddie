@@ -345,19 +345,32 @@ function writeEnv(env) {
   writeFileSync(ENV_FILE, lines.join("\n"));
 }
 
+/** Seconds since `start`, for the timing lines `up` and `setup` print. */
+function since(start) {
+  return `${((performance.now() - start) / 1000).toFixed(1)}s`;
+}
+
 function runSetup(manifest) {
+  const timings = [];
   for (const step of manifest.setup) {
     console.log(`\n[dev-env] setup: ${step.name}`);
+    const start = performance.now();
     const r = spawnSync("bash", ["-c", step.run], {
       cwd: step.cwd,
       stdio: "inherit",
       env: { ...process.env, ...manifest.env },
     });
+    timings.push([step.name, since(start)]);
+    console.log(`[dev-env] setup: ${step.name} — ${r.status === 0 ? "done" : "failed"} in ${since(start)}`);
     if (r.status !== 0) {
       fail(`setup step "${step.name}" exited ${r.status ?? r.signal} — fix it and run \`dev-env setup\``);
     }
   }
   writeFileSync(join(STATE, `setup-${manifest.hash}`), new Date().toISOString());
+  if (timings.length) {
+    console.log("\n[dev-env] setup timings:");
+    for (const [name, took] of timings) console.log(`[dev-env]   ${took.padStart(8)}  ${name}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,9 +382,11 @@ async function up({ forceSetup }) {
   const manifest = loadManifest(root);
   mkdirSync(STATE, { recursive: true });
 
+  const began = performance.now();
   for (const [name, config] of Object.entries(manifest.services)) {
+    const start = performance.now();
     const outcome = await SERVICES[name].up(config);
-    console.log(`[dev-env] ${name}: ${outcome}`);
+    console.log(`[dev-env] ${name}: ${outcome} in ${since(start)}`);
   }
 
   writeEnv(manifest.env);
@@ -383,7 +398,7 @@ async function up({ forceSetup }) {
   } else {
     console.log("[dev-env] setup: already done on this container (`dev-env setup` to run it again)");
   }
-  console.log("\n[dev-env] ready.");
+  console.log(`\n[dev-env] ready in ${since(began)}.`);
 }
 
 async function status() {
