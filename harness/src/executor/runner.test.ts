@@ -11,7 +11,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { createRunner as makeRunner, withinBudget } from "./runner.js";
@@ -650,13 +650,21 @@ describe("steering the turn in flight", () => {
     finish();
   });
 
-  it("closes the session when the turn ends, so nothing is steerable after it", async () => {
+  it("leaves the process up when the turn ends, and nothing steerable in it", async () => {
     const { runner, runId, turnStarted, finish, closed } = steerableRunner();
     await turnStarted;
     expect(closed()).toBe(false);
     finish();
     await settled(runner, runId);
-    expect(closed()).toBe(true);
+
+    // The process outlives the turn now (MAT-180) — but its steerability does
+    // not, which is the invariant that actually matters here. A message
+    // arriving after the turn ended must become the lane's next *run*, not an
+    // injection into an idle process whose result nobody is collecting.
+    expect(closed()).toBe(false);
+    const outcome = await runner.steer(runId, "one more thing");
+    expect(outcome.steered).toBe(false);
+    if (!outcome.steered) expect(outcome.reason).toMatch(/already finished/);
   });
 
   it("still runs the turn one-shot when no session can be opened, and says it can't be steered", async () => {
@@ -674,6 +682,246 @@ describe("steering the turn in flight", () => {
     finish();
     await settled(runner, runId);
     expect(runner.status(runId)?.result?.success).toBe(true);
+  });
+});
+
+/**
+ * The session the container holds *between* turns (MAT-180).
+ *
+ * The container is awake for thirty idle minutes, not for one turn, so a second
+ * turn that lands on this instance should continue the conversation in the
+ * engine process that already holds it: no restart, no system prompt re-sent,
+ * no transcript written out and read back in to tell the process what it never
+ * forgot.
+ *
+ * What is under test is the gate in front of that reuse, because every way of
+ * getting it wrong is worse than not having it. Reusing a process for a turn
+ * that arrived with the thread rendered as text replays the conversation at
+ * itself; reusing it across a trust tier runs a stranger's message in a process
+ * holding another tier's secrets; restoring a transcript over a live engine's
+ * own file corrupts the very thing being preserved.
+ */
+describe("the session the container holds between turns", () => {
+  interface Opened {
+    /** The session id the engine reports — the one it was asked to resume, or a new one. */
+    sessionId: string;
+    /** What `launchSession` was asked to resume, if anything. */
+    resumed?: string;
+    /** The idle bound it was opened with. */
+    idleTimeoutMs?: number;
+    /** Every prompt sent into this process, in order. */
+    sent: string[];
+    closed: boolean;
+  }
+
+  /**
+   * A runner whose launcher opens a fake session per `launchSession` and
+   * records it. Turns complete immediately: what these tests are about is
+   * which process a turn lands in, not what happens inside one.
+   */
+  function heldRunner(opts: { exitOnOpen?: boolean } = {}) {
+    const opened: Opened[] = [];
+    const oneShot: AgentInput[] = [];
+    let counter = 0;
+
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        launch: async (input: AgentInput) => {
+          oneShot.push(input);
+          return { ...ok("one-shot"), sessionId: input.sessionId ?? "" };
+        },
+        launchSession: async (input, sessionOpts) => {
+          const rec: Opened = {
+            sessionId: input.sessionId ?? `sess-${++counter}`,
+            resumed: input.sessionId,
+            idleTimeoutMs: sessionOpts?.idleTimeoutMs,
+            sent: [],
+            closed: Boolean(opts.exitOnOpen),
+          };
+          opened.push(rec);
+          return {
+            get sessionId() {
+              return rec.sessionId;
+            },
+            busy: false,
+            get closed() {
+              return rec.closed;
+            },
+            async send(prompt: string) {
+              rec.sent.push(prompt);
+              return {
+                steered: false,
+                result: { ...ok("done"), sessionId: rec.sessionId },
+              };
+            },
+            async close() {
+              rec.closed = true;
+            },
+          } as never;
+        },
+      },
+    });
+    return { runner, opened, oneShot };
+  }
+
+  /** One turn, start to finish, as the dispatcher would drive it. */
+  async function runTurn(
+    runner: ReturnType<typeof createRunner>,
+    request: Partial<RunRequest> & { input: AgentInput }
+  ) {
+    const runId = runner.start({
+      env: {},
+      ...request,
+      input: serializeInput(request.input),
+    } as RunRequest)!;
+    expect(runId).toBeTruthy();
+    for (let i = 0; i < 300 && runner.status(runId)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const status = runner.status(runId);
+    expect(status?.status).toBe("done");
+    return status!;
+  }
+
+  const transcriptFor = (sessionId: string) => ({
+    sessionId,
+    jsonl: JSON.stringify({ type: "user", cwd: "/home/op/.caddie", sessionId }),
+  });
+
+  it("continues the conversation in the process it already has", async () => {
+    const { runner, opened } = heldRunner();
+
+    const first = await runTurn(runner, { input });
+    expect(first.result?.sessionId).toBe("sess-1");
+    expect(opened).toHaveLength(1);
+    // Opened to outlive the turn, not for the length of it: the old
+    // `idleTimeoutMs: 0` was what made the process per-run.
+    expect(opened[0].idleTimeoutMs).toBe(30 * 60 * 1000);
+
+    // The next turn, as the orchestrator sends it once it has a session id to
+    // continue: the new message only, because the engine holds the thread.
+    await runTurn(runner, {
+      input: { ...input, prompt: "and now the tests", sessionId: "sess-1" },
+      transcript: transcriptFor("sess-1"),
+    });
+
+    // No second process, and both messages went into the one conversation.
+    expect(opened).toHaveLength(1);
+    expect(opened[0].closed).toBe(false);
+    expect(opened[0].sent).toEqual(["fix the bug", "and now the tests"]);
+  });
+
+  it("does not restore the transcript over the session it is holding", async () => {
+    const { runner, opened } = heldRunner();
+    await runTurn(runner, { input });
+
+    await runTurn(runner, {
+      input: { ...input, prompt: "next", sessionId: "sess-1" },
+      transcript: transcriptFor("sess-1"),
+    });
+
+    // The engine has been appending to this file all along. Writing the
+    // orchestrator's copy over it would roll the conversation back to whatever
+    // the *previous* turn exported, losing this one — so the restore must not
+    // happen when the process is still here.
+    expect(existsSync(transcriptPath("sess-1", { workspace: ws, home: root }))).toBe(false);
+    expect(opened).toHaveLength(1);
+  });
+
+  it("restores and resumes when the turn continues some other session", async () => {
+    const { runner, opened } = heldRunner();
+    await runTurn(runner, { input });
+
+    // A turn for a conversation this instance has not been holding: the held
+    // process is not its transcript, so it is closed and the travelling one is
+    // written to disk for `--resume` to read.
+    await runTurn(runner, {
+      input: { ...input, prompt: "different thread", sessionId: "sess-elsewhere" },
+      transcript: transcriptFor("sess-elsewhere"),
+    });
+
+    expect(opened[0].closed).toBe(true);
+    expect(opened).toHaveLength(2);
+    expect(opened[1].resumed).toBe("sess-elsewhere");
+    expect(
+      readFileSync(transcriptPath("sess-elsewhere", { workspace: ws, home: root }), "utf-8")
+    ).toContain("sess-elsewhere");
+  });
+
+  it("starts a fresh process for a turn that brought the thread as text", async () => {
+    const { runner, opened } = heldRunner();
+    await runTurn(runner, { input });
+
+    // No session id means the orchestrator decided this turn is cold — its
+    // transcript was missing, or the key didn't match — so the prompt has the
+    // whole thread rendered into it. Feeding that to the process that lived
+    // through the thread would replay it at itself, which is the one outcome
+    // worse than no reuse at all. The prompt and the process are one decision,
+    // and `sessionId` is where it is recorded.
+    await runTurn(runner, { input: { ...input, prompt: "the thread, rendered" } });
+
+    expect(opened[0].closed).toBe(true);
+    expect(opened).toHaveLength(2);
+    expect(opened[1].resumed).toBeUndefined();
+    expect(opened[1].sent).toEqual(["the thread, rendered"]);
+  });
+
+  it("will not run a differently-keyed turn in the process it is holding", async () => {
+    const { runner, opened } = heldRunner();
+    await runTurn(runner, { input });
+
+    // Same conversation id, a guest's message. The capabilities, secrets and
+    // permission policy of the held process were chosen from the team tier when
+    // it started and cannot be changed now, so this message does not execute in
+    // it — the same boundary `SessionKey` draws on the orchestrator. (Whether
+    // the session *id* may cross a tier at all is the orchestrator's own,
+    // stricter guard: portal/lib/session-resume.ts refuses to hand it over.)
+    await runTurn(runner, {
+      input: {
+        ...input,
+        prompt: "hello?",
+        sessionId: "sess-1",
+        identity: { trustTier: "guest", senderIdentity: "stranger", originChannel: "slack" },
+      },
+      transcript: transcriptFor("sess-1"),
+    });
+
+    expect(opened[0].closed).toBe(true);
+    expect(opened).toHaveLength(2);
+    expect(opened[1].sent).toEqual(["hello?"]);
+  });
+
+  it("will not run another lane's turn in it either", async () => {
+    const { runner, opened } = heldRunner();
+    await runTurn(runner, { input });
+
+    await runTurn(runner, {
+      input: { ...input, prompt: "wrong lane", lane: "conv-99", sessionId: "sess-1" },
+      transcript: transcriptFor("sess-1"),
+    });
+
+    expect(opened[0].closed).toBe(true);
+    expect(opened).toHaveLength(2);
+  });
+
+  it("falls back to one-shot when the engine exits as it is opened", async () => {
+    const { runner, opened, oneShot } = heldRunner({ exitOnOpen: true });
+
+    const status = await runTurn(runner, {
+      input: { ...input, sessionId: "sess-prior" },
+      transcript: transcriptFor("sess-prior"),
+    });
+
+    // The turn still runs, and it still continues the conversation: the
+    // transcript was restored before the open, so `--resume` inside `launch`
+    // finds it on this container's own disk.
+    expect(opened).toHaveLength(1);
+    expect(oneShot).toHaveLength(1);
+    expect(oneShot[0].sessionId).toBe("sess-prior");
+    expect(status.result?.rawText).toContain("one-shot");
   });
 });
 
@@ -917,6 +1165,72 @@ describe("finishing the background work a turn walked away from", () => {
     const text = run.result()?.rawText ?? "";
     expect(text).toContain("⚠️");
     expect(text).toContain("wall-clock budget");
+    expect(text).toContain("pnpm test --filter matilda");
+  });
+
+  it("does not keep a process whose continuation turn it abandoned", async () => {
+    // The meeting point of this with MAT-180: the process is now held open
+    // *between* turns, so abandoning a continuation at the run's ceiling would
+    // otherwise leave a `busy` session held for the lane. A `send()` into a
+    // busy session steers the turn in flight, so the next turn's message would
+    // be absorbed into a turn nobody is reading and lost — MAT-177, silently.
+    // The only safe thing to hold is nothing.
+    const path = transcriptPath(SESSION, { workspace: ws, home: root });
+    let closed = 0;
+    const sent: string[] = [];
+    const session = {
+      sessionId: SESSION,
+      busy: false,
+      closed: false,
+      async send(message: string) {
+        const nth = sent.length;
+        sent.push(message);
+        mkdirSync(join(path, ".."), { recursive: true });
+        writeFileSync(path, strandedTranscript());
+        // The nudge turn never comes back: the engine is still running it when
+        // the run's ceiling arrives.
+        if (nth > 0) return new Promise<never>(() => {});
+        return {
+          steered: false,
+          result: {
+            success: true,
+            output: null,
+            rawText: "Waiting on the matilda suite.",
+            sessionId: SESSION,
+          } satisfies AgentResult,
+        };
+      },
+      async close() {
+        closed++;
+        session.closed = true;
+      },
+    };
+
+    const runner = makeRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      // A floor low enough that one continuation is started, and a ceiling it
+      // cannot finish inside. Production uses the real minute.
+      continuationFloorMs: 20,
+      runTimeoutMs: 300,
+      launcher: {
+        launch: async () => ok("one-shot"),
+        launchSession: async () => session as never,
+      },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest)!;
+    for (let i = 0; i < 400 && runner.status(runId)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(runner.status(runId)?.status).toBe("done");
+    // It did try, once, and then gave the budget back rather than hanging on.
+    expect(sent).toHaveLength(2);
+    // And let go of the process, because it no longer knows where its turn is.
+    expect(closed).toBe(1);
+    const text = runner.status(runId)?.result?.rawText ?? "";
+    expect(text).toContain("\u26a0\ufe0f");
     expect(text).toContain("pnpm test --filter matilda");
   });
 

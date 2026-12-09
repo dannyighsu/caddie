@@ -128,6 +128,7 @@ export {
 } from "./executor/runner.js";
 export {
   exportSession,
+  hasTranscript,
   restoreSession,
   transcriptPath,
   projectDirFor,

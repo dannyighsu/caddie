@@ -29,12 +29,14 @@ reuse a session — same trust tier, profile, delivery mode and executor — is 
 security boundary, not an optimization. See
 [docs/SESSIONS.md](docs/SESSIONS.md).
 
-That holds on both executors, by different means. On `persistent` the process is
-held open *between* turns too. On `ephemeral` it is not — a container may sleep,
-and continuity between turns is the exported transcript — but the container does
-hold the agent process for the length of a run, so a message that arrives
-mid-turn is injected into it. Either way it steers; it never starts a second
-run. **A lane still runs one run at a time**, because two runs in one clone
+That holds on both executors, by different means. On `persistent` the
+orchestrator holds the process, between turns as well as during one. On
+`ephemeral` the process is held inside the container, where it has to run: for
+the length of a run, so a message arriving mid-turn is injected into it, and
+between turns too for as long as that instance stays awake. Across instances — a
+container that slept, a turn placed on a fresh one — continuity is the exported
+transcript and `--resume`, which is the floor and not an alternative. Either way
+a mid-turn message steers; it never starts a second run. **A lane still runs one run at a time**, because two runs in one clone
 corrupt each other, and nothing about steering relaxes that: a steer adds a
 message to the run that already owns the clone. A message that genuinely cannot
 reach the turn in flight is held and runs as that conversation's next turn.

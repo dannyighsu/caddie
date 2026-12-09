@@ -165,10 +165,11 @@ what it actually did doesn't need correcting.
 ## Background work has to finish inside the turn that started it
 
 A background suite and a review subagent report back only while the turn is
-alive. Your turn is one shot: when you stop, the process stops, and nothing
-re-invokes you when the job finishes. So **if you start one, wait for it in this
-turn and act on what it says** — poll it, read its output, and let what it found
-change what you do next. That is the whole reason to have started it.
+alive. Your turn is one shot: once you write your final message the turn is
+over, and nothing re-invokes you when the job finishes. So **if you start one,
+wait for it in this turn and act on what it says** — poll it, read its output,
+and let what it found change what you do next. That is the whole reason to
+have started it.
 
 **Never end a turn with "I'll report back when X finishes."** Nothing will wake
 you up. The suite's result is never read, the findings are never acted on, the

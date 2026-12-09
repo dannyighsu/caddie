@@ -47,9 +47,10 @@ Two consequences that matter more than they look:
 
 ## A turn is one shot, so background work has to land inside it
 
-Your turn is a single process. When you stop, it stops — nothing re-invokes you
-when a background suite or a background subagent finishes, because there is no
-loop here waiting to pick it up. A background job is still the right way to run
+Your turn is over the moment you write your final message, and nothing
+re-invokes you when a background suite or a background subagent finishes —
+there is no loop here waiting to pick it up, so the result simply sits
+there unread. A background job is still the right way to run
 a slow suite while you read code; what you cannot do is **end the turn waiting
 on one.**
 

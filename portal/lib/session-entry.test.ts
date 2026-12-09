@@ -10,11 +10,16 @@ import {
   detectTicket,
   codeChannelName,
   codeChannelSessionId,
+  codeChannelAttempt,
+  walkCodeChannelParts,
+  CODE_CHANNEL_PART_LIMIT,
   decideSessionRoute,
   codeChannelSeedPost,
   codeChannelRefusal,
+  codeChannelArchivedFallback,
   codeChannelInviteProblem,
 } from "./session-entry.ts";
+import { ticketFromChannelName } from "./session-sweep.ts";
 
 const AGENT = {
   profiles: {
@@ -127,26 +132,98 @@ describe("seedPost", () => {
 });
 
 describe("detectTicket", () => {
-  test("finds a bare ticket key", () => {
-    assert.equal(detectTicket("MAT-161: broker the control API"), "MAT-161");
-    assert.equal(detectTicket("Finish the last bullet on mat-164"), undefined, "lower case is not a key");
-    assert.equal(detectTicket("Pick up MAT-164 where the PR left off"), "MAT-164");
+  test("finds a bare ticket key on the brief's first line", () => {
+    assert.equal(detectTicket({ task: "MAT-161: broker the control API" }), "MAT-161");
+    assert.equal(
+      detectTicket({ task: "Finish the last bullet on mat-164" }),
+      undefined,
+      "lower case is not a key",
+    );
+    assert.equal(detectTicket({ task: "Pick up MAT-164 where the PR left off" }), "MAT-164");
+  });
+
+  test("a ticket in the title is this session's, wherever the task starts", () => {
+    assert.equal(detectTicket({ title: "MAT-180: resume a session by id", task: "Do the thing." }), "MAT-180");
   });
 
   test("a tracker URL wins over a bare key, since the link is unambiguous", () => {
     const task = "See https://linear.app/matilda-ai/issue/MAT-161/broker-the-control-api — related to MAT-99";
-    assert.equal(detectTicket(task), "MAT-161");
+    assert.equal(detectTicket({ task }), "MAT-161");
+  });
+
+  test("a tracker URL in the title beats a bare key on the first line", () => {
+    assert.equal(
+      detectTicket({
+        title: "Per https://linear.app/matilda-ai/issue/MAT-161/broker-the-control-api",
+        task: "MAT-99: something else entirely",
+      }),
+      "MAT-161",
+      "the linked issue is the unambiguous one, across the whole scanned region",
+    );
   });
 
   test("ticket-shaped things that are never tickets are ignored", () => {
-    // Otherwise a brief that mentions an encoding opens a channel named for it.
-    assert.equal(detectTicket("Fix the UTF-8 handling in the importer"), undefined);
-    assert.equal(detectTicket("Swap the GPT-4 call for Claude"), undefined);
-    assert.equal(detectTicket("Patch CVE-2026-1234 in the lockfile"), undefined);
+    // Otherwise a brief whose subject line mentions an encoding opens a channel
+    // named for it. Scoping inference to the title did not retire this list.
+    assert.equal(detectTicket({ task: "Fix the UTF-8 handling in the importer" }), undefined);
+    assert.equal(detectTicket({ task: "Swap the GPT-4 call for Claude" }), undefined);
+    assert.equal(detectTicket({ task: "Patch CVE-2026-1234 in the lockfile" }), undefined);
+    assert.equal(detectTicket({ title: "Fix the UTF-8 handling", task: "Details." }), undefined);
   });
 
   test("no key at all", () => {
-    assert.equal(detectTicket("Fix the flaky poller test"), undefined);
+    assert.equal(detectTicket({ task: "Fix the flaky poller test" }), undefined);
+    assert.equal(detectTicket({}), undefined, "no title and no task is not a crash");
+  });
+
+  // --- The citation bug: a ticket named in the body is background, not identity.
+
+  test("a key cited in the body is NOT taken as the session's ticket", () => {
+    // The real incident: a brief for the resume/lifecycle work cited the
+    // mid-turn steering ticket three times as background, and `open_session`
+    // read the citation as this work's identity.
+    const task = [
+      "Make an inbound run resume conversations.session_id as a Claude session.",
+      "",
+      "Background: MAT-177 dropped a message silently when it could not reach",
+      "the turn in flight. See MAT-177 for why the lane claim exists, and the",
+      "MAT-177 postmortem for the race it closed.",
+    ].join("\n");
+    assert.equal(detectTicket({ task }), undefined);
+  });
+
+  test("a tracker URL in the body is a citation too", () => {
+    const task = [
+      "Scope ticket inference to the title and first line.",
+      "",
+      "Context: https://linear.app/matilda-ai/issue/MAT-177/steer-a-turn-in-flight",
+    ].join("\n");
+    assert.equal(detectTicket({ task }), undefined, "a linked issue in the body is still somebody else's");
+  });
+
+  test("the first line wins over a key cited below it", () => {
+    const task = [
+      "MAT-180: resume a session by id",
+      "",
+      "Builds on MAT-177, which is where the lane claim came from.",
+    ].join("\n");
+    assert.equal(detectTicket({ task }), "MAT-180");
+  });
+
+  test("the subject is the first non-empty line, so a leading blank line is not fatal", () => {
+    assert.equal(detectTicket({ task: "\n\n  MAT-161: broker the control API\n\nBody cites MAT-99." }), "MAT-161");
+  });
+
+  test("a short opening sentence does not widen the region back to the body", () => {
+    // `firstLine` (used for the channel *name*) keeps the whole text when the
+    // first period lands within 20 characters. Identity must not: this is the
+    // shape that would quietly reintroduce the citation bug.
+    const task = "Fix 2.\n\nThe denylist is the wrong axis; see MAT-177 for the earlier work.";
+    assert.equal(detectTicket({ task }), undefined);
+  });
+
+  test("no key is formed across the title/first-line seam", () => {
+    assert.equal(detectTicket({ title: "Rename MAT", task: "-161 is not a key here" }), undefined);
   });
 });
 
@@ -187,6 +264,42 @@ describe("decideSessionRoute", () => {
   test("an explicit ticket beats the brief's text, and is normalized", () => {
     const route = decideSessionRoute({ task: "see MAT-99 for context", ticket: "mat-161" });
     assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
+  });
+
+  test("an explicit ticket beats a ticket in the title too", () => {
+    const route = decideSessionRoute({
+      title: "MAT-99: the wrong one",
+      task: "MAT-98: also the wrong one",
+      ticket: "MAT-161",
+    });
+    assert.equal(route.kind === "code-channel" && route.ticket, "MAT-161");
+    assert.equal(route.kind === "code-channel" && route.sessionId, "caddie-mat-161");
+  });
+
+  test("a brief that only cites tickets opens an ad-hoc channel, not that ticket's", () => {
+    // The incident, end to end: the citation must reach neither the channel's
+    // name nor its idempotency key, because keying on it is what sent the
+    // session at an archived channel belonging to other work.
+    const task = [
+      "Make an inbound run resume conversations.session_id as a Claude session.",
+      "",
+      "Background: MAT-177 is where the lane claim came from.",
+    ].join("\n");
+    const route = decideSessionRoute({ task, nonce: "abc123" });
+    assert.equal(route.kind, "code-channel");
+    assert.equal(route.kind === "code-channel" && route.ticket, undefined);
+    assert.equal(
+      route.kind === "code-channel" && route.sessionId,
+      "caddie-adhoc-abc123",
+      "keying on a cited ticket is what found somebody else's archived channel",
+    );
+    // The name stops at the period inside `conversations.session_id` — that is
+    // `firstLine`'s sentence heuristic, which is fine for a title and is
+    // exactly why ticket *identity* does not reuse it.
+    assert.equal(
+      route.kind === "code-channel" && route.name,
+      "Make an inbound run resume conversations",
+    );
   });
 
   test("codeChannel: false forces a thread, with a ticket or without", () => {
@@ -364,4 +477,193 @@ test("anything that isn't recognizably one repo is left unrecorded rather than g
   assert.equal(normalizeRepo("matilda"), undefined);
   assert.equal(normalizeRepo("the matilda repo"), undefined);
   assert.equal(normalizeRepo("https://github.com/MatildaAI"), undefined);
+});
+
+describe("codeChannelAttempt", () => {
+  test("a ticket's first channel keys on the ticket alone", () => {
+    const first = codeChannelAttempt({ task: "MAT-161: broker the control API", ticket: "MAT-161", part: 1 });
+    assert.equal(first.sessionId, "caddie-mat-161");
+    assert.equal(first.name, "MAT-161: broker the control API", "no part marker on a first channel");
+  });
+
+  test("reopened work gets its own channel, keyed and named by part", () => {
+    // The channel `close_session` archived can't be posted into and can't be
+    // reopened by a bot token, so a second session on the ticket gets a second
+    // channel rather than falling back to a thread.
+    const second = codeChannelAttempt({ task: "MAT-161: the review came back", ticket: "MAT-161", part: 2 });
+    assert.equal(second.sessionId, "caddie-mat-161-part-2");
+    assert.equal(second.name, "MAT-161 (part 2): the review came back");
+    const third = codeChannelAttempt({ task: "MAT-161: and again", ticket: "MAT-161", part: 3 });
+    assert.equal(third.sessionId, "caddie-mat-161-part-3");
+    assert.equal(third.name, "MAT-161 (part 3): and again");
+  });
+
+  test("every part of a ticket has a distinct idempotency key", () => {
+    const keys = new Set(
+      Array.from({ length: CODE_CHANNEL_PART_LIMIT }, (_, i) =>
+        codeChannelAttempt({ task: "x", ticket: "MAT-161", part: i + 1 }).sessionId),
+    );
+    assert.equal(keys.size, CODE_CHANNEL_PART_LIMIT, "two parts sharing a key would collide into one channel");
+  });
+
+  test("the part is still readable as the ticket by the sweep and the closing report", () => {
+    // `ticketFromChannelName` is what `list_sessions` and `close_session` use.
+    // A part marker inside the key — `MAT-161-2` — would have broken it, which
+    // is why it is appended after it instead.
+    const name = codeChannelAttempt({ task: "the review came back", ticket: "MAT-161", part: 2 }).name;
+    assert.equal(ticketFromChannelName(name), "MAT-161");
+    // Slack lowercases and hyphenates a channel name; the sweep sees that shape too.
+    assert.equal(ticketFromChannelName("mat-161-part-2-the-review-came-back"), "MAT-161");
+  });
+
+  test("a part marker never reaches an unticketed channel, which keys on its nonce", () => {
+    const attempt = codeChannelAttempt({ task: "Fix the flaky poller test", nonce: "abc123", part: 3 });
+    assert.equal(attempt.sessionId, "caddie-adhoc-abc123", "an ad-hoc key is unique per open already");
+    assert.equal(attempt.name, "Fix the flaky poller test");
+  });
+
+  test("a missing or nonsense part is the first one", () => {
+    assert.equal(codeChannelAttempt({ task: "x", ticket: "MAT-161" }).part, 1);
+    assert.equal(codeChannelAttempt({ task: "x", ticket: "MAT-161", part: 0 }).sessionId, "caddie-mat-161");
+    assert.equal(codeChannelAttempt({ task: "x", ticket: "MAT-161", part: -4 }).sessionId, "caddie-mat-161");
+  });
+
+  test("the name still fits Slack's limit with a part marker in it", () => {
+    const name = codeChannelAttempt({ task: "x".repeat(300), ticket: "MAT-161", part: 12 }).name;
+    assert.ok(name.length <= 80, `${name.length} characters`);
+    assert.ok(name.startsWith("MAT-161 (part 12): "));
+  });
+
+  test("the route's first attempt is part 1", () => {
+    const route = decideSessionRoute({ task: "MAT-161: broker it" });
+    assert.equal(route.kind === "code-channel" && route.part, 1);
+    assert.equal(route.kind === "code-channel" && route.sessionId, "caddie-mat-161");
+  });
+
+  test("codeChannelSessionId keeps taking a bare ticket, part 1's key", () => {
+    assert.equal(codeChannelSessionId({ ticket: "MAT-161" }), "caddie-mat-161");
+    assert.equal(codeChannelSessionId({ ticket: "MAT-161", part: 1 }), "caddie-mat-161");
+  });
+});
+
+describe("codeChannelSeedPost on a later part", () => {
+  test("says which part it is, and that it carries no history", () => {
+    const post = codeChannelSeedPost({ task: "The review came back", profile: "coding", ticket: "MAT-161", part: 2 });
+    assert.match(post, /^\*Coding session for MAT-161 \(part 2\)\* — `coding`/);
+    assert.match(post, /Earlier code channels for MAT-161 are archived/);
+    assert.match(post, /none of the earlier session's history/);
+    assert.match(post, /The review came back/);
+  });
+
+  test("a first channel says nothing about parts", () => {
+    const post = codeChannelSeedPost({ task: "Broker it", profile: "coding", ticket: "MAT-161", part: 1 });
+    assert.doesNotMatch(post, /part/);
+    assert.doesNotMatch(post, /archived/);
+  });
+
+  test("an unticketed session never mentions a part, whatever it is handed", () => {
+    const post = codeChannelSeedPost({ task: "Fix the poller", profile: "coding", part: 2 });
+    assert.doesNotMatch(post, /part 2/);
+    assert.doesNotMatch(post, /undefined/);
+  });
+});
+
+describe("codeChannelArchivedFallback", () => {
+  test("a ticket that has used up every part says so, and what a person can do", () => {
+    const prose = codeChannelArchivedFallback({ ticket: "MAT-161", channel: "C0CQA2KBCA1", parts: 20 });
+    assert.match(prose, /MAT-161/);
+    assert.match(prose, /part 20/);
+    assert.match(prose, /C0CQA2KBCA1/);
+    assert.match(prose, /unarchive/, "the one move that is available, and it is a person's");
+  });
+
+  test("with no ticket it says what actually happened instead of naming one", () => {
+    const prose = codeChannelArchivedFallback({ channel: "C123", parts: 1 });
+    assert.doesNotMatch(prose, /undefined/);
+    assert.match(prose, /no ticket/);
+    assert.match(prose, /C123/);
+  });
+});
+
+describe("walkCodeChannelParts", () => {
+  /** An attempt that reports the given parts archived and opens in the next one. */
+  function channels(archivedParts: number[]) {
+    const tried: { name: string; sessionId: string; part: number }[] = [];
+    const attempt = async (target: { name: string; sessionId: string; part: number }) => {
+      tried.push(target);
+      return archivedParts.includes(target.part)
+        ? ({ kind: "archived", channel: `C_ARCHIVED_${target.part}` } as const)
+        : ({ kind: "done", result: `opened ${target.name}` } as const);
+    };
+    return { tried, attempt };
+  }
+
+  test("a ticket whose channel is live opens in it, with no second channel", async () => {
+    const { tried, attempt } = channels([]);
+    const walked = await walkCodeChannelParts({ task: "MAT-161: broker it", ticket: "MAT-161" }, attempt);
+    assert.deepEqual(walked, { kind: "done", result: "opened MAT-161: broker it" });
+    assert.equal(tried.length, 1, "one ticket is still one channel while that channel is open");
+    assert.equal(tried[0].sessionId, "caddie-mat-161");
+  });
+
+  test("an archived channel is stepped past: reopened work opens in part 2", async () => {
+    // The incident's other half. `close_session` archived the ticket's channel,
+    // Slack refuses the opening post into it, and no call a bot token can make
+    // reopens one — so the session gets the ticket's next channel instead of
+    // being dropped into a DM thread.
+    const { tried, attempt } = channels([1]);
+    const walked = await walkCodeChannelParts({ task: "MAT-161: the review came back", ticket: "MAT-161" }, attempt);
+    assert.equal(walked.kind, "done");
+    assert.equal(walked.kind === "done" && walked.result, "opened MAT-161 (part 2): the review came back");
+    assert.deepEqual(tried.map((t) => t.sessionId), ["caddie-mat-161", "caddie-mat-161-part-2"]);
+  });
+
+  test("it keeps walking when earlier parts are archived too", async () => {
+    const { tried, attempt } = channels([1, 2, 3]);
+    const walked = await walkCodeChannelParts({ task: "MAT-161: again", ticket: "MAT-161" }, attempt);
+    assert.equal(walked.kind === "done" && walked.result, "opened MAT-161 (part 4): again");
+    assert.equal(tried.length, 4);
+  });
+
+  test("the walk starts at part 1 every time, so a reopened part 1 is used again", async () => {
+    // Nothing is stored about which parts exist — Slack's idempotency table is
+    // the record — so a channel somebody unarchived by hand is found first.
+    const { tried, attempt } = channels([2]);
+    const walked = await walkCodeChannelParts({ task: "MAT-161: once more", ticket: "MAT-161" }, attempt);
+    assert.equal(walked.kind === "done" && walked.result, "opened MAT-161: once more");
+    assert.equal(tried.length, 1);
+  });
+
+  test("every part archived falls back with a reason that names the ticket and the limit", async () => {
+    const { tried, attempt } = channels(Array.from({ length: 50 }, (_, i) => i + 1));
+    const walked = await walkCodeChannelParts({ task: "MAT-161: again", ticket: "MAT-161" }, attempt);
+    assert.equal(walked.kind, "exhausted");
+    assert.equal(tried.length, CODE_CHANNEL_PART_LIMIT, "the walk is bounded, not a loop over Slack");
+    const error = walked.kind === "exhausted" ? walked.error : "";
+    assert.match(error, /MAT-161/);
+    assert.match(error, new RegExp(`part ${CODE_CHANNEL_PART_LIMIT}`));
+    assert.match(
+      error,
+      new RegExp(`C_ARCHIVED_${CODE_CHANNEL_PART_LIMIT}`),
+      "the last channel tried, for somebody to go and unarchive",
+    );
+    assert.match(error, /unarchive/);
+  });
+
+  test("a lower limit is respected, so the walk can be bounded per call", async () => {
+    const { tried, attempt } = channels([1, 2, 3, 4]);
+    const walked = await walkCodeChannelParts({ task: "MAT-161: x", ticket: "MAT-161", limit: 3 }, attempt);
+    assert.equal(walked.kind, "exhausted");
+    assert.equal(tried.length, 3);
+  });
+
+  test("unticketed work never walks: a second part would key on the same nonce", async () => {
+    const { tried, attempt } = channels([1]);
+    const walked = await walkCodeChannelParts({ task: "Fix the poller", nonce: "abc123" }, attempt);
+    assert.equal(walked.kind, "exhausted");
+    assert.equal(tried.length, 1, "another part cannot help a key that is already unique per open");
+    const error = walked.kind === "exhausted" ? walked.error : "";
+    assert.match(error, /no ticket/);
+    assert.doesNotMatch(error, /undefined/);
+  });
 });

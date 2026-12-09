@@ -7,14 +7,21 @@ conversation**.
 
 This replaces one-run-per-message (MAT-155).
 
-This page is the `persistent` executor, where the process is held open between
-turns. A conversation on `ephemeral` gets the same two behaviours by other
-means: its container holds the agent process for the length of a run, so a
-message arriving mid-turn is injected into it over HTTP (`POST
-/run/{runId}/steer`), and continuity between turns is the exported transcript
-and `--resume` rather than a process that stays alive. Same protocol layer, same
-`prepareRun`, same ownership rule for the result. See
-[EXECUTORS.md](EXECUTORS.md) § Lanes and MAT-177.
+This page is the `persistent` executor, where the orchestrator itself holds the
+process. A conversation on `ephemeral` gets the same two behaviours by other
+means: the process is held *inside the container*, which is where it has to run.
+A message arriving mid-turn is injected into it over HTTP (`POST
+/run/{runId}/steer`), and the process is kept open between turns too, for as
+long as that instance stays awake (MAT-180). Across instances — a container that
+slept, a turn placed on a fresh one — continuity is the exported transcript and
+`--resume`, which is the floor the held process optimizes on top of rather than
+replaces. Same protocol layer, same `prepareRun`, same ownership rule for the
+result. The `--resume` half is decided on the orchestrator by
+`portal/lib/session-resume.ts`, gated on the same key as below, and it decides
+the prompt in the same breath; the container's own reuse gate is the same
+boundary again, applied to the process it is holding — see
+[EXECUTORS.md](EXECUTORS.md) § The orchestrator holds no session for a cloud
+run; the container holds its own, § Lanes, MAT-177 and MAT-180.
 
 ## What was wrong
 
@@ -92,7 +99,13 @@ displace the session: it runs isolated, in a one-shot process, which is the
 conservative answer when the difference is a trust boundary.
 
 The same rule governs resume: a session a team member started is never resumed
-for a guest.
+for a guest. That holds on both executors and by the same string. On
+`persistent` the key is remembered in process alongside the session id
+(`lastSession`); on `ephemeral` there is no process to remember anything, so it
+is stored on the conversation as `conversations.session_key` and compared
+before a turn is allowed to `--resume`. A session id on the record whose key is
+absent — a conversation whose last run predates the column — is refused like a
+mismatch, because an unprovable key proves nothing. `portal/lib/session-resume.ts`.
 
 ## Lifetime
 
@@ -159,6 +172,11 @@ are unaffected.
   the two would make an inbound message wait behind a cron job, which is a worse
   trade; it needs its own decision.
 - **Cross-process addressability**, as above.
-- **Ephemeral executors.** A session is a held-open process on the orchestrator.
-  Ephemeral runs are scheduled/triggered coding work and don't take inbound
-  messages yet — see [EXECUTORS.md](EXECUTORS.md).
+- **Nothing runs in a held process between turns.** A container's session stays
+  open so the *next turn* is cheap, not so the agent can work unprompted while
+  nobody is looking. There is no in-container watcher and no background task: a
+  PR's checks and reviews reach the session as webhook-woken turns the
+  orchestrator starts (`portal/lib/github-handler.ts`), which is what makes them
+  visible in the session's channel and stoppable by a person. MAT-180 was
+  written before that route existed and proposed the held process as somewhere
+  for a poller to live; the poller is the part that was declined.

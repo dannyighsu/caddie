@@ -66,6 +66,7 @@ import {
   codeChannelSeedPost,
   codeChannelRefusal,
   codeChannelInviteProblem,
+  walkCodeChannelParts,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
 import {
@@ -101,9 +102,10 @@ export interface OpenSlackSessionInput {
    */
   repo?: string;
   /**
-   * The ticket this session is for, e.g. `MAT-161`. Given one, the session gets
-   * its own Slack Code channel named for the ticket instead of a thread. Omitted,
-   * it is detected from the brief; see `decideSessionRoute`.
+   * The ticket this session is for, e.g. `MAT-161`. Every session gets a code
+   * channel either way; the ticket names it and keys its idempotency. Omitted,
+   * it is inferred from the title or the brief's *first line* only — a key
+   * cited in the body is another ticket's, not this one's. See `detectTicket`.
    */
   ticket?: string;
   /** Force a code channel (true) or a thread (false), whatever the brief says. */
@@ -141,6 +143,15 @@ export type OpenSlackSessionResult =
       fellBackToThread?: string;
     }
   | { success: false; error: string };
+
+/**
+ * The result of one attempt at a code channel, plus the one outcome that is
+ * neither success nor failure: Slack's idempotency key returned a channel that
+ * has been archived, so this part of the ticket is spent and the next one is
+ * worth trying. `archived` carries the channel it was, for the log and for the
+ * explanation if every part turns out to be archived.
+ */
+type CodeChannelOutcome = OpenSlackSessionResult | { success: false; archived: string; error: string };
 
 /**
  * Open a session in its own Slack thread.
@@ -182,20 +193,20 @@ export async function openSlackSession(
   // The nonce is the idempotency key for an unticketed channel (see
   // `codeChannelSessionId`): unique per open, so two ad-hoc sessions never
   // collide into one channel, and stable across the one retry below.
+  const nonce = randomUUID().slice(0, 12);
   const route = decideSessionRoute({
     task: input.task,
     title: input.title,
     ticket: input.ticket,
     codeChannel: input.codeChannel,
-    nonce: randomUUID().slice(0, 12),
+    nonce,
   });
   let fellBackToThread: string | undefined;
   if (route.kind === "code-channel") {
     const opened = await openCodeChannelSession({
       input,
-      name: route.name,
       ticket: route.ticket,
-      sessionId: route.sessionId,
+      nonce,
       profile: check.profile,
       executor: check.executor,
       repo,
@@ -330,24 +341,70 @@ export async function openSlackSession(
  * pinning its conversation to the session's profile before the first turn, as
  * the thread path does.
  *
+ * A ticket's channel is **walked by part**. Its idempotency key means a second
+ * session for `MAT-161` is handed the channel the first one used, which is the
+ * property we want right up until `close_session` archived it: Slack refuses the
+ * opening post into an archived channel, and no call available to a bot token
+ * reopens one (see `codeChannelAttempt`). So an archived channel is not a
+ * failure, it is the signal to try `MAT-161 (part 2)` — a channel of its own for
+ * genuinely reopened work, with its own conversation, branch and history. The
+ * walk starts at part 1 every time rather than from anything we store, because
+ * Slack's idempotency table is the only honest record of which parts exist.
+ *
  * Failure returns a reason rather than throwing: the caller falls back to a
  * thread, which is worse but still a working session.
  */
 async function openCodeChannelSession(opts: {
   input: OpenSlackSessionInput;
-  name: string;
   ticket?: string;
-  /**
-   * Slack's idempotency key for the create call. Always set — derived from the
-   * ticket, or from a per-open nonce when there isn't one — because the retry
-   * below re-creates with it, and a retry with no key can leave two channels.
-   */
-  sessionId: string;
+  /** Uniqueness for an unticketed channel's idempotency key; stable across retries. */
+  nonce: string;
   profile: string;
   executor: string;
   /** Normalized `owner/name`, or undefined when the brief named no repo. */
   repo?: string;
 }): Promise<OpenSlackSessionResult> {
+  const { input, ticket, nonce } = opts;
+
+  const walked = await walkCodeChannelParts(
+    { task: input.task, title: input.title, ticket, nonce },
+    async (target) => {
+      const outcome = await attemptCodeChannel({ ...opts, ...target });
+      if (!("archived" in outcome)) return { kind: "done", result: outcome };
+      console.warn(
+        `[Sessions] Code channel for ${ticket} part ${target.part} is archived (${outcome.archived}); trying the next part`,
+      );
+      return { kind: "archived", channel: outcome.archived };
+    },
+  );
+  return walked.kind === "done" ? walked.result : { success: false, error: walked.error };
+}
+
+/**
+ * One attempt at a channel: create it, and open the session in it.
+ *
+ * `archived` on the way out is the one outcome the caller retries — Slack handed
+ * back an existing channel that has been archived, so this part is spent and the
+ * next one is worth trying. Every other failure is final and already carries the
+ * prose the session's thread fallback will quote.
+ */
+async function attemptCodeChannel(opts: {
+  input: OpenSlackSessionInput;
+  name: string;
+  ticket?: string;
+  /** Which of the ticket's channels this is; 1 for its first. */
+  part: number;
+  /**
+   * Slack's idempotency key for the create call. Always set — derived from the
+   * ticket and part, or from a per-open nonce when there is no ticket — because
+   * the retry below re-creates with it, and a retry with no key can leave two
+   * channels.
+   */
+  sessionId: string;
+  profile: string;
+  executor: string;
+  repo?: string;
+}): Promise<CodeChannelOutcome> {
   const { input, name, ticket, sessionId } = opts;
 
   // Slack renders the origin link as a message *in the new channel*, quoting the
@@ -394,12 +451,48 @@ async function finishCodeChannelSession(opts: {
   input: OpenSlackSessionInput;
   name: string;
   ticket?: string;
+  part: number;
   profile: string;
   executor: string;
   repo?: string;
   channel: string;
-}): Promise<OpenSlackSessionResult> {
-  const { input, name, ticket, profile, executor, repo, channel } = opts;
+}): Promise<CodeChannelOutcome> {
+  const { input, name, ticket, part, profile, executor, repo, channel } = opts;
+
+  // The opening post goes in before anyone is invited, because it is also how we
+  // learn whether this channel is usable: the idempotency key can hand back a
+  // channel `close_session` archived, and Slack refuses a post into one. Posting
+  // first means a channel we are about to abandon for the next part costs no
+  // invite, and the person is only pulled into a channel that already has the
+  // brief in it to read.
+  const body = codeChannelSeedPost({ task: input.task, profile, ticket, part });
+  let threadTs: string | undefined;
+  try {
+    threadTs = await sendMessage(channel, body);
+  } catch (err) {
+    // An archived channel is the commonest cause by far, and it is not a
+    // failure: `close_session` archived the previous session for this ticket, so
+    // the caller moves on to the ticket's next part. Everything else is final.
+    const code = (err as { data?: { error?: string } }).data?.error;
+    console.error(`[Sessions] Could not post into code channel ${channel}:`, code ?? err);
+    if (code === "is_archived") {
+      // The prose a person reads is the walk's, once it knows whether any part
+      // was usable (`walkCodeChannelParts`); this one only ever shows up if that
+      // outcome is read as a plain failure.
+      return {
+        success: false,
+        archived: channel,
+        error: `the code channel for ${ticket ?? "this session"} (${channel}, part ${part}) is archived`,
+      };
+    }
+    return {
+      success: false,
+      error: `Slack created the channel but refused the opening post with \`${code ?? "an unknown error"}\``,
+    };
+  }
+  if (!threadTs) {
+    return { success: false, error: "Slack created the channel but returned no timestamp for the opening post" };
+  }
 
   // Slack invites the bot as part of creation, and the origin author if there
   // was an origin. Neither covers the person this session is *for*, so invite
@@ -416,35 +509,6 @@ async function finishCodeChannelSession(opts: {
     : codeChannelInviteProblem(invite.code, invite.needed, Boolean(input.origin));
   if (inviteProblem) {
     console.warn(`[Sessions] Could not add ${input.portalOwner} to ${channel}: ${inviteProblem}`);
-  }
-
-  const body = codeChannelSeedPost({ task: input.task, profile, ticket });
-  let threadTs: string | undefined;
-  try {
-    threadTs = await sendMessage(channel, body);
-  } catch (err) {
-    // The commonest cause is the idempotency key returning a channel that has
-    // since been archived — `close_session` archived the last session for this
-    // ticket. Posting into it fails, so the session opens in a thread and says
-    // so; reopening the channel in Slack is what makes it usable again. An
-    // unticketed session keys on a fresh nonce per open, so it should never land
-    // on an existing channel at all; if it somehow does, say what happened
-    // rather than naming a ticket there isn't one of.
-    const code = (err as { data?: { error?: string } }).data?.error;
-    console.error(`[Sessions] Could not post into code channel ${channel}:`, code ?? err);
-    const archived = ticket
-      ? `a code channel for ${ticket} already exists but is archived (${channel}); reopen it in Slack to use it again`
-      : `the code channel Slack returned (${channel}) is archived, so the opening post was refused; reopen it in Slack to use it again`;
-    return {
-      success: false,
-      error:
-        code === "is_archived"
-          ? archived
-          : `Slack created the channel but refused the opening post with \`${code ?? "an unknown error"}\``,
-    };
-  }
-  if (!threadTs) {
-    return { success: false, error: "Slack created the channel but returned no timestamp for the opening post" };
   }
 
   // The channel *is* the conversation (codeChannelRoute), so register it under
@@ -483,7 +547,7 @@ async function finishCodeChannelSession(opts: {
     externalId,
     traceName: "slack-session-open",
     identity: portalIdentity(input.portalOwner),
-    traceMetadata: { channel, profile, ...(ticket && { ticket }) },
+    traceMetadata: { channel, profile, ...(ticket && { ticket }), ...(part > 1 && { codeChannelPart: String(part) }) },
     context: { originChannel: "slack" },
     deliveryMode: "auto",
     quiet: true,
@@ -637,8 +701,11 @@ export async function listSlackSessions(input: {
  * so this is a deliberate call by whoever decides the work is done, not an
  * automatic close.
  *
- * The conversation is left alone: the channel's history and the session's
- * transcript both survive archiving, so a reopened channel resumes.
+ * The conversation row is left alone — the channel's history and the session's
+ * transcript stay readable in Slack and in the portal — but it is not a
+ * conversation anything will resume: this app cannot unarchive a channel, so
+ * work that starts again on the ticket opens the ticket's *next* channel
+ * (`walkCodeChannelParts`), as its own session with its own branch.
  */
 export async function closeSlackSession(input: {
   channel: string;

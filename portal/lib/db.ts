@@ -51,6 +51,22 @@ export interface Conversation {
   profile: string | null;
   session_id: string | null;
   /**
+   * The trust tier, profile, delivery mode and executor `session_id` ran
+   * under, as the `sessionKeyOf` string (lib/live-sessions.ts). Written with
+   * the session id and never apart from it.
+   *
+   * Resuming a session requires this to equal the key of the message asking
+   * to: a session a team member started must not be continued for a guest,
+   * whose turn would then run with the team's capabilities, secrets and
+   * directory. That is the same boundary `SessionKey` draws for injecting into
+   * a live session, and it is a security boundary rather than an optimization.
+   *
+   * Null for a conversation whose last run predates this column, which is
+   * refused like a mismatch — an unprovable key proves nothing. See
+   * lib/session-resume.ts.
+   */
+  session_key: string | null;
+  /**
    * The executor class this conversation's runs are placed on ("persistent" |
    * "ephemeral"), recorded on the first run. Later turns are pinned to it: the
    * session transcript `--resume` needs lives wherever the first turn ran, so a
@@ -209,6 +225,15 @@ DO $$ BEGIN
     WHERE table_name = 'conversations' AND column_name = 'repo'
   ) THEN
     ALTER TABLE conversations ADD COLUMN repo TEXT;
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'conversations' AND column_name = 'session_key'
+  ) THEN
+    ALTER TABLE conversations ADD COLUMN session_key TEXT;
   END IF;
 END $$;
 
@@ -724,14 +749,26 @@ export async function updateConversationBranch(
   );
 }
 
+/**
+ * Record the session a run left behind, with the key it ran under.
+ *
+ * One statement, both columns, because a session id whose key is stale or
+ * missing is worse than no session id at all: the key is the only thing
+ * standing between the next message and a conversation that was never its own.
+ * `lib/session-resume.ts` decides what the key is; this refuses to store one
+ * without the other.
+ */
 export async function updateSessionId(
   conversationId: string,
-  sessionId: string
+  sessionId: string,
+  sessionKey: string
 ): Promise<void> {
   await ensureSchema();
   await getPool().query(
-    `UPDATE conversations SET session_id = $1, updated_at = now() WHERE id = $2`,
-    [sessionId, conversationId]
+    `UPDATE conversations
+        SET session_id = $1, session_key = $2, updated_at = now()
+      WHERE id = $3`,
+    [sessionId, sessionKey, conversationId]
   );
 }
 
@@ -830,6 +867,7 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
     id: row.id as string,
     profile: (row.profile as string | null) ?? null,
     session_id: row.session_id as string | null,
+    session_key: (row.session_key as string | null) ?? null,
     executor: (row.executor as string | null) ?? null,
     branch: (row.branch as string | null) ?? null,
     repo: (row.repo as string | null) ?? null,
