@@ -170,23 +170,28 @@ function ephemeralExecutor(): RunDispatcher | null {
   });
 }
 
-let secretPolicyOnce: ReturnType<typeof loadSecretPolicy> | null = null;
-
 /**
- * The export policy, read once and reused.
+ * The export policy, read per cloud run.
  *
- * Read on the first cloud run rather than at boot. The file is committed and
- * changes with a deploy, so once is enough — but it has to be *asked for* by
- * the code that needs it. The previous shape was a module-level snapshot that
- * a boot step filled in, and nothing ever called that step: the dispatcher
- * held a deny-all policy for the life of the process, every secret was
- * withheld, and a cloud run reached the container with no model credential and
- * died inside the agent with "Not logged in". A missing initializer should not
- * be able to look like a policy decision.
+ * Read when a run needs it rather than at boot, and it has to be *asked for*
+ * by the code that needs it. The previous shape was a module-level snapshot
+ * that a boot step filled in, and nothing ever called that step: the
+ * dispatcher held a deny-all policy for the life of the process, every secret
+ * was withheld, and a cloud run reached the container with no model credential
+ * and died inside the agent with "Not logged in". A missing initializer should
+ * not be able to look like a policy decision.
+ *
+ * It was then also memoized, because the policy was one committed file that
+ * changed with a deploy. It isn't any more: `harness/secrets.local.json` is
+ * this install's own, edited by hand on this machine, and the agent's `.env`
+ * beside it is deliberately re-read every run "so a new token needs no
+ * restart". A policy that needed one would make that half true — add the token
+ * to `.env`, add the name to the overlay, and cloud runs go on withholding it
+ * until somebody thinks to restart the portal. Two small file reads per cloud
+ * run buys that away.
  */
 function secretPolicy(): ReturnType<typeof loadSecretPolicy> {
-  secretPolicyOnce ??= loadSecretPolicy(harnessRoot);
-  return secretPolicyOnce;
+  return loadSecretPolicy(harnessRoot);
 }
 
 function getRawLauncher(): RunDispatcher {

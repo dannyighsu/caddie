@@ -132,6 +132,10 @@ harness/agent/.agents/
 harness/agent/.agent-config.lock.json
 # This install's own steps before every run; pre-run.example is the template.
 harness/agent/pre-run
+# This install's additions to the secret export policy. Names and reasons only
+# — the values are in harness/agent/.env — but which integrations an install
+# has is still its own business. secrets.json is the committed base.
+harness/secrets.local.json
 workspace/
 
 # Eval runs: per-run sandboxes and results (transcripts quote real prompts).

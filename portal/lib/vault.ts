@@ -79,6 +79,11 @@ export const FILES: Record<string, { path: string; mode: number }> = {
   // machine and `make google-auth` (a browser consent) isn't needed there.
   GOOGLE_TOKENS_JSON: { path: "harness/credentials/google-calendar-tokens.json", mode: 0o600 },
   PRE_RUN: { path: "harness/agent/pre-run", mode: 0o755 },
+  // Which of this install's secrets may reach a container. Routed because a
+  // new machine that has the secrets but not this file exports none of them:
+  // every cloud run keeps working, on the committed policy, and the install's
+  // own integrations go quietly missing from them.
+  SECRETS_LOCAL_JSON: { path: "harness/secrets.local.json", mode: 0o644 },
 };
 
 export type Route =

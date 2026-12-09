@@ -123,6 +123,9 @@ a model key, a git token — so there is a mechanism rather than an exception:
 
 - **`harness/secrets.json`** names which values may leave the machine, and why.
   Names only, never values. Default-deny: anything unlisted is host-only.
+- **`harness/secrets.local.json`**, beside it and untracked, is where *this*
+  install adds its own. Same shape, same default-deny, same requirement that
+  every name state why. See below.
 - **`provisionRunEnv()`** (`harness/src/executor/secrets.ts`) builds a run's
   environment from it. A `persistent` run gets the install's secrets as before;
   an `ephemeral` run gets the policy's intersection plus per-run values the
@@ -140,6 +143,60 @@ a model key, a git token — so there is a mechanism rather than an exception:
 Porting another secret to cloud runs is one line in the policy file with a
 stated reason. That is the deliberate act; what was out of scope was porting
 them all.
+
+### An install's own secrets
+
+`secrets.json` is committed and shared, so it can only name the secrets every
+install has: model credentials and a git token. An install with its own
+integration — a vendor CLI whose token a coding run needs — has a secret no
+other install has heard of, and the committed file is the wrong place to say so.
+Editing it anyway means carrying a local diff on a repo that upgrades by `git
+pull`, re-resolving that diff on every upgrade, and losing the export the one
+time somebody resolves it the other way.
+
+So the policy is two files. `harness/secrets.local.json` sits beside the
+committed one, untracked, and holds this install's additions:
+
+```json
+{
+  "exportable": {
+    "VENDOR_CLI_TOKEN": "Vendor CLI session for a coding run against an app whose source only that CLI can fetch."
+  }
+}
+```
+
+The rules are the committed file's rules, because an overlay is a shorter list
+and not a weaker one:
+
+- **Names and reasons only.** The values live in `harness/agent/.env` as they
+  always have, and are routed by the vault as `AGENT_VENDOR_CLI_TOKEN`. Putting
+  a name here without putting the value there exports nothing; putting the value
+  there without the name here is the default-deny case, and the dispatcher logs
+  it as host-only.
+- **Every name states why.** An entry with an empty reason is dropped with a
+  warning rather than honoured. One line in a file is a low enough bar that the
+  line may as well say what a cloud run needs the secret for.
+- **It may add to `exportable` and `conflicts`,** and may restate a committed
+  name's reason. It may **not** add to `harnessProvided` — that is also an
+  export path, but a bare list of names with nothing attached, and everything an
+  install exports should go through the door that makes it say why.
+- **An absent overlay is the normal case.** One that exists and can't be parsed
+  is deny-all, with the reason logged, exactly like a broken `secrets.json`.
+  Falling back to the committed policy there is the worst available outcome: the
+  install's own secret quietly stops travelling, every cloud run still works,
+  and nothing anybody reads says why.
+- **No restart.** The policy is read per cloud run, like the agent's `.env`, so
+  adding a token and its name takes effect on the next run.
+
+The vault carries it (`SECRETS_LOCAL_JSON` in `portal/lib/vault.ts`), so `make
+vault-pull` sets an install's export policy up on a new machine along with the
+secrets it governs. A machine that has the secrets but not this file exports
+none of them — and does it silently, which is the failure worth routing around.
+
+What this does **not** add is a way for an install to *remove* a committed
+export. There is no need yet: the two names in `secrets.json` are the ones
+every cloud run requires, and an install that withholds its model credential
+has no cloud runs at all.
 
 ### Model credentials
 
