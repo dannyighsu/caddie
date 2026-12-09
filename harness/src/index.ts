@@ -26,6 +26,7 @@ export type {
   MCPStdioServerConfig,
   MCPHttpServerConfig,
   SessionExitReason,
+  SessionCloseOpts,
 } from "./runtime/types.js";
 export { isHttpServer } from "./runtime/types.js";
 export { ClaudeCodeStreamSession } from "./runtime/claude-code-session.js";
@@ -54,6 +55,7 @@ export type {
   Grant,
   RunIdentity,
   InboundAttachment,
+  RunInterruption,
 } from "./agent/types.js";
 export { DEFAULT_GRANT } from "./agent/types.js";
 export type { RuntimeFactory } from "./runtime/types.js";
@@ -126,6 +128,15 @@ export {
   type Runner,
   type RunnerConfig,
 } from "./executor/runner.js";
+// A container told to shut down mid-turn: stop, save the branch, say so.
+export {
+  RUNNER_REDEPLOY,
+  describeInterruption,
+} from "./executor/interruption.js";
+export {
+  installGracefulShutdown,
+  type GracefulShutdownConfig,
+} from "./executor/shutdown.js";
 export {
   exportSession,
   hasTranscript,

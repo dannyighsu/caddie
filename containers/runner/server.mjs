@@ -22,6 +22,14 @@
  *   POST /run/{runId}/control-results               answers to brokered calls
  *   GET  /health                     -> { ok, busy } liveness
  *
+ * **On SIGTERM it stops on purpose.** A redeploy (or any planned stop) signals
+ * this process and allows fifteen minutes before SIGKILL. The handler interrupts
+ * the turn in flight, pushes its work in progress to the session's branch,
+ * reports the run as "interrupted by a runner redeploy", keeps answering polls
+ * until the orchestrator has that result, and exits. Meanwhile `POST /run` is
+ * answered 503 "runner is shutting down", which the dispatcher retries until
+ * the replacement instance is up. See harness/src/executor/shutdown.ts.
+ *
  * Auth is a bearer token (EXECUTOR_TOKEN) compared in constant time. It is the
  * only thing between this and whoever can reach the port, so the server refuses
  * to start without one rather than coming up open.
@@ -46,6 +54,7 @@ import {
   createLauncher,
   createRunner,
   createRuntime,
+  installGracefulShutdown,
   CONTROL_POLL_HOLD_MS,
 } from "../../harness/dist/index.js";
 
@@ -100,6 +109,12 @@ const runner = createRunner({
   controlUrl: `http://127.0.0.1:${CONTROL_PORT}/control`,
 });
 
+// Installed before anything listens, so there is no window in which a signal
+// finds PID 1 without a handler — which the kernel answers by ignoring it, and
+// which is how the claude child died of a redeploy while this process carried on
+// as if nothing had happened.
+const shutdown = installGracefulShutdown({ runner });
+
 function authorized(req) {
   const header = req.headers.authorization ?? "";
   const presented = Buffer.from(header.replace(/^Bearer\s+/i, ""));
@@ -141,6 +156,14 @@ const server = createServer(async (req, res) => {
     }
     if (!request?.input?.prompt || !request?.input?.identity) {
       return json(res, 400, { error: "a run needs input.prompt and input.identity" });
+    }
+    // Before `start`, which would also refuse, but as a 409 "busy" — and a busy
+    // lane is held and steered, where a lane that is going away should be
+    // waited out. Nothing is started, so the dispatcher's retry is safe; see
+    // `isContainerWarmupRefusal` in harness/src/executor/remote.ts.
+    if (shutdown.stopping() || runner.shuttingDown()) {
+      console.log("[Runner] Refused a run: this container is shutting down");
+      return json(res, 503, { error: "runner is shutting down" });
     }
     const runId = runner.start(request);
     if (!runId) {

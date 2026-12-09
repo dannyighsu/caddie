@@ -79,6 +79,16 @@
  * the file the engine is writing as it goes, so a run killed at minute three
  * leaves a partial record on the orchestrator instead of nothing at all. See
  * MAT-181 and `RunStatus.transcript`.
+ *
+ * **And when the container itself is told to stop, the turn ends on purpose
+ * rather than by accident.** A redeploy sends the container `SIGTERM` and gives
+ * it fifteen minutes; `interrupt()` uses them to stop the engine, push the
+ * turn's work in progress to its branch, and report the run as *interrupted by
+ * a runner redeploy* — a named failure the person is told about in plain words
+ * — instead of `exited with code 143` and a lost tree. `drained()` then holds
+ * the process up until the orchestrator has collected that result. The signal
+ * handling itself is ./shutdown.ts; what an interruption says is
+ * ./interruption.ts.
  */
 
 import { mkdir, writeFile } from "fs/promises";
@@ -117,6 +127,12 @@ import {
 } from "./background-work.js";
 import { DEFAULT_TIMEOUT_MS } from "../runtime/claude-code.js";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
+import {
+  describeInterruption,
+  interruptedCommitMessage,
+  interruptionError,
+  interruptionFrom,
+} from "./interruption.js";
 import { trustWorkspace } from "./workspace-trust.js";
 import { writeSeededGitExclude } from "./seeded-paths.js";
 
@@ -171,6 +187,29 @@ export interface RunnerConfig {
    * down. Defaults to this container's own sleep window.
    */
   heldSessionIdleMs?: number;
+  /**
+   * How long a turn whose engine died of `SIGTERM` waits for `interrupt()` to
+   * be called before concluding it was an ordinary crash. Defaults to
+   * `SIGNAL_RACE_MS`; settable so a test can make the ordinary-crash case fast.
+   */
+  signalRaceMs?: number;
+}
+
+/**
+ * The platform signals the container, and the engine — a child in this
+ * process's group — can see the signal and exit before this process has run its
+ * own handler for it. Both are the same event, a few milliseconds apart, but
+ * the turn's failure is what reaches `execute` first. So a turn that died *of
+ * SIGTERM* waits this long for the shutdown to be announced before it is
+ * reported as an ordinary crash. Generous, because the cost is only paid by a
+ * run that is dying anyway, and misreporting a redeploy as a crash is exactly
+ * what this exists to stop.
+ */
+const SIGNAL_RACE_MS = 3_000;
+
+/** An engine error that says the process was ended by SIGTERM. */
+function diedOfSigterm(error: string | undefined): boolean {
+  return !!error && /SIGTERM|code 143\b/.test(error);
 }
 
 const DEFAULT_RESULT_TTL_MS = 10 * 60 * 1000;
@@ -286,6 +325,12 @@ interface TurnOutcome {
   unfinished: PendingBackgroundWork[];
   /** Set only when `unfinished` is non-empty: what ended the loop. */
   stoppedBecause?: ContinuationStop;
+  /**
+   * True when the continuation loop stopped because the runner is shutting
+   * down. The turn itself answered, but what came after it was cut off, so the
+   * run is reported as interrupted rather than as finished.
+   */
+  cutShort?: boolean;
 }
 
 /**
@@ -356,6 +401,13 @@ interface TrackedRun {
    * sits idle. The process outlives the run; its *steerability* does not.
    */
   session?: LaunchedSession | null;
+  /**
+   * Whether the orchestrator has been handed this run's finished status. What
+   * `drained()` waits on during a shutdown: the result of an interrupted turn
+   * exists only in this process's memory, so exiting before it is collected
+   * would turn a reported interruption back into a lost run.
+   */
+  collected?: boolean;
 }
 
 /** The engine process this container is holding, and what it may be reused for. */
@@ -382,10 +434,46 @@ export function createRunner(config: RunnerConfig) {
     runTimeoutMs = DEFAULT_TIMEOUT_MS,
     continuationFloorMs = MIN_CONTINUATION_BUDGET_MS,
     heldSessionIdleMs = DEFAULT_HELD_SESSION_IDLE_MS,
+    signalRaceMs = SIGNAL_RACE_MS,
   } = config;
 
   const runs = new Map<string, TrackedRun>();
   const control = createControlBroker();
+
+  /** Each run's `execute`, while it is in flight — what `interrupt()` waits on. */
+  const executing = new Map<string, Promise<void>>();
+
+  /**
+   * Set once the container has been told to shut down (`interrupt()`). From
+   * then on no run starts, no continuation is begun, and any turn that ends
+   * badly is reported as interrupted rather than as a crash.
+   */
+  let shuttingDown = false;
+  let announceShutdown!: () => void;
+  const shutdownAnnounced = new Promise<void>((resolve) => (announceShutdown = resolve));
+
+  /**
+   * Was this turn ended by the shutdown, rather than failing on its own?
+   *
+   * A successful turn never is: it answered, and its answer is delivered as
+   * usual. A failed one is when the shutdown has been announced — or is
+   * announced within `signalRaceMs` of an engine that died of SIGTERM, which is
+   * the order things arrive in when the platform signals the whole container.
+   */
+  async function endedByShutdown(result: AgentResult): Promise<boolean> {
+    if (result.success) return false;
+    if (shuttingDown) return true;
+    if (!diedOfSigterm(result.error)) return false;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      shutdownAnnounced,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, signalRaceMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    return shuttingDown;
+  }
 
   /**
    * Polls parked on `statusAwait`, woken when a run finishes.
@@ -497,15 +585,19 @@ export function createRunner(config: RunnerConfig) {
     return { reuse: true, refusal: null };
   }
 
-  /** Close the held session and forget it. Never throws. */
-  async function dropHeldSession(why: string): Promise<void> {
+  /**
+   * Close the held session and forget it. Never throws. `interrupt` stops a
+   * turn in flight instead of letting it finish — see `SessionCloseOpts`.
+   */
+  async function dropHeldSession(why: string, opts: { interrupt?: boolean } = {}): Promise<void> {
     const current = held;
     held = null;
     if (!current) return;
     console.log(
-      `[Runner] Closing the held session ${current.session.sessionId}: ${why}`
+      `[Runner] ${opts.interrupt ? "Stopping" : "Closing"} the held session ` +
+        `${current.session.sessionId}: ${why}`
     );
-    await current.session.close().catch((err) => {
+    await current.session.close(opts).catch((err) => {
       console.warn(
         `[Runner] Couldn't close the held session: ` +
           `${err instanceof Error ? err.message : err}`
@@ -625,6 +717,12 @@ export function createRunner(config: RunnerConfig) {
       return oneShotOutcome(input);
     }
 
+    // The shutdown can land while the session was being opened. Sending into
+    // it now would start a turn that `interrupt()` has already decided to stop.
+    if (shuttingDown) {
+      throw new Error("the runner was told to shut down before this turn could start");
+    }
+
     const tracked = runs.get(runId);
     // The session id as well as the process: `snapshot()` reads the transcript
     // this engine is writing as it goes, and a run whose container disappears
@@ -637,7 +735,14 @@ export function createRunner(config: RunnerConfig) {
 
       let pending = await pendingFor(result.sessionId);
       let stoppedBecause: ContinuationStop | undefined;
+      let cutShort = false;
       for (let spent = 0; pending.length > 0; spent++) {
+        // No new continuation once the container is going away: there is no
+        // time to finish one, and the work tree has to be saved now.
+        if (shuttingDown) {
+          cutShort = true;
+          break;
+        }
         if (spent >= MAX_CONTINUATION_TURNS) {
           stoppedBecause = "cap";
           break;
@@ -657,6 +762,11 @@ export function createRunner(config: RunnerConfig) {
           session.send(backgroundWorkNudge(pending)),
           remaining
         );
+        if (!continued && shuttingDown) {
+          // Not the ceiling: `interrupt()` stopped the engine under this turn.
+          cutShort = true;
+          break;
+        }
         if (!continued) {
           // The nudge turn would have run past the run's own ceiling. The hard
           // stop is the ceiling, never this loop, so it is abandoned here and
@@ -685,12 +795,22 @@ export function createRunner(config: RunnerConfig) {
         result,
         unfinished: pending,
         ...(pending.length > 0 && stoppedBecause ? { stoppedBecause } : {}),
+        ...(cutShort ? { cutShort } : {}),
       };
     } finally {
       // Unregistered, not closed. The process stays up for the lane's next
-      // turn; what ends here is this run's claim on it.
+      // turn; what ends here is this run's claim on it. The session id is
+      // refreshed on the way out: a fresh session only learns its id once the
+      // engine has spoken, and a turn that then fails still has to report it,
+      // or the next turn cannot resume the conversation it was cut out of.
       const current = runs.get(runId);
-      if (current) runs.set(runId, { ...current, session: null });
+      if (current) {
+        runs.set(runId, {
+          ...current,
+          session: null,
+          sessionId: session.sessionId || current.sessionId,
+        });
+      }
     }
   }
 
@@ -751,6 +871,7 @@ export function createRunner(config: RunnerConfig) {
     const deadline = Date.now() + runTimeoutMs;
     let unfinished: PendingBackgroundWork[] = [];
     let stoppedBecause: ContinuationStop | undefined;
+    let cutShort = false;
     try {
       await materializeEnv(request.env, agentDir);
       // Deliberately `process.env` and not the agent's `.env`: it is a local
@@ -820,6 +941,7 @@ export function createRunner(config: RunnerConfig) {
       result = outcome.result;
       unfinished = outcome.unfinished;
       stoppedBecause = outcome.stoppedBecause;
+      cutShort = outcome.cutShort ?? false;
     } catch (err) {
       const message = err instanceof Error ? err.stack || err.message : String(err);
       console.error(`[Runner] Run ${runId} threw: ${message}`);
@@ -832,12 +954,17 @@ export function createRunner(config: RunnerConfig) {
       };
     }
 
+    // Was it the container being shut down that ended this turn? Decided
+    // before anything is appended to the result, because an interrupted turn
+    // is described differently from start to finish. See ./interruption.ts.
+    const interrupted = cutShort || (await endedByShutdown(result));
+
     // Background work the turn walked away from and the continuation loop
     // couldn't get it to collect. Same treatment and same reason as the
     // branch note below: a turn whose account of itself is incomplete is a
     // thing the *person* needs told, and giving up on it silently is how a
     // session stalls with nobody the wiser. See background-work.ts.
-    if (unfinished.length > 0 && stoppedBecause) {
+    if (!interrupted && unfinished.length > 0 && stoppedBecause) {
       const pendingNote = describeUnfinishedBackgroundWork(unfinished, stoppedBecause);
       console.log(`[Runner] ${pendingNote.replace(/\s+/g, " ")}`);
       result = { ...result, rawText: `${result.rawText}\n\n${pendingNote}`.trim() };
@@ -848,11 +975,42 @@ export function createRunner(config: RunnerConfig) {
     // most likely to have left an unpushed tree. Appended to the result rather
     // than logged, because the person reading the turn is the one who needs to
     // know the agent's account of it was incomplete. See worktree.ts.
-    const secured = await secureWorkTree(workspace, laneLabel(input));
-    const note = describeSecuredWork(secured);
-    if (note) {
-      console.log(`[Runner] ${secured.kind}: ${note.replace(/\s+/g, " ")}`);
-      result = { ...result, rawText: `${result.rawText}\n\n${note}`.trim() };
+    const label = laneLabel(input);
+    const secured = await secureWorkTree(
+      workspace,
+      label,
+      interrupted ? { commitMessage: interruptedCommitMessage(label) } : {}
+    );
+    if (interrupted) {
+      // A named failure, not a generic one. The person is told it was a
+      // redeploy, whether their work was saved and where, and that replying
+      // resumes the turn; the orchestrator gets the same facts as data. Any
+      // text the turn had already produced is kept above it — it is the most
+      // recent account of what the turn was doing.
+      const interruption = interruptionFrom(secured);
+      const cause = result.error?.replace(
+        /^The ephemeral runner failed before the agent returned: /,
+        ""
+      );
+      result = {
+        ...result,
+        success: false,
+        // The session the turn was cut out of, so a reply `--resume`s it rather
+        // than starting cold. On a first turn `input` has none to offer.
+        sessionId: result.sessionId || runs.get(runId)?.sessionId || "",
+        error: interruptionError(interruption, cause?.split("\n")[0]),
+        rawText: [result.rawText?.trim(), describeInterruption(interruption)]
+          .filter(Boolean)
+          .join("\n\n---\n\n"),
+        interruption,
+      };
+      console.log(`[Runner] Run ${runId}: ${result.error}`);
+    } else {
+      const note = describeSecuredWork(secured);
+      if (note) {
+        console.log(`[Runner] ${secured.kind}: ${note.replace(/\s+/g, " ")}`);
+        result = { ...result, rawText: `${result.rawText}\n\n${note}`.trim() };
+      }
     }
 
     // Carry the branch home so the conversation can hold it and the next turn
@@ -906,7 +1064,10 @@ export function createRunner(config: RunnerConfig) {
      * time, still; one message per run, no longer. See MAT-177.
      */
     start(request: RunRequest): string | null {
-      if (busyNow()) return null;
+      // A container that is shutting down starts nothing: the turn would be
+      // interrupted before it began. The server answers that with a 503 the
+      // dispatcher retries until the replacement instance is up.
+      if (shuttingDown || busyNow()) return null;
       const runId = randomUUID();
       runs.set(runId, {
         status: { status: "running" },
@@ -916,9 +1077,64 @@ export function createRunner(config: RunnerConfig) {
       });
       // Deliberately not awaited: `POST /run` answers immediately and the
       // dispatcher polls. `execute` never rejects, so there is nothing to
-      // unhandle.
-      void execute(runId, request);
+      // unhandle — but `interrupt()` does need to wait on it.
+      const done = execute(runId, request).finally(() => executing.delete(runId));
+      executing.set(runId, done);
       return runId;
+    },
+
+    /** Whether `interrupt()` has been called. The server's cue to refuse new runs. */
+    shuttingDown(): boolean {
+      return shuttingDown;
+    },
+
+    /**
+     * The container is being shut down: end the turn in flight cleanly.
+     *
+     * Stops the engine (mid-turn — there is no time to let it finish), and
+     * waits for the run to do what every run does on the way out, which now
+     * includes saying it was interrupted: secure the work tree onto the
+     * session's branch with a WIP commit, export the transcript, and post a
+     * result naming the interruption. Resolves when no run is in flight.
+     * Idempotent; a second call just waits again.
+     *
+     * A run executing one-shot (no held session) has no process here to stop;
+     * it is waited for, and is reported as interrupted if the platform's signal
+     * ended its engine. The caller bounds the wait — see ./shutdown.ts.
+     */
+    async interrupt(): Promise<void> {
+      if (!shuttingDown) {
+        shuttingDown = true;
+        announceShutdown();
+        const running = [...runs.entries()].find(([, r]) => r.status.status === "running");
+        console.log(
+          `[Runner] Shutting down` +
+            (running ? ` with run ${running[0]} in flight — interrupting it` : " — no run in flight")
+        );
+        await dropHeldSession("the container is shutting down", { interrupt: true });
+      }
+      await Promise.all([...executing.values()]);
+    },
+
+    /**
+     * Resolves once every finished run's result has been handed to the
+     * orchestrator, or after `timeoutMs` — whichever is first. Returns whether
+     * everything was collected.
+     *
+     * The interrupted turn's result lives only in this process's memory. Exiting
+     * the moment it is written would make the orchestrator's next poll a 404
+     * and turn a clearly-reported interruption back into a lost run; so the
+     * shutdown keeps serving polls until the result has gone out.
+     */
+    async drained(timeoutMs: number): Promise<boolean> {
+      const until = Date.now() + timeoutMs;
+      const uncollected = () =>
+        [...runs.values()].some((r) => r.status.status === "done" && !r.collected);
+      while (busyNow() || uncollected()) {
+        if (Date.now() >= until) return false;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return true;
     },
 
     /**
@@ -1031,6 +1247,7 @@ export function createRunner(config: RunnerConfig) {
     status(runId: string): RunStatus | null {
       const tracked = runs.get(runId);
       if (!tracked) return null;
+      if (tracked.status.status === "done") tracked.collected = true;
       const pending = control.drain();
       return pending.length > 0 ? { ...tracked.status, pending } : tracked.status;
     },
@@ -1082,6 +1299,7 @@ export function createRunner(config: RunnerConfig) {
       }
       const current = runs.get(runId);
       if (!current) return null;
+      if (current.status.status === "done") current.collected = true;
       const pending = control.drain();
       return pending.length > 0 ? { ...current.status, pending } : current.status;
     },

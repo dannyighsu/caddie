@@ -22,6 +22,7 @@ import { spawn, type ChildProcess } from "child_process";
 import type {
   AgentRuntimeOutput,
   AgentRuntimeSession,
+  SessionCloseOpts,
   SessionExitReason,
 } from "./types.js";
 
@@ -121,12 +122,24 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
       process.stderr.write(`[claude] ${text}`);
     });
     this.proc.on("error", (err) => this.die(new Error(`Failed to spawn claude: ${err.message}`)));
-    this.proc.on("close", (code) => {
+    this.proc.on("close", (code, signal) => {
       const detail = this.stderrTail.trim().slice(-500) || "no output";
+      // Say *how* it ended. 143 is 128 + SIGTERM: the CLI caught the signal and
+      // exited with it, which is what a container shutdown looks like from in
+      // here and is not the same thing as the engine crashing. A process
+      // killed outright reports a null code and the signal instead.
+      const how =
+        signal != null
+          ? `was killed by ${signal}`
+          : code === 143
+            ? `exited with code 143 (SIGTERM)`
+            : `exited with code ${code}`;
       this.die(
         code === 0 && this.exitReason === "closed"
           ? null
-          : new Error(`claude session exited with code ${code}: ${detail}`)
+          : this.exitReason === "interrupted"
+            ? new Error(`claude session was stopped mid-turn by its host (${how}): ${detail}`)
+            : new Error(`claude session ${how}: ${detail}`)
       );
     });
 
@@ -192,14 +205,26 @@ export class ClaudeCodeStreamSession implements AgentRuntimeSession {
     return this.pendingPromise;
   }
 
-  async close(): Promise<void> {
+  async close(opts: SessionCloseOpts = {}): Promise<void> {
     if (this.exited) return;
-    this.exitReason = "closed";
+    this.exitReason = opts.interrupt ? "interrupted" : "closed";
     this.clearIdleTimer();
     try {
       this.proc.stdin?.end();
     } catch {
       // Already gone; the close handler will settle everything.
+    }
+    // Ending stdin asks the engine to finish up, which it does *after* the turn
+    // in flight — minutes away, possibly. When the host is going down that is
+    // time it doesn't have, so the process is signalled straight away. SIGTERM
+    // first: the CLI handles it and flushes its transcript, which is what the
+    // next turn's `--resume` reads.
+    if (opts.interrupt) {
+      try {
+        this.proc.kill("SIGTERM");
+      } catch {
+        // Already gone.
+      }
     }
     await new Promise<void>((resolve) => {
       if (this.exited) return resolve();
