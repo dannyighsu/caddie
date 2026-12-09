@@ -3,9 +3,10 @@
  * pure part.
  *
  * Slack never archives a code channel, and `close_session` is a deliberate call
- * (see ./sessions and docs/SLACK-CODE.md). A review on a session's PR now does
- * reach it (./github-handler), but nothing observes a PR *merging*, so finished
- * channels still pile up in everybody's sidebar until somebody notices. And the
+ * (see ./sessions and docs/SLACK-CODE.md). A review on a session's PR reaches
+ * it (./github-handler), and so does the PR merging — which tells the session to
+ * close itself — but a session that doesn't, or whose PR merged before the
+ * webhook covered it, still sits in everybody's sidebar. And the
  * gap no PR-driven trigger will ever close is the opposite one: a channel that
  * produced **no** PR at all — an ad-hoc session that stalled, a brief that went
  * nowhere — because there is no event to hang a trigger on.

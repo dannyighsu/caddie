@@ -222,7 +222,7 @@ test("a comment on an issue that is not a pull request is ignored", () => {
 
 test("other events and other actions are ignored with a reason", () => {
   const cases: [string, unknown, RegExp][] = [
-    ["push", { repository: REPO }, /push event/],
+    ["release", { repository: REPO }, /release event/],
     [
       "pull_request_review",
       { action: "edited", repository: REPO, pull_request: PR, review: {} },

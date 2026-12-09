@@ -1,10 +1,17 @@
-# GitHub webhook: a review comment, or a red build, starts a turn
+# GitHub webhook: what happens to a session's pull request starts a turn
 
 A coding session opens a pull request and then stops hearing about it. Review
 comments land, the session never knows, and the only PR-aware thing in the
 install reads PR *state* on a daily idle sweep (`portal/lib/session-sweep.ts`).
-This webhook closes that: **a review comment on a pull request becomes a turn of
-the coding session whose work that pull request is.**
+This webhook closes that: **what happens to a pull request becomes a turn of the
+coding session whose work that pull request is.** Five things do:
+
+| What happened | Event | Section |
+|---|---|---|
+| A review, an inline review comment, or a comment on the PR conversation | `pull_request_review`, `pull_request_review_comment`, `issue_comment` | below |
+| A CI run failed | `workflow_run` | [A failing CI run](#a-failing-ci-run) |
+| The PR no longer merges cleanly | none — found by asking after `push` and `pull_request` | [A merge conflict](#a-merge-conflict) |
+| The PR was merged, or closed without merging | `pull_request` (`closed`) | [A merge or a close](#a-merge-or-a-close) |
 
 It is delivery, not triage. Every comment starts a turn, and the session decides
 what to do with it — including whether to ask the person anything in its own
@@ -44,7 +51,7 @@ GitHub → the org → Settings → Webhooks → Add webhook:
 | Payload URL | `<PUBLIC_URL>/api/github/webhook` |
 | Content type | `application/json` |
 | Secret | the webhook secret in Settings → GitHub (vault `GITHUB_WEBHOOK_SECRET`) |
-| Events | *Let me select individual events* → **Pull request reviews**, **Pull request review comments**, **Issue comments**, **Workflow runs** |
+| Events | *Let me select individual events* → **Pull request reviews**, **Pull request review comments**, **Issue comments**, **Workflow runs**, **Pull requests**, **Pushes** |
 
 Creating an org-level webhook needs org admin, so it is done by hand rather than
 by anything here.
@@ -72,12 +79,17 @@ names.
 - **The webhook secret set** in Settings → GitHub. With it unset the route answers 503 and
   refuses every delivery rather than accepting unsigned ones. This endpoint is
   internet-reachable by design and its payload starts an agent turn.
-- **`GITHUB_TOKEN`** in `portal/.env.local`, only if the repos are private: it is used for one
-  read-only lookup of a PR's head branch, for the `issue_comment` path.
+- **`GITHUB_TOKEN`** in `portal/.env.local`, only if the repos are private: it is used for
+  read-only lookups — a PR's head branch (the `issue_comment` path), a PR's
+  mergeability and the open PRs against a branch (the conflict check), and what a
+  repo is called now (renames). Without it a private repo's conflicts and renames
+  go unnoticed, and the portal log says `GET … returned 404`.
 
 **Repos** in Settings → GitHub (vault `GITHUB_WEBHOOK_REPOS`) is an optional
 allowlist (`owner/name`, or `owner/*` for a whole org). Blank accepts every repo the webhook is registered on, which is
-the sensible default when you registered it yourself.
+the sensible default when you registered it yourself. An entry under a repo's
+old name still admits it after a rename (see [Renamed repos](#renamed-repos)),
+with a warning in the log to update it.
 
 ### Checking it works
 
@@ -167,6 +179,73 @@ The one piece of repo-controlled text in the payload is the workflow's *name*,
 from the repo's own YAML. It is flattened to one line and clipped before it
 reaches the turn, so it cannot pose as the turn's own prose.
 
+## A merge conflict
+
+GitHub has **no event** for "this pull request no longer merges". A PR becomes
+conflicted when its base moves under it — somebody else's PR merging, which
+arrives as a `push` to the base — or when its own head moves. So those are the
+triggers, and the handler asks GitHub (`checkMergeConflicts`):
+
+- a **`push`** to a branch checks every open PR based on that branch;
+- a PR's own **`opened`, `reopened`, `synchronize`, `ready_for_review`** or a
+  **retarget** (`edited` with a base change) checks that PR.
+
+Only PRs whose head branch a session owns are polled, so the common push — to a
+branch no session PR is based on — costs one list call and nothing else.
+GitHub computes mergeability in the background and answers `null` until it
+has, so the check waits 5 seconds after the event and then polls a few times
+before giving up quietly.
+
+A conflict becomes a turn telling the session to **merge the base in, not
+rebase** — rebasing rewrites history the session has already pushed, which its
+own rules forbid — and to ask in its channel when resolving it is really a
+decision about somebody else's change. The loop is guarded like CI's:
+
+- **One turn per conflicting head.** The same unresolved conflict seen again
+  after another push to the base is not news; the session's own push that
+  still conflicts is.
+- **Capped at three turns per PR**, then one notice in the channel and quiet.
+- **Cleared** when the PR merges cleanly again, or is merged or closed.
+
+Like the CI count, it lives in memory, so a restart gives a PR a fresh budget.
+
+## A merge or a close
+
+A `pull_request` `closed` event becomes a turn of the session whose branch it
+was (routed on the head repo, so a fork's PR reaches nobody).
+
+- **Merged:** usually where the session's work ends. The turn tells it to
+  check nothing it promised is still outstanding and, if nothing is, to close
+  itself with `close_session` (`prState: merged`) — which is how its channel
+  is archived with a closing report rather than sitting in the sidebar until
+  the idle sweep notices. Follow-up work goes on a new branch.
+- **Closed without merging:** the session can't tell whether the work was
+  turned down, superseded or is coming back, so it is told not to reopen or
+  re-push on its own, and to ask — unless the conversation already makes clear
+  the work was abandoned, in which case it closes.
+
+Both run as the install owner, for the reasons the CI turn does.
+
+## Renamed repos
+
+A session records its repo once, when it opens; GitHub names the repo as it is
+*now* in every delivery. So a repo renamed or transferred mid-session would
+make its sessions deaf. GitHub keeps answering an old name with a redirect to
+the new one, and that is what closes the gap (`findSessionAcrossRenames`):
+
+1. Look the session up on `(repo, branch)` as usual.
+2. On a miss, take the sessions on the same branch whose recorded repo
+   differs, and ask GitHub what each recorded repo is called now.
+3. One that now resolves to the delivery's repo is the session. Its row is
+   re-pointed at the new name, so the next delivery is an exact hit and the old
+   name is gone.
+
+Names are compared after resolution rather than numeric ids, which is enough: a
+new repo created under an old name answers as itself rather than redirecting,
+so it doesn't match. Resolutions are cached for an hour, misses included.
+
+The allowlist gets the same treatment for its exact `owner/name` entries.
+
 ## The reviewer's trust tier
 
 A review comment's author is a GitHub user, which is not identity this install
@@ -205,12 +284,12 @@ where the event carried them.
 
 | What | Where |
 |---|---|
-| Signature check, repo allowlist, event classification, delivery dedup, both turn texts | `portal/lib/github-webhook.ts` (pure, tested) |
-| Finding the session, trust tier, batching, delivery, the CI failure cap | `portal/lib/github-handler.ts` |
+| Signature check, repo allowlist, event classification, delivery dedup, every turn text | `portal/lib/github-webhook.ts` (pure, tested) |
+| Finding the session (renames included), trust tier, batching, delivery, the CI and conflict caps, the mergeability check | `portal/lib/github-handler.ts` |
 | The route | `portal/app/api/github/webhook/route.ts` |
-| The one GitHub API call (a PR's head branch) | `portal/lib/github.ts` |
+| The GitHub API reads (head branch, mergeability, open PRs into a branch, a repo's current name) | `portal/lib/github.ts` |
 | The public-host gate | `portal/middleware.ts` |
-| `(repo, branch)` lookup and the `repo` column | `portal/lib/db.ts` |
+| `(repo, branch)` lookup, the by-branch fallback, and the `repo` column | `portal/lib/db.ts` |
 
 The split follows the Linear webhook's (`portal/lib/linear-webhook.ts` +
 `linear-handler.ts` + its route): everything worth testing is pure, and the route
