@@ -16,26 +16,37 @@
  * Two surfaces need the same answer, which is why the list lives here rather
  * than in either of them:
  *
- *   - `secureWorkTree` stages with these as `:(exclude)` pathspecs, so the
- *     rescue path cannot sweep them in.
+ *   - `secureWorkTree` keeps these out of the index, so the rescue path cannot
+ *     sweep them in.
  *   - The clone step writes them into `.git/info/exclude`, so the *agent's* own
  *     `git status` and `git add -A` are clean too — `info/exclude` rather than a
  *     `.gitignore`, because a `.gitignore` would be a change to someone else's
  *     codebase, showing up in the diff and the PR.
  *
- * ## Only ever untracked files
+ * ## Tracked or not, the seeded home is not the rescue's to commit
  *
- * Both mechanisms are deliberately confined to files git doesn't already track.
- * `info/exclude` is gitignore semantics, which never apply to a tracked path.
- * The staging in `secureWorkTree` gets there by staging tracked changes first
- * (`git add -u`) and only then adding new files with the exclusions. A repo that
- * genuinely tracks a `config/` directory of its own therefore still has its
- * changes committed; what is skipped is the seeded copy appearing where the repo
- * has nothing.
+ * The two mechanisms differ on tracked paths, and deliberately.
+ * `info/exclude` is gitignore semantics, which never apply to a tracked path —
+ * so a repo that tracks a `config/` or a `.claude/` of its own still shows its
+ * changes in the agent's `git status`, which is right: a session that means to
+ * edit those should see that it did.
+ *
+ * `secureWorkTree` drops them either way, because *the harness writes here*.
+ * Before every turn the launcher symlinks `.claude/settings.json`, assembles
+ * `.claude/skills` and copies the `config/` seeds in. A change under one of
+ * these paths at the workspace root is therefore overwhelmingly the launcher's
+ * doing and not the turn's work, and committing it is how a tracked
+ * `.claude/skills` symlink got deleted out of MatildaAI/matilda and merged to
+ * its main. A session that genuinely means to change the repo's own `.claude/`
+ * stages and commits it itself; the rescue exists for work that would otherwise
+ * be lost, and nothing the launcher mounted is ever that.
+ *
+ * The launcher has the other half of that fix: it no longer clobbers a path the
+ * checkout owns in the first place (`repoOwnedPaths` below).
  */
 
 import { execFile } from "child_process";
-import { readFile, writeFile, mkdir } from "fs/promises";
+import { readFile, writeFile, mkdir, lstat, readlink, realpath } from "fs/promises";
 import { dirname, resolve } from "path";
 import { promisify } from "util";
 
@@ -89,6 +100,77 @@ export function isSeededPath(relPath: string): boolean {
   if (!first) return false;
   if (first.startsWith(".env")) return true;
   return SEEDED_PATHS.includes(first);
+}
+
+/**
+ * Which of `relPaths` the checkout at `workspace` owns.
+ *
+ * A coding session clones its target repo *at* the workspace root, where the
+ * launcher also mounts the agent's home — so `.claude/skills` can be two things
+ * at once, and before this the launcher simply took it. MatildaAI/matilda tracks
+ * `.claude/skills` as a symlink to `../.agents/skills`; the mount unlinked it
+ * every turn, the rescue staged the deletion, and it was pushed and merged to
+ * main twice before anyone caught it. So the launcher asks first, and a path
+ * this returns is left exactly as the checkout left it.
+ *
+ * "Owns" is two conditions, both of which make writing there an edit to someone
+ * else's codebase:
+ *
+ *   - **git tracks it** — the path itself, or anything beneath it when it is a
+ *     directory.
+ *   - **it is a symlink resolving back inside the work tree** — untracked
+ *     `.claude/skills -> ../.agents/skills` is not the harness's to write
+ *     *through* either: every per-skill link would land in the repo's own
+ *     tracked directory.
+ *
+ * Never throws. A workspace that isn't a repo — every orchestrator run — owns
+ * nothing, which is the answer that leaves the launcher's behaviour unchanged.
+ */
+export async function repoOwnedPaths(
+  workspace: string,
+  relPaths: readonly string[]
+): Promise<Set<string>> {
+  const owned = new Set<string>();
+  if (relPaths.length === 0) return owned;
+
+  let top: string;
+  try {
+    const { stdout } = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: workspace });
+    top = stdout.trim();
+    if (!top) return owned;
+    // The work tree through any symlinked parent, so the containment test below
+    // compares like with like (`/tmp` is a link to `/private/tmp` on macOS).
+    top = await realpath(top).catch(() => top);
+  } catch {
+    return owned; // not a repo
+  }
+
+  try {
+    const { stdout } = await exec("git", ["ls-files", "-z", "--", ...relPaths], {
+      cwd: workspace,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    const tracked = stdout.split("\0").filter(Boolean);
+    for (const rel of relPaths) {
+      if (tracked.some((p) => p === rel || p.startsWith(`${rel}/`))) owned.add(rel);
+    }
+  } catch {
+    // An unreadable index is not a licence to clobber: fall through to the
+    // symlink test and report what that finds.
+  }
+
+  for (const rel of relPaths) {
+    if (owned.has(rel)) continue;
+    const abs = resolve(workspace, rel);
+    const stat = await lstat(abs).catch(() => null);
+    if (!stat?.isSymbolicLink()) continue;
+    const target = await readlink(abs).catch(() => null);
+    if (target === null) continue;
+    const resolved = resolve(dirname(abs), target);
+    if (resolved === top || resolved.startsWith(`${top}/`)) owned.add(rel);
+  }
+
+  return owned;
 }
 
 /** Marks the block this writes, so rewriting it is idempotent. */

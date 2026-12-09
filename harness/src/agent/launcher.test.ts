@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createLauncher, resolveProfileCapabilities, DEFAULT_MAX_TURNS } from "./launcher.js";
 import type { AgentRuntime, AgentRuntimeOutput } from "../runtime/types.js";
 import * as fs from "fs/promises";
@@ -10,6 +10,7 @@ import {
   detectConfigDrift,
   describeConfigDrift,
 } from "./config-journal.js";
+import { repoOwnedPaths } from "../executor/seeded-paths.js";
 
 vi.mock("fs/promises");
 vi.mock("../capability/mcp-resolver.js", () => ({
@@ -40,6 +41,14 @@ vi.mock("../resolver/runner.js", () => ({
 // The journal does real filesystem work; fs is mocked here, so stub it out and
 // drive it per test. The launcher tolerates undefined returns from these (a
 // backup must never take down a run), which is what a restored mock gives back.
+// Real `git` in a mocked-fs test would answer about whatever directory the
+// suite happens to run in. The launcher's behaviour given an answer is the
+// thing under test here; `repoOwnedPaths` itself is tested against real git in
+// executor/worktree.test.ts.
+vi.mock("../executor/seeded-paths.js", async (actual) => ({
+  ...((await actual()) as object),
+  repoOwnedPaths: vi.fn().mockResolvedValue(new Set<string>()),
+}));
 vi.mock("./config-journal.js", () => ({
   journalConfig: vi.fn().mockResolvedValue([]),
   watchJournal: vi.fn().mockResolvedValue(async () => {}),
@@ -1382,6 +1391,7 @@ describe("skill mounting", () => {
     mockFs.lstat.mockRejectedValue(new Error("ENOENT"));
     mockFs.readlink.mockRejectedValue(new Error("ENOENT"));
     mockFs.readdir.mockImplementation(dirs({}));
+    vi.mocked(repoOwnedPaths).mockResolvedValue(new Set<string>());
   });
 
   it("mounts core skills and the agent's own side by side", async () => {
@@ -1462,6 +1472,134 @@ describe("skill mounting", () => {
     const runtime = mockRuntime();
     await launcher(runtime).launch({ identity: ID, prompt: "go" });
     expect(mockFs.unlink).toHaveBeenCalledWith(`${DEST}/metrics-check`);
+  });
+
+  /**
+   * A coding session clones its target repo *at* the workspace root, so the
+   * mount point can be the checkout's own file. MatildaAI/matilda tracks
+   * `.claude/skills` as a symlink to `../.agents/skills`; the mount unlinked it
+   * every turn and the runner's rescue pushed the deletion to that repo's main.
+   */
+  describe("when the checkout owns the path", () => {
+    const HOME = "/home/agent";
+    const USER_SCOPE = `${HOME}/.claude/skills`;
+    let savedHome: string | undefined;
+
+    beforeEach(() => {
+      savedHome = process.env.HOME;
+      process.env.HOME = HOME;
+    });
+
+    afterEach(() => {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    });
+
+    it("leaves a tracked .claude/skills alone, mounting at user scope instead", async () => {
+      vi.mocked(repoOwnedPaths).mockResolvedValue(new Set([".claude/skills"]));
+      mockFs.readdir.mockImplementation(dirs({ [CORE_SKILLS]: ["cloud-coding-session"] }));
+      // A symlink at the mount point: exactly what matilda's checkout leaves,
+      // and what the launcher used to unlink on sight.
+      mockFs.lstat.mockImplementation(async (p: any) =>
+        String(p) === DEST
+          ? ({ isSymbolicLink: () => true } as any)
+          : Promise.reject(new Error("ENOENT"))
+      );
+
+      const result = await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+      expect(result.success).toBe(true);
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(DEST);
+      expect(mockFs.rm).not.toHaveBeenCalledWith(DEST, expect.anything());
+      expect(mockFs.mkdir).not.toHaveBeenCalledWith(DEST, expect.anything());
+      // The run still gets its skills — a coding session without
+      // `cloud-coding-session` has no branch discipline at all.
+      expect(mockFs.symlink).toHaveBeenCalledWith(
+        `${CORE_SKILLS}/cloud-coding-session`,
+        `${USER_SCOPE}/cloud-coding-session`
+      );
+    });
+
+    it("sweeps only its own links out of user scope", async () => {
+      vi.mocked(repoOwnedPaths).mockResolvedValue(new Set([".claude/skills"]));
+      mockFs.readdir.mockImplementation(async (path: any) => {
+        const p = String(path);
+        if (p === CORE_SKILLS)
+          return [
+            { name: "cloud-coding-session", isDirectory: () => true, isSymbolicLink: () => false },
+          ] as any;
+        if (p === USER_SCOPE)
+          return [
+            { name: "stale", isDirectory: () => false, isSymbolicLink: () => true },
+            { name: "somebody-elses", isDirectory: () => true, isSymbolicLink: () => false },
+            { name: "not-ours", isDirectory: () => false, isSymbolicLink: () => true },
+          ] as any;
+        return [] as any;
+      });
+      mockFs.readlink.mockImplementation(async (p: any) =>
+        String(p) === `${USER_SCOPE}/stale` ? `${CORE_SKILLS}/stale` : "/opt/elsewhere/not-ours"
+      );
+
+      await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+      // A link this launcher made and no longer wants: ours to remove.
+      expect(mockFs.unlink).toHaveBeenCalledWith(`${USER_SCOPE}/stale`);
+      // User scope is shared with whatever else lives there. The project mount
+      // is rebuilt wholesale; this one is not.
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(`${USER_SCOPE}/somebody-elses`);
+      expect(mockFs.rm).not.toHaveBeenCalledWith(`${USER_SCOPE}/somebody-elses`, expect.anything());
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(`${USER_SCOPE}/not-ours`);
+    });
+
+    it("mounts nothing rather than clobber, when there is nowhere else to go", async () => {
+      delete process.env.HOME;
+      vi.mocked(repoOwnedPaths).mockResolvedValue(new Set([".claude/skills"]));
+      mockFs.readdir.mockImplementation(dirs({ [CORE_SKILLS]: ["cloud-coding-session"] }));
+
+      const result = await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+      expect(result.success).toBe(true);
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(DEST);
+      const linked = mockFs.symlink.mock.calls.map((c: any) => String(c[1]));
+      expect(linked).not.toContain(`${DEST}/cloud-coding-session`);
+    });
+
+    it("leaves a tracked .claude/skills-src alone", async () => {
+      const LINK = "/workspace/.claude/skills-src";
+      vi.mocked(repoOwnedPaths).mockResolvedValue(new Set([".claude/skills-src"]));
+      mockFs.lstat.mockImplementation(async (p: any) =>
+        String(p) === LINK
+          ? ({ isSymbolicLink: () => true } as any)
+          : Promise.reject(new Error("ENOENT"))
+      );
+      mockFs.readlink.mockResolvedValue("../somewhere/in/the/repo" as any);
+
+      await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(LINK);
+      expect(mockFs.rm).not.toHaveBeenCalledWith(LINK, expect.anything());
+      expect(mockFs.symlink).not.toHaveBeenCalledWith(AGENT_SKILLS, LINK);
+    });
+
+    it("leaves a tracked .claude/settings.json symlink alone", async () => {
+      // The real-file case is covered below. A *symlink* the repo tracks reads
+      // like a stale one of the harness's, and the reuse check would unlink it.
+      const HARNESS = "/.claude/settings.json";
+      const WORKSPACE = "/workspace/.claude/settings.json";
+      vi.mocked(repoOwnedPaths).mockResolvedValue(new Set([".claude/settings.json"]));
+      mockFs.lstat.mockImplementation(async (p: any) => {
+        const path = String(p);
+        if (path === HARNESS) return { isSymbolicLink: () => false } as any;
+        if (path === WORKSPACE) return { isSymbolicLink: () => true } as any;
+        throw new Error("ENOENT");
+      });
+      mockFs.readlink.mockResolvedValue("../.agents/settings.json" as any);
+
+      await launcher(mockRuntime()).launch({ identity: ID, prompt: "go" });
+
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(WORKSPACE);
+      expect(mockFs.symlink).not.toHaveBeenCalledWith(HARNESS, WORKSPACE);
+    });
   });
 
   it("links skills-src to the agent's own skills, so authoring persists", async () => {

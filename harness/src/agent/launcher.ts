@@ -35,6 +35,7 @@ import { checkPlacement, describePlacementRefusal } from "../executor/placement.
 import { resolveProxyCapabilities, withProxyStub } from "../executor/mcp-proxy.js";
 import { DEFAULT_EXECUTOR } from "../executor/types.js";
 import { loadAgentSecrets, loadSecretPolicy } from "../executor/secrets.js";
+import { repoOwnedPaths } from "../executor/seeded-paths.js";
 import type { TeamMember } from "../team/roster.js";
 import {
   journalConfig,
@@ -46,6 +47,16 @@ import {
 import type { AgentConfig, AgentProfile, AgentInput, AgentResult } from "./types.js";
 
 const TEMPLATE_VAR_PATTERN = /\{\{(\w+)\}\}/g;
+
+/**
+ * Workspace-relative paths the launcher writes into `.claude/`, and which a
+ * checkout cloned at the workspace root may own instead. Checked once per run
+ * against the index — see `repoOwnedPaths`.
+ */
+const SKILLS_REL = ".claude/skills";
+const SKILLS_SRC_REL = ".claude/skills-src";
+const SETTINGS_REL = ".claude/settings.json";
+
 /** Turn ceiling for an agent that doesn't set one. Exported so UIs report the real number. */
 export const DEFAULT_MAX_TURNS = 150;
 
@@ -184,7 +195,8 @@ async function reuseOrClearLink(link: string, target: string): Promise<boolean> 
  */
 async function ensureHarnessClaudeConfig(
   harnessRoot: string,
-  workingDirectory: string
+  workingDirectory: string,
+  repoOwnsSettings = false
 ): Promise<void> {
   const harnessSettingsFile = resolve(harnessRoot, ".claude", "settings.json");
   const workspaceSettingsFile = resolve(workingDirectory, ".claude", "settings.json");
@@ -193,6 +205,18 @@ async function ensureHarnessClaudeConfig(
     await lstat(harnessSettingsFile);
   } catch {
     return; // No harness settings
+  }
+
+  // A real file is caught below. This catches the case that reads as the
+  // harness's own and isn't: a *symlink* the repo tracks, which the reuse check
+  // would unlink as a stale link of ours.
+  if (repoOwnsSettings) {
+    console.warn(
+      `[Launcher] ${workspaceSettingsFile} is tracked by the checked-out repo — ` +
+        `leaving it in place, so the harness's hooks are not active in this ` +
+        `workspace.`
+    );
+    return;
   }
 
   if (await reuseOrClearLink(workspaceSettingsFile, harnessSettingsFile)) return;
@@ -289,14 +313,57 @@ export function resolveProfileCapabilities(
  * workspace and vanish on the next rebuild. So authoring goes through
  * `.claude/skills-src`, a link straight to the agent's own skills — see
  * ensureSkillsSrcLink and the `manage-skills` skill.
+ *
+ * ## When the checkout owns that path
+ *
+ * `repoOwnsSkills` says the workspace is a clone that tracks `.claude/skills`
+ * itself — MatildaAI/matilda tracks it as a symlink to `../.agents/skills`.
+ * Taking the path then means deleting a tracked file every turn, which is
+ * exactly what happened: the rescue staged the deletion and pushed it, twice,
+ * and it reached that repo's main.
+ *
+ * So the mount moves to Claude Code's **user scope**, `$HOME/.claude/skills`,
+ * which it auto-loads alongside the project's own. Chosen over skipping the
+ * mount because a coding session without its skills has no
+ * `cloud-coding-session` and therefore no branch discipline — the very thing
+ * that keeps a container's work alive. Chosen over writing *through* the repo's
+ * link because that lands per-skill links in the repo's tracked directory. In a
+ * container `$HOME` is the image's root home and the workspace is `/workspace`,
+ * so the two never collide; if they somehow are the same path there is nowhere
+ * safe to go and the mount is skipped and said out loud.
+ *
+ * The sweep of unwanted entries is narrowed there too: at user scope the
+ * directory may hold skills that are somebody's own, and only links into this
+ * run's sources are ours to remove.
  */
 async function mountSkills(
   agentDir: string,
   coreSkillsDir: string,
   workingDirectory: string,
-  allowed?: string[]
+  allowed?: string[],
+  repoOwnsSkills = false
 ): Promise<void> {
-  const dest = resolve(workingDirectory, ".claude", "skills");
+  const home = process.env.HOME;
+  const userScope = home ? resolve(home, ".claude", "skills") : null;
+  const projectScope = resolve(workingDirectory, ".claude", "skills");
+
+  if (repoOwnsSkills && (!userScope || userScope === projectScope)) {
+    console.warn(
+      `[Launcher] ${projectScope} belongs to the checked-out repo and there is ` +
+        `no user-scope skills directory to fall back to ($HOME is ` +
+        `${home ?? "unset"}) — mounting no skills rather than clobbering it.`
+    );
+    return;
+  }
+
+  const dest = repoOwnsSkills ? userScope! : projectScope;
+  if (repoOwnsSkills) {
+    console.warn(
+      `[Launcher] ${projectScope} is the checked-out repo's own — leaving it ` +
+        `untouched and mounting this run's skills at ${dest} instead, where ` +
+        `Claude Code loads them as user-scope skills.`
+    );
+  }
 
   // Collect name -> source directory. Core first, agent second so it overrides.
   const sources = new Map<string, string>();
@@ -327,15 +394,27 @@ async function mountSkills(
 
   // An earlier version mounted the whole set as a single symlink at this path.
   // Unlink (never recursively remove) if that's what's there — recursing through
-  // it would delete the agent's real skills.
+  // it would delete the agent's real skills. Only at project scope: a symlink at
+  // user scope is somebody's own arrangement of their skills directory, so it is
+  // followed (mkdir through it is a no-op) rather than replaced.
   const current = await lstat(dest).catch(() => null);
-  if (current?.isSymbolicLink()) await unlink(dest);
+  if (current?.isSymbolicLink() && !repoOwnsSkills) await unlink(dest);
   await mkdir(dest, { recursive: true });
 
   // Drop links this run doesn't want (a previous profile's, or a deleted skill).
+  const ours = [coreSkillsDir, resolve(agentDir, ".claude", "skills")];
   for (const entry of await readdir(dest, { withFileTypes: true }).catch(() => [])) {
     if (sources.has(entry.name)) continue;
     const stale = resolve(dest, entry.name);
+    if (repoOwnsSkills) {
+      // User scope, shared with whatever else lives there: sweep only links
+      // this launcher made.
+      if (!entry.isSymbolicLink()) continue;
+      const target = await readlink(stale).catch(() => null);
+      if (!target || !ours.some((root) => target.startsWith(`${root}/`))) continue;
+      await unlink(stale);
+      continue;
+    }
     if (entry.isSymbolicLink()) await unlink(stale);
     else await rm(stale, { recursive: true, force: true });
   }
@@ -368,10 +447,21 @@ async function mountSkills(
  */
 async function ensureSkillsSrcLink(
   agentDir: string,
-  workingDirectory: string
+  workingDirectory: string,
+  repoOwnsLink = false
 ): Promise<void> {
   const source = resolve(agentDir, ".claude", "skills");
   const link = resolve(workingDirectory, ".claude", "skills-src");
+  if (repoOwnsLink) {
+    // The checkout tracks this path. Nothing here is worth an edit to someone
+    // else's codebase — a run that wants to author a skill can write to the
+    // agent directory directly — so the link is skipped, not forced.
+    console.warn(
+      `[Launcher] ${link} is the checked-out repo's own — leaving it untouched, ` +
+        `so skill authoring in this run has no shortcut to ${source}.`
+    );
+    return;
+  }
   // Untracked, so a fresh install starts without one; the link needs a target.
   await mkdir(source, { recursive: true });
   if (await reuseOrClearLink(link, source)) return;
@@ -645,10 +735,24 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
 
     // 4. Mount skills (core + agent, or just what the profile grants), then
     //    link hooks into the workspace.
-    await mountSkills(agentDir, coreSkillsDir, workingDirectory, profile?.skills);
-    await ensureSkillsSrcLink(agentDir, workingDirectory);
+    //    A coding session's checkout shares this root, so ask git which of
+    //    these paths are the repo's before touching any of them — a path it
+    //    tracks is never the harness's to take (see `repoOwnedPaths`).
+    const owned = await repoOwnedPaths(workingDirectory, [
+      SKILLS_REL,
+      SKILLS_SRC_REL,
+      SETTINGS_REL,
+    ]);
+    await mountSkills(
+      agentDir,
+      coreSkillsDir,
+      workingDirectory,
+      profile?.skills,
+      owned.has(SKILLS_REL)
+    );
+    await ensureSkillsSrcLink(agentDir, workingDirectory, owned.has(SKILLS_SRC_REL));
     const harnessRoot = resolve(agentDir, "..");
-    await ensureHarnessClaudeConfig(harnessRoot, workingDirectory);
+    await ensureHarnessClaudeConfig(harnessRoot, workingDirectory, owned.has(SETTINGS_REL));
 
     // 4. Run resolvers (pre-run data fetching, skipped on session resume)
     let resolverContext: Record<string, string> = {};

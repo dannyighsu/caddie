@@ -131,13 +131,23 @@ async function isDefaultBranch(cwd: string, branch: string): Promise<boolean> {
  * Stage what the turn left behind, minus the agent's own home, and say whether
  * anything ended up in the index.
  *
- * `add -u` first, with no pathspec filtering at all: every change to a path the
- * repo *already tracks* belongs to the repo, so a project with a `config/` or a
- * `.claude/` of its own keeps its edits, and deletions are staged too. Then the
- * new files, with the seeded paths dropped — `ls-files --others` rather than a
- * bare `add -A`, because at the workspace root `-A` sweeps up the install's
- * standing instructions, its mounted repos and its message history and commits
- * them into somebody else's repository. See seeded-paths.ts.
+ * `add -u` first to pick up every change to a path the repo already tracks,
+ * deletions included. Then the new files, with the seeded paths dropped —
+ * `ls-files --others` rather than a bare `add -A`, because at the workspace root
+ * `-A` sweeps up the install's standing instructions, its mounted repos and its
+ * message history and commits them into somebody else's repository.
+ *
+ * Then the index is narrowed again: anything staged under the agent's home is
+ * reset back out of it, *tracked paths included*. `add -u` cannot be filtered on
+ * the way in for the reason seeded-paths.ts gives — the moment a pathspec list
+ * contains an `:(exclude)` element, `git add` treats the whole list as explicit
+ * and exits non-zero on any path an ignore rule also covers, which is the normal
+ * case here — so the correction happens after the fact, with `git reset` on the
+ * paths that actually landed. What that stops is the harness committing its own
+ * mounts: a repo that tracks `.claude/skills` (MatildaAI/matilda tracks it as a
+ * symlink) had the launcher's unlink staged as a deletion, committed as WIP and
+ * pushed. See seeded-paths.ts for why a tracked seeded path is still not the
+ * rescue's to commit.
  */
 async function stageRepoChanges(workspace: string): Promise<boolean> {
   await git(workspace, ["add", "-u", "--", "."]);
@@ -148,7 +158,14 @@ async function stageRepoChanges(workspace: string): Promise<boolean> {
     await git(workspace, ["add", "--", ...newFiles.slice(i, i + ADD_BATCH)]);
   }
 
-  return ((await ask(workspace, ["diff", "--cached", "--name-only"])) ?? "") !== "";
+  const staged = (await ask(workspace, ["diff", "--cached", "-z", "--name-only"])) ?? "";
+  const names = staged.split("\0").filter(Boolean);
+  const seeded = names.filter(isSeededPath);
+  for (let i = 0; i < seeded.length; i += ADD_BATCH) {
+    await git(workspace, ["reset", "-q", "--", ...seeded.slice(i, i + ADD_BATCH)]);
+  }
+
+  return names.length > seeded.length;
 }
 
 /**
