@@ -305,6 +305,58 @@ export async function setupGitCredential(): Promise<void> {
   }
 }
 
+/** The fields of `GET /user` a commit identity is built from. */
+export interface GitHubUser {
+  login: string;
+  id: number;
+  name?: string | null;
+}
+
+/**
+ * The commit identity for the account `GH_TOKEN` belongs to: its display name
+ * (its login when it has none) and its GitHub noreply address. The noreply
+ * address is what GitHub links commits to the account by without publishing a
+ * real email, and the `<id>+<login>` form survives a rename of the login.
+ */
+export function commitIdentity(user: GitHubUser): { name: string; email: string } {
+  return {
+    name: user.name?.trim() || user.login,
+    email: `${user.id}+${user.login}@users.noreply.github.com`,
+  };
+}
+
+/**
+ * Give git an identity, so a session's commits are attributed to the account
+ * they are pushed as.
+ *
+ * The image configures no git user, so without this a session's first commit
+ * fails with "please tell me who you are" and each session improvises an
+ * identity of its own. This one is the account `GH_TOKEN` authenticates as,
+ * read from GitHub rather than configured, so it always matches whoever the
+ * branch and the pull request already show as. It goes in the global gitconfig,
+ * which the agent's process shares through `HOME`; the runner's own rescue
+ * commits still pass `caddie-runner` per command (see ./worktree.ts), which
+ * takes precedence over it.
+ *
+ * Never fatal, for the same reason as `setupGitCredential`: a run that can't
+ * commit should fail at the commit, with git's error, not before it starts.
+ */
+export async function setupGitIdentity(): Promise<void> {
+  if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) return;
+  const run = promisify(execFile);
+  try {
+    const { stdout } = await run("gh", ["api", "user"]);
+    const { name, email } = commitIdentity(JSON.parse(stdout) as GitHubUser);
+    await run("git", ["config", "--global", "user.name", name]);
+    await run("git", ["config", "--global", "user.email", email]);
+  } catch (err) {
+    console.warn(
+      `[Runner] Could not set a git identity, so committing may fail: ` +
+        `${(err as Error).message}`
+    );
+  }
+}
+
 /**
  * What to call this session in a WIP commit or a rescue branch. The lane is the
  * conversation, so it is stable across the session's turns — which is what
@@ -881,6 +933,7 @@ export function createRunner(config: RunnerConfig) {
       if (controlUrl) process.env.CADDIE_CONTROL_URL = controlUrl;
       // After materializeEnv, which is what puts GH_TOKEN in `process.env`.
       await setupGitCredential();
+      await setupGitIdentity();
       // Answer the trust dialog nobody is here to answer, so the repo cloned
       // into the workspace gets its own `.claude/settings.json` honoured
       // instead of silently discarded. Never fatal: a run whose project
