@@ -798,8 +798,9 @@ describe("the session the container holds between turns", () => {
     expect(first.result?.sessionId).toBe("sess-1");
     expect(opened).toHaveLength(1);
     // Opened to outlive the turn, not for the length of it: the old
-    // `idleTimeoutMs: 0` was what made the process per-run.
-    expect(opened[0].idleTimeoutMs).toBe(30 * 60 * 1000);
+    // `idleTimeoutMs: 0` was what made the process per-run. The figure tracks
+    // the container's own `sleepAfter` (containers/worker/src/index.ts).
+    expect(opened[0].idleTimeoutMs).toBe(15 * 60 * 1000);
 
     // The next turn, as the orchestrator sends it once it has a session id to
     // continue: the new message only, because the engine holds the thread.

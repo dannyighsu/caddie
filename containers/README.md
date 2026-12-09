@@ -18,7 +18,7 @@ portal ──createDispatcher()──► persistent: in-process launcher
                                              ▼
                                  Worker (routes by lane)
                                              ▼
-                                 Durable Object container, sleepAfter 30m
+                                 Durable Object container, sleepAfter 15m
                                              ▼
                                  containers/runner/server.mjs → the same launcher
 ```

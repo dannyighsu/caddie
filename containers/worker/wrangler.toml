@@ -21,7 +21,16 @@ image = "../Dockerfile"
 image_build_context = "../.."
 # 4 vCPU / 12 GiB / 20 GB disk is the largest documented default instance.
 instance_type = "standard-4"
-max_instances = 5
+# A lane is one instance and an instance stays awake for `sleepAfter` past its
+# last turn, so this is the ceiling on *concurrent-or-recent* cloud
+# conversations, not on throughput. At 5 it was reached in ordinary use and the
+# Worker then refused runs outright ("Maximum number of running container
+# instances exceeded"), losing the turn. 20 is still far inside the account
+# limits — 80 vCPU / 240 GiB / 400 GB against 15,000 vCPU / 60 TiB / 300 TB —
+# and costs nothing while idle: instances bill only while awake, memory and
+# disk on provisioned size and CPU on active use. The ceiling is not a
+# reservation.
+max_instances = 20
 # Immutable once the application exists: moving to "durable_object" later means
 # a replacement application on a new Durable Object namespace, carrying over
 # neither instances nor DO storage. Deliberately the simpler policy first — it

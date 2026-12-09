@@ -239,7 +239,7 @@ Five details carry the weight:
 ## Resume
 
 `claude --resume <sessionId>` reads a JSONL file under
-`~/.claude/projects/<slugged-cwd>/`. Inside the 30-minute inactivity window the
+`~/.claude/projects/<slugged-cwd>/`. Inside the 15-minute inactivity window the
 same container instance answers and the file is simply there. After a sleep the
 disk is gone, so the transcript travels: exported at the end of each run,
 carried home, and written back (with each entry's `cwd` rewritten to the target
@@ -463,7 +463,7 @@ conversation has two layers of continuity rather than one, and they are layered
 rather than alternative:
 
 - **Within one instance** — the engine process itself. A turn arriving in the
-  30-minute awake window continues the conversation in the process that already
+  15-minute awake window continues the conversation in the process that already
   holds it: no restart, no system prompt re-sent, and no transcript written out
   and read back in to tell a process what it never forgot.
 - **Across instances** — the exported transcript and `--resume` above. A
@@ -493,7 +493,7 @@ key matches:
   differently-keyed turn gets a fresh process. (Whether a session *id* may cross
   a tier at all is decided earlier and more strictly, on the orchestrator.)
 
-Two bounds. The idle one is `heldSessionIdleMs`, 30 minutes — deliberately the
+Two bounds. The idle one is `heldSessionIdleMs`, 15 minutes — deliberately the
 container's own `sleepAfter` rather than the orchestrator's five-minute
 `SESSION_IDLE_MS`. That figure bounds a subprocess on a long-lived machine,
 where an idle conversation holding the install's secrets is worth ending early;
@@ -536,8 +536,17 @@ dispatcher sets it from `AgentInput.lane`, and the portal sets *that* from the
 conversation id. So:
 
 - **Two turns of one conversation reach the same instance.** Inside the
-  30-minute window its clone, its branch and its `node_modules` are still
+  15-minute window its clone, its branch and its `node_modules` are still
   there — that is what makes a conversational coding session feel like one.
+- **There is a ceiling on lanes, and it is a real one.** `max_instances` in
+  `containers/worker/wrangler.toml` bounds how many instances may run at once;
+  past it the Worker refuses to start one and the run fails outright rather
+  than queueing. Because an instance stays awake for `sleepAfter` after its
+  last turn, the ceiling counts conversations that were *recently* active, not
+  just concurrent ones — which is how 5 was exhausted in ordinary use. It is
+  now 20, and `sleepAfter` is 15 minutes: those two numbers together decide how
+  many cloud conversations can be in flight, and neither is a cost commitment,
+  since an instance bills only while awake.
 - **Two conversations never share a workspace.** Different lanes, different
   containers.
 - **A run with no conversation** — scheduled, triggered, one-off — goes to the
