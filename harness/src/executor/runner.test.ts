@@ -1286,3 +1286,97 @@ describe("withinBudget", () => {
     await expect(withinBudget(Promise.reject(new Error("boom")), 1_000)).resolves.toBeNull();
   });
 });
+
+/**
+ * MAT-181: what a run that never finishes leaves behind.
+ *
+ * An instance that goes away mid-run takes its run table with it, so the
+ * orchestrator's next poll 404s and the turn has no result to carry a
+ * transcript home on. The engine has nonetheless been writing the conversation
+ * to disk the whole time, and `snapshot()` is what hands that over while the
+ * turn is still running.
+ */
+describe("the transcript of a turn still in flight", () => {
+  /**
+   * A runner holding a turn open: `launch` does not resolve until the test
+   * releases it, which is the state a lost run is in.
+   */
+  function hangingTurn(onRunning: () => void) {
+    let release: (result: AgentResult) => void = () => {};
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        launch: async () =>
+          new Promise<AgentResult>((resolve) => {
+            release = resolve;
+            onRunning();
+          }),
+      },
+    });
+    return { runner, release: (result: AgentResult) => release(result) };
+  }
+
+  it("hands over the conversation as it stands, mid-run", async () => {
+    let started = () => {};
+    const running = new Promise<void>((r) => (started = r));
+    const { runner, release } = hangingTurn(() => started());
+
+    const runId = runner.start({
+      input: serializeInput({ ...input, sessionId: "sess-live" }),
+      env: {},
+    } as RunRequest);
+    await running;
+
+    // The engine writes the conversation to this container's disk as it goes.
+    mkdirSync(join(root, ".claude", "projects", ws.replace(/[^a-zA-Z0-9]/g, "-")), {
+      recursive: true,
+    });
+    writeFileSync(
+      transcriptPath("sess-live", { workspace: ws, home: root }),
+      `${JSON.stringify({
+        type: "assistant",
+        cwd: ws,
+        message: { role: "assistant", content: [{ type: "text", text: "Half way." }] },
+      })}\n`
+    );
+
+    const snapshot = await runner.snapshot(runId!);
+    expect(snapshot?.sessionId).toBe("sess-live");
+    expect(snapshot?.jsonl).toContain("Half way.");
+
+    release(ok("finished"));
+    await drain();
+  });
+
+  it("has nothing to hand over for a run it never had", async () => {
+    let started = () => {};
+    const running = new Promise<void>((r) => (started = r));
+    const { runner, release } = hangingTurn(() => started());
+    runner.start({ input: serializeInput(input), env: {} } as RunRequest);
+    await running;
+
+    expect(await runner.snapshot("no-such-run")).toBeNull();
+
+    release(ok("finished"));
+    await drain();
+  });
+
+  it("has nothing to hand over once the run is done", async () => {
+    // A finished run's status carries the real transcript; a second,
+    // mid-run-shaped copy of it would just be a way to disagree with it.
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: { launch: async () => ok("done") },
+    });
+    const runId = runner.start({ input: serializeInput(input), env: {} } as RunRequest);
+    for (let i = 0; i < 200 && runner.status(runId!)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    expect(await runner.snapshot(runId!)).toBeNull();
+  });
+});

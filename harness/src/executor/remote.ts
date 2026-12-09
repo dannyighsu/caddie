@@ -67,6 +67,16 @@
  *    including the concurrency ceiling it is easily mistaken for. See
  *    `isContainerWarmupRefusal`.
  *
+ * 10. **A turn whose container disappears mid-run is not thrown away.** The
+ *    instance holding a run can be replaced at any moment, and the
+ *    replacement's 404 is honest — the runner's run table is in memory. The
+ *    turn's input never left this machine, so it is dispatched once more, told
+ *    that an earlier attempt was lost and to read the branch before redoing
+ *    work. Meanwhile the poll keeps a periodic snapshot of the transcript, so
+ *    a run killed at minute three leaves a partial record and a partial answer
+ *    instead of total silence, and the lane's recorded container stop reason
+ *    goes into this log. See `launch`, `poll` and MAT-181.
+ *
  * A run that never gets off the ground (endpoint down, auth rejected, poll
  * timeout) comes back as a failed `AgentResult` with the reason, never as a
  * thrown error: a cloud outage should fail one run the way any other run fails,
@@ -78,7 +88,9 @@ import type { RunDispatcher } from "./dispatch.js";
 import {
   serializeInput,
   BROKERED_REPLY_TARGET,
+  PARTIAL_TRANSCRIPT_INTERVAL_MS,
   type ControlCall,
+  type LaneStop,
   type ControlResult,
   type RunAccepted,
   type RunBusy,
@@ -95,7 +107,12 @@ import {
 } from "./mcp-proxy.js";
 import { collectAttachments } from "./attachments.js";
 import { provisionRunEnv, type SecretPolicy } from "./secrets.js";
-import { exportSession, restoreSession } from "./transcript.js";
+import {
+  exportSession,
+  lastAssistantText,
+  restoreSession,
+  type SessionTranscript,
+} from "./transcript.js";
 
 /**
  * The lane a run with no conversation goes to. Shared on purpose: scheduled and
@@ -156,6 +173,51 @@ const CONTAINER_WARMUP_MAX_DELAY_MS = 20_000;
  */
 const CONTAINER_WARMUP_NOTICE_AFTER_MS = 15_000;
 
+/**
+ * How many times a turn whose container disappeared mid-run is dispatched
+ * again. Exactly one, deliberately.
+ *
+ * The input to the turn is still in hand on this machine and re-dispatching is
+ * cheap, so giving up on the first loss — which is what happened until MAT-181
+ * — threw away a whole turn over a platform event that clears by itself. But a
+ * run lost twice is no longer evidence of a replaced instance; it is evidence
+ * of something that will keep losing runs, and a loop against that burns model
+ * spend and a person's time in equal measure. One retry recovers the observed
+ * failure and bounds the bad case.
+ */
+const MAX_LOST_RUN_REDISPATCHES = 1;
+
+/**
+ * What the conversation is told when its turn is lost and being tried again.
+ *
+ * Posted through the broker, once, exactly as the warm-up notice is and for
+ * the same reason: the alternative is several more minutes of silence on top of
+ * however long the lost attempt already ran.
+ */
+export const LOST_RUN_NOTICE =
+  "The container running this turn went away before it finished — starting it " +
+  "again. Anything the lost attempt pushed is still on its branch.";
+
+/**
+ * What the retried run is told, ahead of the turn's own prompt.
+ *
+ * The lost attempt may have got a long way: committed, pushed, opened a pull
+ * request, even posted a reply through the broker. None of that is visible to
+ * the retry, which sees the same prompt it saw the first time and will happily
+ * redo work that already exists — or open a second pull request for it. The
+ * branch is the thing that survived, so the retry is pointed at it first. Same
+ * reasoning as the "push before every turn ends" rule in
+ * `harness/agent/CODING.md`, applied from the other end.
+ */
+export const LOST_RUN_PROMPT_PREFIX =
+  "A previous attempt at this exact turn was lost: its container instance went " +
+  "away mid-run, so no reply was delivered and no result was recorded. It may " +
+  "nonetheless have done real work — commits, a push, a pull request, a comment " +
+  "on a ticket. Before redoing anything, check the current state: the task " +
+  "branch's log, whether a pull request is already open, and whether the ticket " +
+  "already says what you were about to say. Continue from what you find rather " +
+  "than starting over.";
+
 /** What the conversation is told while it waits. One line, once per dispatch. */
 const CONTAINER_WARMUP_NOTICE =
   "Warming up a container for this conversation — it can take a couple of " +
@@ -205,6 +267,16 @@ export interface RemoteDispatcherConfig {
   home?: string;
   pollIntervalMs?: number;
   runCeilingMs?: number;
+  /**
+   * How often a poll asks the container for the transcript of the turn so far,
+   * so that an instance which disappears mid-run leaves a partial record
+   * (MAT-181). Defaults to `PARTIAL_TRANSCRIPT_INTERVAL_MS`.
+   *
+   * Injectable for the same reason `sleep` is: the schedule is the behaviour
+   * under test, and a test should not have to wait a real minute to see one
+   * snapshot.
+   */
+  partialSnapshotIntervalMs?: number;
   /**
    * Called when a lane has accepted a run, or finally failed to start one on
    * it. The orchestrator uses it to know when a lane is claimed, which is what
@@ -409,6 +481,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     onDispatched,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     runCeilingMs = DEFAULT_RUN_CEILING_MS,
+    partialSnapshotIntervalMs = PARTIAL_TRANSCRIPT_INTERVAL_MS,
     fetchImpl = fetch,
     sleep = realSleep,
   } = config;
@@ -739,7 +812,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
   }
 
   /**
-   * Tell the conversation it is waiting on a cold container.
+   * Tell the conversation something about its own run — that it is waiting on
+   * a cold container, or that the attempt it was waiting on was lost.
    *
    * Through the broker a run's own `reply` goes through, with the destination
    * supplied from the orchestrator's record (`scope.replyTarget`) exactly as
@@ -750,24 +824,24 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
    *
    * Best effort: a notice that fails to post must not fail the run it was about.
    */
-  async function postWarmupNotice(scope: BrokerScope): Promise<void> {
+  async function postNotice(scope: BrokerScope, label: string, message: string): Promise<void> {
     if (scope.replyTarget === undefined) return;
     const notice: ControlCall = {
-      callId: `warmup-${Date.now()}`,
+      callId: `${label}-${Date.now()}`,
       action: "reply",
-      payload: { message: CONTAINER_WARMUP_NOTICE },
+      payload: { message },
     };
     try {
       const result = await executeControlCall(notice, scope, { controlUrl, fetchImpl });
       if (result.status >= 300) {
         console.warn(
-          `[RemoteExecutor] Couldn't post the container warm-up notice: ` +
+          `[RemoteExecutor] Couldn't post the "${label}" notice: ` +
             `${result.status} ${JSON.stringify(result.body).slice(0, 200)}`
         );
       }
     } catch (err) {
       console.warn(
-        `[RemoteExecutor] Couldn't post the container warm-up notice: ${
+        `[RemoteExecutor] Couldn't post the "${label}" notice: ${
           err instanceof Error ? err.message : err
         }`
       );
@@ -818,7 +892,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
         // Once per dispatch, not once per attempt, and only when the wait is
         // already known to be long enough to be worth mentioning.
         noticePosted = true;
-        await postWarmupNotice(scope);
+        await postNotice(scope, "warmup", CONTAINER_WARMUP_NOTICE);
       }
 
       console.warn(
@@ -830,25 +904,109 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     }
   }
 
-  async function launch(input: AgentInput): Promise<AgentResult> {
-    const lane = laneOf(input);
-    // Fired once, as soon as this run has either claimed the lane or finally
-    // failed to — see `onDispatched`. Idempotent so the call sites don't have
-    // to reason about which path they took.
-    let dispatchAnnounced = false;
-    const announceDispatched = () => {
-      if (dispatchAnnounced) return;
-      dispatchAnnounced = true;
-      try {
-        onDispatched?.(lane);
-      } catch (err) {
-        console.warn(
-          `[RemoteExecutor] onDispatched threw for lane "${lane}": ` +
-            `${err instanceof Error ? err.message : err}`
-        );
-      }
-    };
+  /**
+   * A run the executor stopped knowing about while we were polling it.
+   *
+   * The 404 is honest rather than a glitch: the runner's run table is in
+   * memory (`containers/runner/server.mjs`), so an instance that was replaced
+   * genuinely never had the run. See `launch` for what is done about it.
+   */
+  interface LostRun {
+    runId: string;
+    /** The most recent snapshot the poll collected, if it collected one. */
+    partial: SessionTranscript | null;
+  }
 
+  function isLost(outcome: AgentResult | LostRun): outcome is LostRun {
+    return "runId" in outcome;
+  }
+
+  /**
+   * Why this lane's container last stopped, as one line for the log, or null.
+   *
+   * The question only the platform can answer, and only after the fact: by the
+   * time a poll 404s there is nothing in the container to ask. The Worker keeps
+   * the `onStop` reason in the lane's Durable Object storage for exactly this
+   * (`containers/worker/src/index.ts`), so the orchestrator's own log can carry
+   * the cause of a lost run instead of leaving the next occurrence
+   * diagnosable only by someone tailing at the right moment.
+   *
+   * Best-effort to the point of being silent about its own failures: a runner
+   * from before this route existed answers 404, an older Worker proxies the
+   * request into a container that knows nothing about it, and neither is worth
+   * a word in a failure that is about something else.
+   */
+  async function lastContainerStop(lane: string): Promise<string | null> {
+    try {
+      const res = await call("/lane/stop-reason", lane);
+      if (!res.ok) return null;
+      const stop = (await res.json()) as LaneStop;
+      if (!stop?.reason) return null;
+      const when = stop.at ? ` at ${new Date(stop.at).toISOString()}` : "";
+      return `${stop.reason}${when}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Put a lost run's partial transcript where every reader of transcripts
+   * looks, and say where that was.
+   *
+   * The same call the `done` path makes, on a conversation that never reached
+   * `done`. That is the point: a turn killed at minute three used to leave
+   * nothing at all — no partial answer, no timings, nothing for `introspect` or
+   * the portal's transcript view — which is why the timing data for the run
+   * this ticket came from was unrecoverable afterwards.
+   *
+   * Written under the session's own id, so it is the conversation's record and
+   * the next turn can resume from it. A retry that succeeds writes its own,
+   * longer transcript of the same conversation over this one, and that is
+   * correct: it contains the same history plus a turn that actually finished.
+   */
+  async function saveLostTranscript(
+    partial: SessionTranscript | null
+  ): Promise<string | null> {
+    if (!partial) return null;
+    try {
+      return await restoreSession(partial, { workspace, home });
+    } catch (err) {
+      console.warn(
+        `[RemoteExecutor] Couldn't save the partial transcript for session ` +
+          `${partial.sessionId}: ${err instanceof Error ? err.message : err}`
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Dispatch this turn, poll it, and return its result — or report that the
+   * executor lost it.
+   *
+   * The body of what `launch` used to be, lifted out so that a lost run can be
+   * dispatched a second time without `launch` having to reassemble any of it.
+   * Everything per-run is built here and therefore built again on a retry,
+   * which is deliberate for `perRunEnv`: a short-lived scoped git token minted
+   * for the lost attempt may well have expired by now.
+   */
+  async function attemptRun(
+    input: AgentInput,
+    dispatchInput: AgentInput,
+    lane: string,
+    scope: BrokerScope,
+    announceDispatched: () => void,
+    /**
+     * The run a previous attempt was told had been lost, on a re-dispatch.
+     *
+     * Checked against the 409 below, and the reason that check exists: a 404
+     * is strong evidence the instance is gone but not proof, and if the run
+     * turns out to still be in flight then steering this prompt into it would
+     * hand the turn's answer to a handler that has already walked away from it.
+     * Going back to polling the run we thought we had lost is both cheaper and
+     * correct.
+     */
+    lostRunId?: string
+  ): Promise<AgentResult | LostRun> {
     const { env, withheld } = provisionRunEnv({
       executor: "ephemeral",
       secrets: await secrets(),
@@ -867,19 +1025,6 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
         `[RemoteExecutor] Host-only, not sent to the container: ${withheld.join(", ")}`
       );
     }
-
-    // The reply target stays here. The container is told only that a reply is
-    // possible — see `BROKERED_REPLY_TARGET` — and the broker supplies the real
-    // destination when it executes the call. So a cloud run that has read a
-    // hostile repository cannot be talked into answering someone new, which
-    // matters most on the one lane whose purpose is running other people's
-    // code.
-    const { scope: replyScope, input: withoutReplyTarget } = withheldReplyTarget(input);
-    // Same reasoning for the session this run may close: the channel stays
-    // here and the broker supplies it, so a run can only ever end itself.
-    const { scope: sessionScope, input: dispatchInput } =
-      withheldSessionChannel(withoutReplyTarget);
-    const scope: BrokerScope = { ...replyScope, ...sessionScope };
 
     // The files this turn's prompt names travel with it. They were downloaded
     // on this machine and the prompt points at them here, which is a path the
@@ -922,6 +1067,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     }
 
     let runId: string;
+    /** Set when the 409 turned out to name the run we thought we had lost. */
+    let resumed: string | undefined;
     try {
       // Retries the platform's "no warm instance" 503 and nothing else; every
       // other refusal comes back here as a message to fail with.
@@ -929,14 +1076,37 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       if ("refusal" in posted) return failed(input, posted.refusal);
       const { res } = posted;
       if (res.status === 409) {
-        // The lane is one container with one workspace, and it is already
-        // running something. That invariant stands: two coding runs in one
-        // clone corrupt each other. What this message gets is not a second run
-        // but a place in the turn that already owns the clone — see `steer`.
-        return await steer(input, lane, res);
+        // The run we were told had been lost is holding the lane after all —
+        // the 404 was a blip, not an eviction. Resume polling it rather than
+        // steering this prompt into it: the turn is still going and its answer
+        // has to come back to this call.
+        const busyRunId = lostRunId
+          ? ((await res
+              .clone()
+              .json()
+              .catch(() => ({}))) as RunBusy).runId
+          : undefined;
+        if (busyRunId && busyRunId === lostRunId) {
+          console.log(
+            `[RemoteExecutor] Run ${busyRunId} is still running on lane "${lane}" ` +
+              `after the 404 that looked like a loss; polling it again instead of ` +
+              `re-dispatching`
+          );
+          resumed = busyRunId;
+        } else {
+          // The lane is one container with one workspace, and it is already
+          // running something. That invariant stands: two coding runs in one
+          // clone corrupt each other. What this message gets is not a second run
+          // but a place in the turn that already owns the clone — see `steer`.
+          return await steer(input, lane, res);
+        }
       }
-      ({ runId } = (await res.json()) as RunAccepted);
-      if (!runId) return failed(input, "Executor accepted the run without a run id.");
+      if (resumed) {
+        runId = resumed;
+      } else {
+        ({ runId } = (await res.json()) as RunAccepted);
+        if (!runId) return failed(input, "Executor accepted the run without a run id.");
+      }
     } catch (err) {
       return failed(
         input,
@@ -949,7 +1119,8 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     }
 
     console.log(
-      `[RemoteExecutor] Run ${runId} started on the ephemeral executor (lane "${lane}")`
+      `[RemoteExecutor] Run ${runId} ${resumed ? "picked back up on" : "started on"} ` +
+        `the ephemeral executor (lane "${lane}")`
     );
 
     // Opened for the life of the run and closed in `finally`, because the
@@ -970,25 +1141,179 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
     }
   }
 
-  /** Poll one started run to completion. The body of `launch` after dispatch. */
+  /**
+   * Run one turn on the ephemeral executor, dispatching it a second time if
+   * the executor loses the first attempt.
+   *
+   * **What "lost" means.** A container instance can disappear mid-run — a
+   * `wrangler deploy` replacing it, or Cloudflare reclaiming or relocating one;
+   * nothing pins an instance. The replacement answers the next poll with a 404
+   * because the runner's run table is in memory and it genuinely never had the
+   * run. Until MAT-181 that was the end of the turn: no reply, no transcript,
+   * no run record, and a person's question answered with silence.
+   *
+   * Three things happen here instead, and they are independent — each is worth
+   * having without the others:
+   *
+   *   1. **The turn is dispatched again, once.** Its input never left this
+   *      machine, so re-dispatching costs a cold start and nothing else. The
+   *      retry is told, ahead of the prompt, that an earlier attempt was lost
+   *      and to read the branch before redoing work — see
+   *      `LOST_RUN_PROMPT_PREFIX`, because the lost attempt may have pushed
+   *      commits or opened a pull request that the retry cannot see.
+   *   2. **The partial transcript is kept.** The poll collects a snapshot
+   *      every `PARTIAL_TRANSCRIPT_INTERVAL_MS`, so a run killed at minute
+   *      three leaves a record of itself instead of nothing, and its last
+   *      words can be delivered — framed as partial — rather than dropped.
+   *   3. **The stop reason is logged.** From the lane's Durable Object, which
+   *      outlives the instance; see `lastContainerStop`.
+   *
+   * A second loss fails the turn as the first one used to, now with the
+   * partial answer and the cause attached.
+   */
+  async function launch(input: AgentInput): Promise<AgentResult> {
+    const lane = laneOf(input);
+    // Fired once, as soon as this run has either claimed the lane or finally
+    // failed to — see `onDispatched`. Idempotent so the call sites don't have
+    // to reason about which path they took, and hoisted above the retry loop
+    // because a re-dispatch is the same turn claiming the same lane: firing it
+    // twice would tell the lane gate a second message had arrived.
+    let dispatchAnnounced = false;
+    const announceDispatched = () => {
+      if (dispatchAnnounced) return;
+      dispatchAnnounced = true;
+      try {
+        onDispatched?.(lane);
+      } catch (err) {
+        console.warn(
+          `[RemoteExecutor] onDispatched threw for lane "${lane}": ` +
+            `${err instanceof Error ? err.message : err}`
+        );
+      }
+    };
+
+    // The reply target stays here. The container is told only that a reply is
+    // possible — see `BROKERED_REPLY_TARGET` — and the broker supplies the real
+    // destination when it executes the call. So a cloud run that has read a
+    // hostile repository cannot be talked into answering someone new, which
+    // matters most on the one lane whose purpose is running other people's
+    // code.
+    const { scope: replyScope, input: withoutReplyTarget } = withheldReplyTarget(input);
+    // Same reasoning for the session this run may close: the channel stays
+    // here and the broker supplies it, so a run can only ever end itself.
+    const { scope: sessionScope, input: dispatchInput } =
+      withheldSessionChannel(withoutReplyTarget);
+    const scope: BrokerScope = { ...replyScope, ...sessionScope };
+
+    let attemptInput = dispatchInput;
+    let lostRunId: string | undefined;
+    for (let redispatches = 0; ; redispatches++) {
+      const outcome = await attemptRun(
+        input,
+        attemptInput,
+        lane,
+        scope,
+        announceDispatched,
+        lostRunId
+      );
+      if (!isLost(outcome)) return outcome;
+
+      const { runId, partial } = outcome;
+      lostRunId = runId;
+      const stopReason = await lastContainerStop(lane);
+      const savedTo = await saveLostTranscript(partial);
+      console.warn(
+        `[RemoteExecutor] Executor lost run ${runId} on lane "${lane}" (404): ` +
+          `the instance holding it is gone. Container stop reason: ` +
+          `${stopReason ?? "not recorded by the platform"}.` +
+          (savedTo ? ` Partial transcript saved to ${savedTo}.` : " No partial transcript.")
+      );
+
+      if (redispatches >= MAX_LOST_RUN_REDISPATCHES) {
+        // Fail as it did before this ticket, but never emptily: whatever the
+        // lost attempts had said is delivered as a partial answer, and the
+        // session id is the one they ran in so the next turn resumes the
+        // conversation they left rather than starting a new one.
+        const partialAnswer = partial ? lastAssistantText(partial.jsonl) : null;
+        return failed(
+          input,
+          `Executor lost run ${runId} (404) and the re-dispatched attempt was ` +
+            `lost too. The container instance went away mid-run; stop reason: ` +
+            `${stopReason ?? "not recorded by the platform"}.` +
+            (savedTo
+              ? ` A partial transcript of the turn is at ${savedTo}.`
+              : ` No transcript of the turn survived.`) +
+            ` Any work it did is on its branch. See docs/EXECUTORS.md § Lost runs.`,
+          {
+            ...(partial ? { sessionId: partial.sessionId } : {}),
+            ...(partialAnswer
+              ? {
+                  rawText:
+                    `${partialAnswer}\n\n---\n\n*This turn's container went away ` +
+                    `before it finished, twice over, so the above is as far as it ` +
+                    `got. Anything it pushed is on its branch.*`,
+                }
+              : {}),
+          }
+        );
+      }
+
+      console.warn(
+        `[RemoteExecutor] Re-dispatching the turn on lane "${lane}" ` +
+          `(attempt ${redispatches + 2} of ${MAX_LOST_RUN_REDISPATCHES + 1})`
+      );
+      await postNotice(scope, "lost-run", LOST_RUN_NOTICE);
+      attemptInput = {
+        ...attemptInput,
+        prompt: `${LOST_RUN_PROMPT_PREFIX}\n\n---\n\n${attemptInput.prompt}`,
+        // A steer carries its own text, and a message folded into a turn that
+        // was then lost needs the same warning as the prompt does.
+        ...(attemptInput.steerPrompt
+          ? {
+              steerPrompt: `${LOST_RUN_PROMPT_PREFIX}\n\n---\n\n${attemptInput.steerPrompt}`,
+            }
+          : {}),
+      };
+    }
+  }
+
+  /**
+   * Poll one started run to completion, or report that the executor lost it.
+   *
+   * Also the thing that keeps the partial record: every
+   * `PARTIAL_TRANSCRIPT_INTERVAL_MS` one poll asks for the transcript as it
+   * stands (`?partial=1`) and the newest snapshot is held here, so that a run
+   * which disappears has left at most a minute of work unaccounted for. Not on
+   * every poll — that is the whole conversation moving every five seconds for
+   * a snapshot almost nobody ever reads.
+   */
   async function poll(
     input: AgentInput,
     runId: string,
     lane: string,
     scope: BrokerScope,
     proxy: ProxyGrant
-  ): Promise<AgentResult> {
+  ): Promise<AgentResult | LostRun> {
     const deadline = Date.now() + runCeilingMs;
+    let partial: SessionTranscript | null = null;
+    let nextSnapshotAt = Date.now() + partialSnapshotIntervalMs;
     while (Date.now() < deadline) {
       await sleep(pollIntervalMs);
       let status: RunStatus;
+      const wantSnapshot = Date.now() >= nextSnapshotAt;
       try {
         // `awaitControl` holds the request open until there is something to
         // say, so a queued `reply` is collected in milliseconds instead of on
         // the next tick of this loop's timer.
-        const res = await call(`/run/${runId}?awaitControl=1`, lane);
+        const res = await call(
+          `/run/${runId}?awaitControl=1${wantSnapshot ? "&partial=1" : ""}`,
+          lane
+        );
         if (res.status === 404) {
-          return failed(input, `Executor lost run ${runId} (404). It may have been evicted.`);
+          // Handed back rather than failed here: whether this turn is tried
+          // again is `launch`'s decision, and it is the thing holding the
+          // input to try it with.
+          return { runId, partial };
         }
         if (!res.ok) {
           // A transient 5xx mid-run shouldn't end a half-hour of work; keep
@@ -1004,6 +1329,16 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
           }`
         );
         continue;
+      }
+
+      if (wantSnapshot) {
+        // Rescheduled on the attempt rather than on the answer: a runner too
+        // old to understand `partial=1` returns no transcript, and asking it
+        // every five seconds forever would be a poll loop arguing with itself.
+        nextSnapshotAt = Date.now() + partialSnapshotIntervalMs;
+        if (status.status === "running" && status.transcript) {
+          partial = status.transcript;
+        }
       }
 
       // Before the done check: a run can queue a call and then finish, and the
@@ -1035,10 +1370,31 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
       return { ...status.result, executor: "ephemeral" };
     }
 
+    // The other abnormal end, and the same treatment: a run the executor
+    // stopped answering about is one whose record would otherwise be nothing.
+    // Not a lost run, though — this is not re-dispatched. A turn that has
+    // already burned the ceiling has usually burned it for a reason a second
+    // attempt would burn again, and the ceiling sits past the runtime's own, so
+    // reaching it means the executor stopped answering rather than that the
+    // turn is slow.
+    const savedTo = await saveLostTranscript(partial);
+    const partialAnswer = partial ? lastAssistantText(partial.jsonl) : null;
     return failed(
       input,
       `Run ${runId} did not finish within ${Math.round(runCeilingMs / 60000)} minutes ` +
-        `of polling the ephemeral executor.`
+        `of polling the ephemeral executor.` +
+        (savedTo ? ` A partial transcript of the turn is at ${savedTo}.` : ""),
+      {
+        ...(partial ? { sessionId: partial.sessionId } : {}),
+        ...(partialAnswer
+          ? {
+              rawText:
+                `${partialAnswer}\n\n---\n\n*The executor stopped answering about ` +
+                `this turn before it finished, so the above is as far as it got. ` +
+                `Anything it pushed is on its branch.*`,
+            }
+          : {}),
+      }
     );
   }
 

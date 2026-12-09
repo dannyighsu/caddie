@@ -17,6 +17,12 @@
  * different lanes execute in parallel, and two turns of the same conversation
  * reach the same instance. Everything else — auth, the run protocol — is the
  * container's own (containers/runner/server.mjs).
+ *
+ * One route is answered *here* instead of being proxied in:
+ * `GET /lane/stop-reason`, which reports why this lane's container last
+ * stopped. It exists because the container cannot answer a question about its
+ * own disappearance, and because the answer used to live only in
+ * `wrangler tail` — see `onStop` and MAT-181.
  */
 
 import { Container, getContainer } from "@cloudflare/containers";
@@ -46,8 +52,46 @@ export class CaddieRunner extends Container<Env> {
   }
 
   override onStop(reason: unknown) {
-    console.log(`[CaddieRunner] container stopped: ${JSON.stringify(reason)}`);
+    const text = JSON.stringify(reason);
+    console.log(`[CaddieRunner] container stopped: ${text}`);
+    // And keep it, because the log alone was not enough. When an instance goes
+    // away mid-run the orchestrator's next poll 404s and the only account of
+    // *why* was this line in `wrangler tail` — so the cause was recoverable
+    // only by someone who happened to be tailing at that moment, which on
+    // 2026-12-08 nobody was. Durable Object storage outlives the container
+    // instance and is keyed by lane, so `GET /lane/stop-reason` can hand it to
+    // the orchestrator afterwards. Best-effort: a write that fails must not
+    // take down the stop path. See MAT-181.
+    void this.ctx.storage
+      .put(LAST_STOP_KEY, { reason: text, at: Date.now() } satisfies LaneStop)
+      .catch((err: unknown) => {
+        console.log(`[CaddieRunner] couldn't record the stop reason: ${err}`);
+      });
   }
+
+  /**
+   * Why this lane's container last stopped, or null.
+   *
+   * An RPC method rather than a route through `fetch`, deliberately:
+   * `getContainer(...).fetch()` *starts* a container, and the one question
+   * worth asking after a run is lost must not cost a cold start — or, worse,
+   * resurrect the lane just to ask why it died.
+   */
+  async lastStop(): Promise<LaneStop | null> {
+    return (await this.ctx.storage.get<LaneStop>(LAST_STOP_KEY)) ?? null;
+  }
+}
+
+/** Durable Object storage key for the record `onStop` leaves. */
+const LAST_STOP_KEY = "lastStop";
+
+/**
+ * What `GET /lane/stop-reason` answers with. Mirrors `LaneStop` in
+ * harness/src/executor/protocol.ts — keep the two in step.
+ */
+interface LaneStop {
+  reason?: string;
+  at?: number;
 }
 
 interface Env {
@@ -85,6 +129,18 @@ export default {
     }
 
     const lane = request.headers.get("x-caddie-lane") ?? "default";
-    return getContainer(env.CADDIE_RUNNER, lane).fetch(request);
+    const stub = getContainer(env.CADDIE_RUNNER, lane);
+
+    // Answered here rather than proxied into the container, because the
+    // container is the thing that is gone when anyone asks. The orchestrator
+    // calls this after a run is lost (MAT-181); it reads the record `onStop`
+    // left in this lane's Durable Object storage and must not start an
+    // instance, which is why it is an RPC call and not a `fetch` through one.
+    if (new URL(request.url).pathname === "/lane/stop-reason") {
+      const stop = await stub.lastStop().catch(() => null);
+      return Response.json(stop ?? {});
+    }
+
+    return stub.fetch(request);
   },
 };
