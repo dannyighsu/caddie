@@ -28,6 +28,16 @@
  *     to subscribe to failures only — it delivers `requested`, `in_progress`
  *     and `completed` for every run — so the filtering is here, on `completed`
  *     and the conclusion.
+ *   - `pull_request` (closed) — the pull request was merged or closed. The
+ *     session's work either landed or was turned down, and either way it is
+ *     the session's cue to wrap up or ask.
+ *   - `pull_request` (opened / reopened / synchronize / a base change) and
+ *     `push` — **not news in themselves**, but the only signals there are for a
+ *     merge conflict. GitHub has no event for "this PR no longer merges": a PR
+ *     goes conflicted when its *base* moves (a `push` to that branch, which is
+ *     how another PR's merge arrives too) or when its own head moves. So these
+ *     become a mergeability *check*, and only a conflict it finds becomes a
+ *     turn (see `checkMergeConflicts` in ./github-handler).
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -71,6 +81,43 @@ export function repoAllowed(fullName: string | undefined, allowlist: string | un
   const name = fullName.toLowerCase();
   const owner = name.split("/")[0];
   return entries.some((e) => e === name || e === `${owner}/*`);
+}
+
+/**
+ * `repoAllowed`, tolerating an allowlist entry written under a repo's old name.
+ *
+ * A repo renamed or transferred after it was put on the allowlist otherwise
+ * has every delivery refused — reviews, CI, merges, all of it — with nothing
+ * but an "ignored" line in the log. So a refusal by name is checked once more:
+ * each exact `owner/name` entry is resolved to what GitHub calls it now
+ * (`currentName` follows the rename redirect and caches), and a match lets the
+ * delivery through. The entry itself is the person's to update; this only
+ * stops the gap between the rename and that edit from being silence.
+ *
+ * Only a refusal pays for this, and only on an install with an allowlist.
+ */
+export async function repoAllowedAcrossRenames(
+  fullName: string | undefined,
+  allowlist: string | undefined,
+  currentName: (repo: string) => Promise<string | undefined>
+): Promise<boolean> {
+  if (repoAllowed(fullName, allowlist)) return true;
+  if (!fullName) return false;
+  const wanted = fullName.toLowerCase();
+  const exact = (allowlist ?? "")
+    .split(",")
+    .map((e) => e.trim())
+    .filter((e) => e && !e.endsWith("/*") && e.toLowerCase() !== wanted);
+  for (const entry of exact) {
+    if ((await currentName(entry))?.toLowerCase() === wanted) {
+      console.warn(
+        `[GitHub] Allowlist entry ${entry} is now ${fullName}; accepting the delivery — ` +
+          `update Settings → GitHub to the new name`,
+      );
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -206,10 +253,47 @@ export const CI_FAILURE_CONCLUSIONS = [
   "action_required",
 ] as const;
 
+/** A pull request that was merged or closed without merging. */
+export interface PullRequestClosedEvent {
+  /**
+   * The repo the head branch lives on — what a session cloned and pushes to,
+   * so what it is found by. A fork's head repo matches no session, which is
+   * right: that branch is not ours.
+   */
+  repo: string;
+  branch: string;
+  prNumber: number;
+  merged: boolean;
+  /** The branch it was merged into, or would have been. */
+  base?: string;
+  prTitle?: string;
+  prUrl?: string;
+  /** The merge commit, when it merged. */
+  mergeSha?: string;
+  /** Whoever merged or closed it, lowercased. */
+  actor?: string;
+}
+
+/**
+ * Something that may have changed whether pull requests merge cleanly. Not a
+ * turn — a request to ask GitHub, which is the only party that knows.
+ *
+ * Either one pull request (its head moved, or it was opened, reopened or
+ * retargeted) or every open pull request based on a branch that just moved.
+ */
+export type MergeabilityCheck =
+  | { repo: string; prNumber: number; cause: string }
+  | { repo: string; base: string; cause: string };
+
 export type Classification =
   | { kind: "review"; review: ReviewEvent }
   | { kind: "ci"; run: WorkflowRunEvent }
+  | { kind: "closed"; pr: PullRequestClosedEvent }
+  | { kind: "check"; check: MergeabilityCheck }
   | { kind: "ignored"; reason: string };
+
+/** The `pull_request` actions after which a PR may newly have conflicts. */
+const MERGEABILITY_ACTIONS = ["opened", "reopened", "synchronize", "ready_for_review"];
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -393,6 +477,61 @@ export function classifyEvent(event: string | null | undefined, payload: unknown
           ...(actor && { actor }),
         },
       };
+    }
+
+    case "pull_request": {
+      const pr = p.pull_request as (GitHubPullRequest & Record<string, unknown>) | undefined;
+      const number = pr?.number;
+      if (!repo) return ignored("no repository in the payload");
+      if (typeof number !== "number") return ignored("no pull request number");
+
+      if (action === "closed") {
+        const head = pr?.head as { ref?: string; repo?: { full_name?: string } | null } | undefined;
+        const branch = text(head?.ref);
+        if (!branch) return ignored(`no head branch on ${repo}#${number}`);
+        const actor = login((pr?.merged_by ?? p.sender) as GitHubUser | undefined);
+        return {
+          kind: "closed",
+          pr: {
+            repo: text(head?.repo?.full_name) ?? repo,
+            branch,
+            prNumber: number,
+            merged: pr?.merged === true,
+            ...(text(pr?.base?.ref) && { base: text(pr?.base?.ref)! }),
+            ...(text(pr?.title) && { prTitle: text(pr?.title)! }),
+            ...(text(pr?.html_url) && { prUrl: text(pr?.html_url)! }),
+            ...(pr?.merged === true && text(pr?.merge_commit_sha) && {
+              mergeSha: text(pr?.merge_commit_sha)!,
+            }),
+            ...(actor && { actor }),
+          },
+        };
+      }
+
+      // A retarget is an `edited` whose `changes` name the base: the PR now has
+      // to merge into a different branch, which it may not do cleanly.
+      const changes = p.changes as Record<string, unknown> | undefined;
+      const retargeted = action === "edited" && !!changes?.base;
+      if (action && (MERGEABILITY_ACTIONS.includes(action) || retargeted)) {
+        return {
+          kind: "check",
+          // The base repo, not the head: mergeability is read from the PR,
+          // which lives where it was opened.
+          check: { repo, prNumber: number, cause: `pull_request ${retargeted ? "retargeted" : action}` },
+        };
+      }
+      return ignored(`pull_request action "${action}"`);
+    }
+
+    case "push": {
+      const ref = text(p.ref);
+      if (!repo) return ignored("no repository in the payload");
+      if (!ref?.startsWith("refs/heads/")) return ignored(`push to ${ref ?? "an unnamed ref"}`);
+      if (p.deleted === true) return ignored(`push deleting ${ref}`);
+      const branch = ref.slice("refs/heads/".length);
+      // Every open PR based on this branch may now conflict with it. Whether
+      // there are any is the handler's question, and usually the answer is no.
+      return { kind: "check", check: { repo, base: branch, cause: `push to ${branch}` } };
     }
 
     default:
@@ -626,5 +765,143 @@ export function composeCiStopNotice(run: WorkflowRunEvent, cap: number): string 
     "I've stopped starting a turn for each failure — a session fixing and re-pushing against a " +
       "red build with nobody watching is the one loop here worth capping. Say what you'd like " +
       "done and I'll pick it up from there; a run that passes clears the count on its own.",
+  ].join("\n");
+}
+
+// --- The merge / close turn text ---
+
+/**
+ * The turn a merged or closed pull request becomes.
+ *
+ * A merge is the event a session's work ends on, and nothing told the session
+ * before this — it sat open in everybody's sidebar until the idle sweep
+ * noticed. So the turn is the cue to wrap up: check nothing promised is still
+ * outstanding, then close the session itself (`close_session`, MAT-182), which
+ * is how its channel gets archived with a report in it.
+ *
+ * A close without a merge is the opposite: somebody turned the work down, or
+ * superseded it, and the session cannot tell which. It is told not to reopen
+ * or re-push on its own and to ask — unless the conversation already says the
+ * work was abandoned, in which case closing is the honest answer.
+ *
+ * Only the title is repo-controlled text here, and it is the PR the session
+ * itself opened. It is still flattened to one line, as a workflow name is.
+ */
+export function composeClosedTurnText(pr: PullRequestClosedEvent): string {
+  const who = pr.actor ? `@${pr.actor}` : "Someone";
+  const where = `${pr.repo}#${pr.prNumber}`;
+  const lines: string[] = pr.merged
+    ? [
+        `## Pull request merged: ${where}`,
+        "",
+        `${who} merged your pull request` +
+          `${pr.base ? ` into \`${pr.base}\`` : ""}` +
+          `${pr.mergeSha ? ` (merge commit ${pr.mergeSha.slice(0, 7)})` : ""}.`,
+      ]
+    : [
+        `## Pull request closed without merging: ${where}`,
+        "",
+        `${who} closed your pull request without merging it.`,
+      ];
+  if (pr.prTitle) lines.push(`PR: ${oneLine(pr.prTitle)}`);
+  if (pr.prUrl) lines.push(`URL: ${pr.prUrl}`);
+  lines.push(`Branch: ${pr.branch}`, "");
+  if (pr.merged) {
+    lines.push(
+      "This is usually where the session's work ends. Check whether anything you were asked " +
+        "for is still outstanding — another pull request of this session still open, a " +
+        "follow-up you said you would do, a ticket status that is yours to move.",
+      "",
+      "If nothing is left, close the session with `close_session` (`prState: merged`): that is " +
+        "the last thing you do this turn, and its report is the session's final word. If " +
+        "something is left, say what in a line or two and carry on with it, or ask.",
+      "",
+      "Don't add commits to this branch: it has merged, and later work on it is work nobody " +
+        "will review. Follow-up work goes on a new branch.",
+    );
+  } else {
+    lines.push(
+      "Don't reopen it, and don't add commits to it, on your own: a person closed it, and you " +
+        "can't tell from here whether the work was turned down, superseded, or is coming back " +
+        "in another form.",
+      "",
+      "If this conversation already makes clear the work was abandoned or replaced, close the " +
+        "session with `close_session` and say so. Otherwise say in a line or two what closing " +
+        "it leaves undone, and ask whether to drop the work or redo it differently.",
+    );
+  }
+  return lines.join("\n");
+}
+
+// --- The merge-conflict turn text ---
+
+/** A pull request a session owns that no longer merges cleanly. */
+export interface MergeConflict {
+  /** The repo the PR is on (its base). */
+  repo: string;
+  prNumber: number;
+  /** The head branch — the session's. */
+  branch: string;
+  /** The branch it no longer merges into. */
+  base: string;
+  headSha?: string;
+  prTitle?: string;
+  prUrl?: string;
+  /** What prompted the check, for the turn and the log. */
+  cause: string;
+}
+
+/**
+ * The turn a merge conflict becomes.
+ *
+ * It tells the session to merge the base in rather than rebase: rebasing
+ * rewrites history the session has already published, which its own rules
+ * forbid. A conflict whose resolution is a judgment call about somebody else's
+ * change is the session's to ask about, not to guess.
+ *
+ * Like the CI turn, it ends with the cap so the session knows where it stands:
+ * a resolution that still conflicts produces another check and another turn.
+ */
+export function composeConflictTurnText(
+  conflict: MergeConflict,
+  opts: { attempt: number; cap: number }
+): string {
+  const sha = conflict.headSha ? ` (head ${conflict.headSha.slice(0, 7)})` : "";
+  const lines: string[] = [
+    `## Merge conflict on ${conflict.repo}#${conflict.prNumber}`,
+    "",
+    `Your branch \`${conflict.branch}\`${sha} no longer merges cleanly into ` +
+      `\`${conflict.base}\`. GitHub reports the pull request as conflicting ` +
+      `(checked after: ${oneLine(conflict.cause)}).`,
+  ];
+  if (conflict.prTitle) lines.push(`PR: ${oneLine(conflict.prTitle)}`);
+  if (conflict.prUrl) lines.push(`URL: ${conflict.prUrl}`);
+  lines.push(
+    "",
+    `Resolve it by merging \`origin/${conflict.base}\` into your branch — not by rebasing, which ` +
+      "rewrites history you have already published.",
+    "",
+    "Resolve the conflicts, run the tests, commit and publish the branch as usual. If a conflict " +
+      "is really a decision about whose change should win — the other side is somebody else's " +
+      "work and the two disagree — don't guess: say what conflicts and ask in your Slack channel.",
+    "",
+    `This is conflict turn ${opts.attempt} of ${opts.cap} for this pull request. ` +
+      (opts.attempt < opts.cap
+        ? "If your resolution still conflicts you will hear again; after that it is said in your " +
+          "channel instead, so if you are not sure of a resolution, ask rather than guess."
+        : "That is the last one: if it still conflicts after this, no further turn is started."),
+  );
+  return lines.join("\n");
+}
+
+/** What goes in the session's channel when conflict turns hit the cap. */
+export function composeConflictStopNotice(conflict: MergeConflict, cap: number): string {
+  return [
+    `:warning: *\`${conflict.branch}\` still conflicts with \`${conflict.base}\`*`,
+    `${conflict.repo}#${conflict.prNumber} has conflicted after ${cap} attempts to resolve it.` +
+      (conflict.prUrl ? ` ${conflict.prUrl}` : ""),
+    "",
+    "I've stopped starting a turn for each one. Say how you'd like it resolved and I'll pick it " +
+      "up from there; once the pull request merges cleanly again the count clears on its own.",
   ].join("\n");
 }

@@ -9,10 +9,15 @@
  * see `handleWorkflowRun` — because a session that pushed a red build has the
  * same problem as one with an unread review comment.
  *
+ * A merged or closed pull request becomes a turn too (`handlePullRequestClosed`),
+ * and so does a merge conflict — which GitHub has no event for, so a push and a
+ * pull request's own updates trigger a mergeability check instead
+ * (`checkMergeConflicts`).
+ *
  * Register it as an **organization** webhook, which covers every repo in the
  * org including ones added later, with the webhook secret from Settings → GitHub
  * and these events: "Pull request reviews", "Pull request review comments",
- * "Issue comments" and "Workflow runs". The URL is
+ * "Issue comments", "Workflow runs", "Pull requests" and "Pushes". The URL is
  * `<PUBLIC_URL>/api/github/webhook`, and the path has to be in
  * `ALLOWED_PUBLIC_API_PATHS` in portal/middleware.ts or it 404s on
  * the public host while working fine on localhost. See docs/GITHUB-WEBHOOK.md.
@@ -23,9 +28,19 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { classifyEvent, createDeliveryGate, repoAllowed, verifySignature } from "@/lib/github-webhook";
-import { handleGitHubReview, handleWorkflowRun } from "@/lib/github-handler";
-import { pullRequestBranch } from "@/lib/github";
+import {
+  classifyEvent,
+  createDeliveryGate,
+  repoAllowedAcrossRenames,
+  verifySignature,
+} from "@/lib/github-webhook";
+import {
+  checkMergeConflicts,
+  handleGitHubReview,
+  handlePullRequestClosed,
+  handleWorkflowRun,
+} from "@/lib/github-handler";
+import { currentRepoName, pullRequestBranch } from "@/lib/github";
 import { GITHUB } from "@/lib/github-settings";
 import { readIntegration } from "@/lib/integration-store";
 
@@ -56,7 +71,7 @@ export async function POST(request: NextRequest) {
 
   const event = request.headers.get("x-github-event");
   const repo = (payload as { repository?: { full_name?: string } })?.repository?.full_name;
-  if (!repoAllowed(repo, settings.webhookRepos)) {
+  if (!(await repoAllowedAcrossRenames(repo, settings.webhookRepos, currentRepoName))) {
     console.warn(`[GitHub] Ignoring delivery from ${repo ?? "an unnamed repo"} (not in the repos in Settings → GitHub)`);
     return NextResponse.json({ status: "ignored" }, { status: 200 });
   }
@@ -71,10 +86,18 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ status: "duplicate" }, { status: 200 });
   }
 
-  const handled =
-    classified.kind === "ci"
-      ? handleWorkflowRun(classified.run)
-      : handleGitHubReview(classified.review, { lookupBranch: pullRequestBranch });
+  const handled = (() => {
+    switch (classified.kind) {
+      case "ci":
+        return handleWorkflowRun(classified.run);
+      case "closed":
+        return handlePullRequestClosed(classified.pr);
+      case "check":
+        return checkMergeConflicts(classified.check);
+      case "review":
+        return handleGitHubReview(classified.review, { lookupBranch: pullRequestBranch });
+    }
+  })();
   handled.catch((err) => {
     console.error("[GitHub] Handler error:", err);
   });

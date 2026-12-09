@@ -37,7 +37,16 @@
  * same kind of turn, with two differences that matter: the trigger is the
  * session's own push rather than a person, and acting on it produces another
  * push, which produces another CI run. That is a loop with no human in it, so
- * it is the one place here with a cap.
+ * it is one of two places here with a cap.
+ *
+ * **A merge, a close and a merge conflict** route the same way. A merge or
+ * close is a `pull_request` event (`handlePullRequestClosed`) and tells the
+ * session to wrap up or ask. A conflict has no event at all, so a push or a
+ * PR update prompts a mergeability check (`checkMergeConflicts`) — and since
+ * resolving one is another push, it is the other capped loop.
+ *
+ * Every one of them finds its session through `findSessionAcrossRenames`, so a
+ * repo renamed after its session opened still reaches it.
  */
 
 import { codeChannelFromExternalId } from "./session-sweep.ts";
@@ -45,13 +54,20 @@ import { teamLookup } from "@caddie/harness";
 import { teamRoster } from "./team.ts";
 import { defaultPortalOwner, portalIdentity, type ResolvedIdentity } from "./identity.ts";
 import type { InboundMessageParams } from "./messaging.ts";
+import type { PullRequestState } from "./github.ts";
 import {
   composeCiStopNotice,
   composeCiTurnText,
+  composeClosedTurnText,
+  composeConflictStopNotice,
+  composeConflictTurnText,
   composeTurnText,
   createDeliveryGate,
   mergeEvents,
   needsBranch,
+  type MergeabilityCheck,
+  type MergeConflict,
+  type PullRequestClosedEvent,
   type ReviewEvent,
   type WorkflowRunEvent,
 } from "./github-webhook.ts";
@@ -63,8 +79,16 @@ import {
 // reviewer is on) are worth testing on their own. A static import would mean
 // standing all of that up to assert on a routing decision. The route passes no
 // deps and gets the real three; a test passes its own and loads none of them.
-const realFindSession = async (repo: string, branch: string) =>
-  (await import("./db.ts")).getSessionByRepoBranch(repo, branch);
+const realFindSession = async (repo: string, branch: string) => {
+  const db = await import("./db.ts");
+  const github = await import("./github.ts");
+  return findSessionAcrossRenames(repo, branch, {
+    exact: db.getSessionByRepoBranch,
+    byBranch: db.getSessionsByBranch,
+    currentName: github.currentRepoName,
+    updateRepo: db.updateConversationRepo,
+  });
+};
 const realStartTurn = async (params: InboundMessageParams) =>
   (await import("./messaging.ts")).handleInboundMessage(params);
 const realPost = async (channel: string, text: string) =>
@@ -76,6 +100,72 @@ const realPost = async (channel: string, text: string) =>
  */
 const realFlushArchive = async (channel: string) =>
   (await import("./session-close.ts")).flushArchive(channel);
+
+/** A session row, as much of it as routing needs. */
+type SessionRef = { id: string; external_id: string | null };
+
+/** What `findSessionAcrossRenames` reads and writes, injectable for tests. */
+export interface RenameDeps {
+  /** The session recorded under exactly `(repo, branch)`. */
+  exact: (repo: string, branch: string) => Promise<SessionRef | null>;
+  /** Every session on `branch`, whatever repo it recorded. */
+  byBranch: (branch: string) => Promise<(SessionRef & { repo: string | null })[]>;
+  /** What GitHub calls `repo` now — follows a rename or transfer. */
+  currentName: (repo: string) => Promise<string | undefined>;
+  /** Re-point a session at its repo's current name. */
+  updateRepo: (id: string, repo: string) => Promise<void>;
+}
+
+/**
+ * The session that owns `(repo, branch)`, including one that recorded the repo
+ * under a name it has since lost.
+ *
+ * A session records its repo once, when it opens. Rename or transfer the repo
+ * afterwards and every webhook names it by its new name, so the exact lookup
+ * misses and the session goes deaf — which is what happened to a session opened
+ * for a repo that was renamed mid-session. GitHub keeps answering an old name
+ * with a redirect to the new one, so on a miss each session on the same branch
+ * whose recorded repo differs is asked about: if its old name now resolves to
+ * the repo the webhook named, it is the one.
+ *
+ * The match is then written back, so the next delivery is an exact hit and
+ * the old name is gone (hard cutover). Only a miss costs GitHub calls, and
+ * `currentRepoName` caches them — the common miss, a PR nobody's session owns,
+ * usually has no candidates on its branch at all and costs none.
+ *
+ * Comparing names after resolution, not numeric ids, is enough: a new repo
+ * created under an old name answers as itself rather than redirecting, so it
+ * resolves to the old name and doesn't match.
+ */
+export async function findSessionAcrossRenames(
+  repo: string,
+  branch: string,
+  deps: RenameDeps
+): Promise<SessionRef | null> {
+  const exact = await deps.exact(repo, branch);
+  if (exact) return exact;
+  const wanted = repo.toLowerCase();
+  const candidates = (await deps.byBranch(branch)).filter(
+    (c) => c.repo && c.repo.toLowerCase() !== wanted
+  );
+  for (const candidate of candidates) {
+    const now = await deps.currentName(candidate.repo!);
+    if (now?.toLowerCase() !== wanted) continue;
+    console.log(
+      `[GitHub Handler] Session ${candidate.id} recorded ${candidate.repo}, which is now ` +
+        `${repo}; re-pointing it`,
+    );
+    try {
+      await deps.updateRepo(candidate.id, repo);
+    } catch (err) {
+      // Routing this delivery doesn't depend on the write; the next one just
+      // pays for the lookup again.
+      console.warn(`[GitHub Handler] Could not re-point session ${candidate.id}:`, err);
+    }
+    return candidate;
+  }
+  return null;
+}
 
 /**
  * Resolve a GitHub login against the roster.
@@ -476,6 +566,277 @@ export async function handleWorkflowRun(
       flush,
     ),
   });
+}
+
+/**
+ * A pull request merged or closed: start a turn of the session whose branch it
+ * was, so it can wrap up — or ask, if it was closed unmerged.
+ *
+ * On the install owner's identity for the reason a CI turn is: there is no
+ * third-party text in it, and the session's own tier is what lets the turn
+ * into its live process and lets it call `close_session`.
+ */
+export async function handlePullRequestClosed(
+  pr: PullRequestClosedEvent,
+  deps: ReviewDeps = {}
+): Promise<void> {
+  const findSession = deps.findSession ?? realFindSession;
+  const startTurn = deps.startTurn ?? realStartTurn;
+  const post = deps.post ?? realPost;
+  const flush = deps.flushArchive ?? realFlushArchive;
+
+  // Whatever happens next, this PR can no longer conflict.
+  conflictState().tallies.delete(conflictKey(pr.repo, pr.prNumber));
+
+  const session = await findSession(pr.repo, pr.branch);
+  const what = pr.merged ? "merge" : "close";
+  if (!session?.external_id) {
+    console.log(
+      `[GitHub Handler] No session owns ${pr.repo}@${pr.branch}; ignoring the ${what} of ` +
+        `${pr.repo}#${pr.prNumber}`,
+    );
+    return;
+  }
+  const externalId = session.external_id;
+  console.log(
+    `[GitHub Handler] ${pr.repo}#${pr.prNumber} ${pr.merged ? "merged" : "closed unmerged"} ` +
+      `by ${pr.actor ?? "unknown"} → session ${session.id} (${externalId})`,
+  );
+
+  await startTurn({
+    text: composeClosedTurnText(pr),
+    externalId,
+    traceName: pr.merged ? "github-merged" : "github-closed",
+    identity: portalIdentity(defaultPortalOwner()),
+    traceMetadata: {
+      repo: pr.repo,
+      pr: String(pr.prNumber),
+      branch: pr.branch,
+      merged: String(pr.merged),
+      actor: pr.actor ?? "unknown",
+    },
+    context: { originChannel: "slack" },
+    deliveryMode: "auto",
+    quiet: true,
+    replyTarget: { channel: "slack", externalId },
+    replyFn: relayToCodeChannel(
+      externalId,
+      post,
+      `${session.id}'s answer to the ${what} of ${pr.repo}#${pr.prNumber}`,
+      flush,
+    ),
+  });
+}
+
+/**
+ * How many conflict turns one pull request gets before this stops starting
+ * them. The same loop shape as CI — the session resolves, pushes, and its push
+ * is checked again — so the same cap, for the same reason.
+ */
+const CONFLICT_CAP = 3;
+
+/**
+ * How long to let GitHub settle after the event before asking, and then how
+ * often and how many times to ask. GitHub computes mergeability in the
+ * background after the base or head moves; until it has, the API says `null`,
+ * and right after a push it can still be serving the previous answer.
+ */
+const MERGEABILITY_SETTLE_MS = 5_000;
+const MERGEABILITY_POLL_MS = 3_000;
+const MERGEABILITY_ATTEMPTS = 8;
+
+interface ConflictTally {
+  /** Conflict turns started for this PR since it last merged cleanly. */
+  turns: number;
+  /** The head the session was last told about: one turn per head, not per check. */
+  notifiedHead?: string;
+  /** Whether the channel has been told the cap was reached. */
+  capped: boolean;
+}
+
+/** On `globalThis`, and lost on restart, for the reasons `ciState` gives. */
+function conflictState(): { tallies: Map<string, ConflictTally>; checking: Set<string> } {
+  const g = globalThis as {
+    __caddieGitHubConflicts?: { tallies: Map<string, ConflictTally>; checking: Set<string> };
+  };
+  g.__caddieGitHubConflicts ??= { tallies: new Map(), checking: new Set() };
+  return g.__caddieGitHubConflicts;
+}
+
+function conflictKey(repo: string, prNumber: number): string {
+  return `${repo.toLowerCase()}#${prNumber}`;
+}
+
+/** The GitHub reads a mergeability check makes, injectable for tests. */
+export interface MergeabilityDeps {
+  getPull?: (repo: string, prNumber: number) => Promise<PullRequestState | undefined>;
+  listOpenInto?: (repo: string, base: string) => Promise<PullRequestState[]>;
+  sleep?: (ms: number) => Promise<void>;
+  cap?: number;
+}
+
+const realGetPull = async (repo: string, prNumber: number) =>
+  (await import("./github.ts")).pullRequest(repo, prNumber);
+const realListOpenInto = async (repo: string, base: string) =>
+  (await import("./github.ts")).openPullRequestsInto(repo, base);
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * Something moved that could have given a session's pull request conflicts:
+ * find out from GitHub, and start a turn if it did.
+ *
+ * GitHub has **no event** for a pull request becoming unmergeable, so this is
+ * how one is noticed. A `push` to a branch checks every open PR based on it —
+ * which is how another PR merging ahead of the session's arrives, since a merge
+ * is a push to the base. A PR's own `opened`, `reopened`, `synchronize` or
+ * retarget checks that PR, which also notices a resolution: a PR that merges
+ * cleanly again has its count cleared.
+ *
+ * Only PRs whose head branch a session owns are polled, so the cost of the
+ * common case — a push to a branch with no session PRs against it — is the one
+ * list call. One turn per conflicting head: the same unresolved conflict seen
+ * again after another push to the base is not news, while a session's own push
+ * that still conflicts is.
+ */
+export async function checkMergeConflicts(
+  check: MergeabilityCheck,
+  deps: ReviewDeps & MergeabilityDeps = {}
+): Promise<void> {
+  const findSession = deps.findSession ?? realFindSession;
+  const getPull = deps.getPull ?? realGetPull;
+  const listOpenInto = deps.listOpenInto ?? realListOpenInto;
+  const sleep = deps.sleep ?? realSleep;
+
+  let candidates: PullRequestState[];
+  if ("prNumber" in check) {
+    const one = await getPull(check.repo, check.prNumber);
+    candidates = one ? [one] : [];
+  } else {
+    candidates = await listOpenInto(check.repo, check.base);
+  }
+
+  const owned: { pr: PullRequestState; session: SessionRef }[] = [];
+  for (const pr of candidates) {
+    if (!pr.headRef || (pr.state && pr.state !== "open")) continue;
+    const session = await findSession(pr.headRepo ?? check.repo, pr.headRef);
+    if (session?.external_id) owned.push({ pr, session });
+  }
+  if (owned.length === 0) return;
+
+  const { checking } = conflictState();
+  await sleep(MERGEABILITY_SETTLE_MS);
+  await Promise.all(
+    owned.map(async ({ pr, session }) => {
+      const key = conflictKey(check.repo, pr.number);
+      // Two events for one PR in quick succession (its base and its head both
+      // moved) would otherwise race to start the same turn.
+      if (checking.has(key)) return;
+      checking.add(key);
+      try {
+        await checkOne(check, pr, session, { ...deps, getPull, sleep });
+      } finally {
+        checking.delete(key);
+      }
+    }),
+  );
+}
+
+async function checkOne(
+  check: MergeabilityCheck,
+  listed: PullRequestState,
+  session: SessionRef,
+  deps: ReviewDeps & MergeabilityDeps & Required<Pick<MergeabilityDeps, "getPull" | "sleep">>
+): Promise<void> {
+  const key = conflictKey(check.repo, listed.number);
+  const { tallies } = conflictState();
+
+  let pr: PullRequestState | undefined;
+  for (let attempt = 0; attempt < MERGEABILITY_ATTEMPTS; attempt++) {
+    if (attempt > 0) await deps.sleep(MERGEABILITY_POLL_MS);
+    pr = await deps.getPull(check.repo, listed.number);
+    if (!pr || pr.mergeable !== null) break;
+  }
+  if (!pr) return;
+  if (pr.state && pr.state !== "open") return;
+  if (pr.mergeable === null) {
+    console.log(`[GitHub Handler] GitHub never settled whether ${key} merges; leaving it`);
+    return;
+  }
+  if (pr.mergeable) {
+    if (tallies.delete(key)) {
+      console.log(`[GitHub Handler] ${key} merges cleanly again; conflict count cleared`);
+    }
+    return;
+  }
+
+  const tally = tallies.get(key) ?? { turns: 0, capped: false };
+  if (pr.headSha && tally.notifiedHead === pr.headSha) {
+    console.log(`[GitHub Handler] ${key} still conflicts at ${pr.headSha.slice(0, 7)}; already said`);
+    return;
+  }
+  tally.turns += 1;
+  tally.notifiedHead = pr.headSha;
+  tallies.set(key, tally);
+
+  const conflict: MergeConflict = {
+    repo: check.repo,
+    prNumber: pr.number,
+    branch: pr.headRef ?? listed.headRef!,
+    base: pr.baseRef ?? ("base" in check ? check.base : "its base"),
+    ...(pr.headSha && { headSha: pr.headSha }),
+    ...(pr.title && { prTitle: pr.title }),
+    ...(pr.url && { prUrl: pr.url }),
+    cause: check.cause,
+  };
+  const externalId = session.external_id!;
+  const cap = deps.cap ?? CONFLICT_CAP;
+  const post = deps.post ?? realPost;
+
+  if (tally.turns > cap) {
+    if (!tally.capped) {
+      tally.capped = true;
+      console.warn(`[GitHub Handler] ${key} has conflicted ${tally.turns} times; not starting another turn`);
+      const channel = codeChannelFromExternalId(externalId);
+      if (channel) await post(channel, composeConflictStopNotice(conflict, cap));
+    }
+    return;
+  }
+
+  console.log(
+    `[GitHub Handler] ${key} conflicts with ${conflict.base} (after ${check.cause}) → ` +
+      `session ${session.id} (${externalId}) turn ${tally.turns}/${cap}`,
+  );
+  const startTurn = deps.startTurn ?? realStartTurn;
+  await startTurn({
+    text: composeConflictTurnText(conflict, { attempt: tally.turns, cap }),
+    externalId,
+    traceName: "github-conflict",
+    identity: portalIdentity(defaultPortalOwner()),
+    traceMetadata: {
+      repo: conflict.repo,
+      pr: String(conflict.prNumber),
+      branch: conflict.branch,
+      base: conflict.base,
+      cause: check.cause,
+      attempt: String(tally.turns),
+    },
+    context: { originChannel: "slack" },
+    deliveryMode: "auto",
+    quiet: true,
+    replyTarget: { channel: "slack", externalId },
+    replyFn: relayToCodeChannel(
+      externalId,
+      post,
+      `${session.id}'s answer to a conflict on ${key}`,
+      deps.flushArchive ?? realFlushArchive,
+    ),
+  });
+}
+
+/** Forget every conflict count. Tests only. */
+export function resetGitHubConflictState(): void {
+  const g = globalThis as { __caddieGitHubConflicts?: unknown };
+  delete g.__caddieGitHubConflicts;
 }
 
 /** Drop every pending batch. Tests only. */

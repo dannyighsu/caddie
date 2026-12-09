@@ -482,6 +482,42 @@ export async function getSessionByRepoBranch(
   return rowToConversation(result.rows[0]);
 }
 
+/**
+ * Every code-channel session whose work is on `branch`, in any repo — newest
+ * first. The fallback `getSessionByRepoBranch` needs when a repo was renamed
+ * or transferred after the session recorded it: the webhook names the repo as
+ * it is now, the row as it was. `findSessionAcrossRenames` in
+ * ./github-handler asks GitHub what each candidate's repo is called now.
+ */
+export async function getSessionsByBranch(branch: string): Promise<Conversation[]> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT * FROM conversations
+      WHERE lower(branch) = lower($1)
+        AND repo IS NOT NULL
+        AND external_id ~ '^slack:[^:]+$'
+      ORDER BY updated_at DESC
+      LIMIT 20`,
+    [branch]
+  );
+  return result.rows.map(rowToConversation);
+}
+
+/**
+ * Point a session at its repo's current name, once a rename has been seen.
+ * Hard cutover: the old name is not kept anywhere.
+ */
+export async function updateConversationRepo(
+  conversationId: string,
+  repo: string
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(`UPDATE conversations SET repo = $1 WHERE id = $2`, [
+    repo,
+    conversationId,
+  ]);
+}
+
 export async function getConversation(id: string): Promise<Conversation | null> {
   await ensureSchema();
   const result = await getPool().query(

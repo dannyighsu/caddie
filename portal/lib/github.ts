@@ -1,15 +1,19 @@
 /**
- * The one thing the GitHub webhook path needs from GitHub's API: which branch a
- * pull request is on.
+ * What the GitHub webhook path needs from GitHub's API, and nothing more:
  *
- * `issue_comment` is how GitHub delivers an ordinary comment on a pull request's
- * conversation, and that payload carries the *issue*, which has no `head.ref` —
- * so the branch, which is half of how the session is found, has to be asked for.
- * The review events carry it and never come here.
+ *   - **which branch a pull request is on** — `issue_comment` is how GitHub
+ *     delivers an ordinary comment on a PR's conversation, and that payload
+ *     carries the *issue*, which has no `head.ref`;
+ *   - **whether a pull request still merges cleanly** — GitHub has no webhook
+ *     event for "this PR now has conflicts", so the handler asks after anything
+ *     that could have caused one (see `checkMergeConflicts` in ./github-handler);
+ *   - **what a repo is called now** — a renamed or transferred repo keeps
+ *     answering at its old name with a redirect, which is how a session recorded
+ *     under the old name is still found (see `findSessionAcrossRenames`).
  *
- * Deliberately not a client library. One unauthenticated-or-token GET against
- * the REST API is the whole surface, and a token is optional: a public repo
- * answers without one, a private repo needs `GITHUB_TOKEN` with `repo` scope.
+ * Deliberately not a client library. A handful of read-only GETs against the
+ * REST API is the whole surface, and a token is optional: a public repo answers
+ * without one, a private repo needs `GITHUB_TOKEN` with `repo` scope.
  */
 
 /** GitHub asks for a product name; it must not carry anything about the install. */
@@ -27,9 +31,16 @@ export async function pullRequestBranch(
   repo: string,
   prNumber: number
 ): Promise<string | undefined> {
+  return (await pullRequest(repo, prNumber))?.headRef;
+}
+
+/** One GET against the REST API, or undefined with the reason logged. */
+async function get<T>(path: string): Promise<T | undefined> {
   const token = process.env.GITHUB_TOKEN?.trim();
   try {
-    const response = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
+    // `fetch` follows the 301 GitHub answers a renamed repo's old name with,
+    // and keeps the token on it because the redirect stays on api.github.com.
+    const response = await fetch(`https://api.github.com/${path}`, {
       headers: {
         accept: "application/vnd.github+json",
         "user-agent": USER_AGENT,
@@ -37,14 +48,113 @@ export async function pullRequestBranch(
       },
     });
     if (!response.ok) {
-      console.warn(`[GitHub] GET pulls/${prNumber} on ${repo} returned ${response.status}`);
+      console.warn(`[GitHub] GET ${path} returned ${response.status}`);
       return undefined;
     }
-    const body = (await response.json()) as { head?: { ref?: string } };
-    const branch = body.head?.ref;
-    return typeof branch === "string" && branch.trim() ? branch.trim() : undefined;
+    return (await response.json()) as T;
   } catch (err) {
-    console.warn(`[GitHub] Could not read ${repo}#${prNumber}:`, err);
+    console.warn(`[GitHub] GET ${path} failed:`, err);
     return undefined;
   }
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** A pull request, reduced to what routing it and checking its mergeability need. */
+export interface PullRequestState {
+  number: number;
+  title?: string;
+  url?: string;
+  /** `open` or `closed`. */
+  state?: string;
+  headRef?: string;
+  /** Where the head branch lives — differs from the base repo for a fork. */
+  headRepo?: string;
+  headSha?: string;
+  baseRef?: string;
+  /**
+   * GitHub's answer to "does this merge cleanly": `false` is a conflict, and
+   * `null` means GitHub hasn't worked it out yet — it computes mergeability in
+   * the background, started by the very request that asks.
+   */
+  mergeable: boolean | null;
+  /** `dirty` for a conflict, `clean`, `blocked`, `behind`, `unknown`, … */
+  mergeableState?: string;
+}
+
+type RawPull = Record<string, unknown> & {
+  head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } | null };
+  base?: { ref?: unknown };
+};
+
+function toPullState(raw: RawPull): PullRequestState | undefined {
+  if (typeof raw.number !== "number") return undefined;
+  return {
+    number: raw.number,
+    ...(str(raw.title) && { title: str(raw.title)! }),
+    ...(str(raw.html_url) && { url: str(raw.html_url)! }),
+    ...(str(raw.state) && { state: str(raw.state)! }),
+    ...(str(raw.head?.ref) && { headRef: str(raw.head?.ref)! }),
+    ...(str(raw.head?.repo?.full_name) && { headRepo: str(raw.head?.repo?.full_name)! }),
+    ...(str(raw.head?.sha) && { headSha: str(raw.head?.sha)! }),
+    ...(str(raw.base?.ref) && { baseRef: str(raw.base?.ref)! }),
+    mergeable: typeof raw.mergeable === "boolean" ? raw.mergeable : null,
+    ...(str(raw.mergeable_state) && { mergeableState: str(raw.mergeable_state)! }),
+  };
+}
+
+/** `owner/name#number` as GitHub has it now, or undefined if it wouldn't say. */
+export async function pullRequest(
+  repo: string,
+  prNumber: number
+): Promise<PullRequestState | undefined> {
+  const raw = await get<RawPull>(`repos/${repo}/pulls/${prNumber}`);
+  return raw ? toPullState(raw) : undefined;
+}
+
+/**
+ * The open pull requests on `repo` whose base is `base`. One page of 100 is
+ * plenty: a push to a branch with more open PRs against it than that is not a
+ * repo coding sessions work in. The list endpoint never carries mergeability —
+ * `pullRequest` is how that is read.
+ */
+export async function openPullRequestsInto(
+  repo: string,
+  base: string
+): Promise<PullRequestState[]> {
+  const raw = await get<RawPull[]>(
+    `repos/${repo}/pulls?state=open&base=${encodeURIComponent(base)}&per_page=100`
+  );
+  return Array.isArray(raw) ? raw.map(toPullState).filter((p) => p !== undefined) : [];
+}
+
+/**
+ * How long a repo's current name is trusted. Renames are rare and a stale
+ * answer only costs a session lookup that misses for an hour, while an
+ * unthrottled lookup would be a GitHub call per webhook delivery.
+ */
+const REPO_NAME_TTL_MS = 60 * 60 * 1000;
+
+function repoNames(): Map<string, { name: string | null; at: number }> {
+  const g = globalThis as { __caddieGitHubRepoNames?: Map<string, { name: string | null; at: number }> };
+  g.__caddieGitHubRepoNames ??= new Map();
+  return g.__caddieGitHubRepoNames;
+}
+
+/**
+ * What `owner/name` is called now: itself, the name it was renamed or
+ * transferred to, or undefined if GitHub doesn't know it (deleted, private
+ * without a token, or never existed). Cached, misses included.
+ */
+export async function currentRepoName(repo: string): Promise<string | undefined> {
+  const key = repo.toLowerCase();
+  const cache = repoNames();
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < REPO_NAME_TTL_MS) return hit.name ?? undefined;
+  const raw = await get<{ full_name?: unknown }>(`repos/${repo}`);
+  const name = str(raw?.full_name) ?? null;
+  cache.set(key, { name, at: Date.now() });
+  return name ?? undefined;
 }
