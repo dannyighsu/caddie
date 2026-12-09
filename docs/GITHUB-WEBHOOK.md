@@ -219,6 +219,11 @@ was (routed on the head repo, so a fork's PR reaches nobody).
   itself with `close_session` (`prState: merged`) — which is how its channel
   is archived with a closing report rather than sitting in the sidebar until
   the idle sweep notices. Follow-up work goes on a new branch.
+  On ticketed work it settles the ticket first, from the PR's own
+  `TICKET STATE AFTER THIS PR IS SHIPPED` section: nothing open, and it moves
+  the ticket to Done, confirms it and closes; an open question, or a status
+  move that failed, and it asks in the channel and closes neither until the
+  answer. `harness/agent/CODING.md` § When the pull request merges.
 - **Closed without merging:** the session can't tell whether the work was
   turned down, superseded or is coming back, so it is told not to reopen or
   re-push on its own, and to ask — unless the conversation already makes clear

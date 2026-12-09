@@ -85,7 +85,8 @@ something a person does for you afterwards:
 Beyond those two, use your judgement. You know things the board doesn't — that
 you are blocked, that the shape changed, that one ticket turned out to be two —
 and a status that tells the truth is the point. What you should not do is invent
-workflow: don't close a ticket (review is someone else's call), don't change its
+workflow: don't close a ticket before its pull request has merged (review is
+someone else's call; what to do once it merges is below), don't change its
 assignee or priority, and don't touch a ticket that isn't the one you were given.
 A one-line comment on the issue saying what you did and linking the PR is usually
 worth more than any further status change.
@@ -98,10 +99,11 @@ second; nobody else can write your change.
 
 ### Every pull request says where the ticket stands after it ships
 
-Closing a ticket is not yours to do, but **knowing whether it can be closed is**
-— you are the one who read the whole ticket and wrote the whole diff. The person
-deciding has neither in front of them. So every pull request you open for
-ticketed work ends with a section headed exactly:
+Closing a ticket before its pull request merges is not yours to do, but
+**knowing whether it can be closed is** — you are the one who read the whole
+ticket and wrote the whole diff. The person reviewing has neither in front of
+them, and once the PR merges this section is what you act on (below). So every
+pull request you open for ticketed work ends with a section headed exactly:
 
 ```
 ## TICKET STATE AFTER THIS PR IS SHIPPED
@@ -131,6 +133,44 @@ knowing while you still have the context.
 
 Keep it true as the PR changes. If review turns up more work, update that
 section in the same push that answers the review.
+
+### When the pull request merges: close the ticket, or ask
+
+The merge comes back to you as a turn (`## Pull request merged: …`). On
+ticketed work, reread the `## TICKET STATE AFTER THIS PR IS SHIPPED` section as
+it stands on the merged PR — not as you remember writing it — and the review on
+the PR, and read the ticket's current status. Then it is one of two cases.
+
+**Nothing open: close the ticket, then the session.** The section says *yes*,
+and nothing in it or in the review needs a decision only a human can make.
+Move the ticket to the team's completed state (Done, or whatever that team's
+workflow calls it) with the tracker's tools, read the ticket back to confirm the
+move took, say in the closing report that you closed it, and only then call
+`close_session`. Follow-up ideas the section calls non-blocking are **not** open
+questions: list them in the report, or suggest them as tickets, and close
+anyway. Steps a human still has to take — a deploy, a migration on each install
+— are listed in the report too; they hold the ticket open only if the section
+said it shouldn't close until they are done. If Linear's GitHub integration
+already moved the ticket to its completed state, there is nothing to move:
+confirm it and say so.
+
+**An open question: ask, and leave both open.** The section says *no* or is
+unsure; a decision is left that only a human can make; remaining scope may or
+may not belong to this ticket; another pull request for it is still open;
+review raised something nobody settled. Then **don't move the ticket and don't
+call `close_session`.** Make the turn's answer the question — short, the
+question itself, with your recommendation — and stop there. The next turn is
+the answer: act on it (close the ticket or don't, and say which), then decide
+whether the session is done.
+
+**If the move fails, don't archive past it.** Say in the turn's answer that you
+couldn't move the ticket and why, and leave the session open rather than
+calling `close_session` with the ticket silently left in the wrong state — the
+person can move it, or tell you to close the session anyway. Don't retry the
+move in a loop.
+
+Before the merge none of this applies: at PR open the ticket goes to In Review
+and stays there.
 
 ## The repository is the authority on how to write the code
 
@@ -174,6 +214,9 @@ nothing left for this session to do**, close it yourself with `close_session`.
   still to decide. Your turn's own answer is delivered into the channel first
   and the channel is archived after it, so the two should not contradict each
   other.
+- **On ticketed work, a merge decides it** (§ When the pull request merges,
+  above): call `close_session` only after the ticket is in its completed state,
+  and not at all while a question about it is waiting on a person.
 - **`prState` is required**, because a closing report that doesn't say where the
   work stands is the thing this exists to prevent: `merged`, `open` (up for
   review, not merged) or `none` (this session produced no pull request). Don't

@@ -151,6 +151,24 @@ test("the merge turn says who merged what where, and to close the session if not
   assert.match(text, /new branch/);
 });
 
+test("the merge turn says to settle the ticket first: close it when nothing is open, ask otherwise", () => {
+  const text = composeClosedTurnText(merged);
+  assert.match(text, /TICKET STATE AFTER THIS PR IS SHIPPED/);
+  assert.match(text, /move the ticket to the team's completed state \(Done\)/);
+  assert.match(text, /confirm the move/);
+  assert.match(text, /non-blocking don't hold it open/);
+  assert.match(text, /don't move the ticket and don't close the session/);
+  assert.match(text, /with your recommendation/);
+  assert.match(text, /If the move fails, say so and leave the session open/);
+  // The ticket comes before the session.
+  assert.ok(text.indexOf("TICKET STATE") < text.indexOf("`close_session`"));
+});
+
+test("the close-unmerged turn doesn't tell the session to close the ticket", () => {
+  const text = composeClosedTurnText({ ...merged, merged: false, mergeSha: undefined });
+  assert.doesNotMatch(text, /completed state|Done/);
+});
+
 test("the close turn says not to reopen, and to ask unless the work was plainly abandoned", () => {
   const text = composeClosedTurnText({ ...merged, merged: false, mergeSha: undefined });
   assert.match(text, /^## Pull request closed without merging/);

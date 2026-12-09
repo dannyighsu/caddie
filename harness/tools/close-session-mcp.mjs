@@ -68,6 +68,7 @@ const tools = [
       "Call it when the work you were asked for is delivered and there is nothing left for this session to do: the branch is pushed, the pull request is open or merged, and you have said so. " +
       "DO NOT call it to tidy up work you might come back to this afternoon, or while anything is still running — archiving is the end of this channel as far as this app is concerned (it cannot be reopened), and work that genuinely resumes on the ticket later opens that ticket's NEXT channel as a new session with its own branch. " +
       "It is the LAST thing you do in a turn. The closing report is the session's final word in the channel, so put in it everything the person needs — what was delivered, where it is, what you verified, anything left over. The channel is archived once this turn's answer has been delivered into it. " +
+      "On ticketed work whose PR has merged, settle the ticket FIRST: if your TICKET STATE section says it can close and nothing needs a human decision, move it to the team's completed state (Done), confirm the move, and say so in the report; if anything is open, or the move failed, don't call this — ask in the turn's answer instead and wait for the reply. " +
       "A pull request that is still open is fine, and `prState` is how you say so: the report then carries a line saying it is unmerged and that review feedback will no longer reach the channel. Don't call `prState: \"merged\"` for a PR you have not seen merged.",
     inputSchema: {
       type: "object",

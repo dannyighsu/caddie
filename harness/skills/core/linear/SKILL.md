@@ -72,7 +72,10 @@ open. That is guidance, not a state machine: you know whether the board is
 telling the truth, so use your judgement about when each move is right, and
 don't close an issue, since review is someone else's call. A coding session you
 opened for a ticket owns these moves for its own work (it has Linear through the
-proxied capability — see `CODING.md`), so don't race it; move the status
+proxied capability — see `CODING.md`), including the last one: when its PR
+merges it moves the ticket to Done if its ticket-state section says it can
+close and nothing needs a human decision, and asks in its channel otherwise. So
+don't race it; move the status
 yourself only for work you are doing in this run, or when the session couldn't.
 
 **Assignee and priority stay alone** unless you're asked to change them, or the
