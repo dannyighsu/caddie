@@ -431,13 +431,48 @@ else's repository. The seeded paths are now listed once, in
 
 | Where | How |
 |---|---|
-| `secureWorkTree`'s staging | `git add -u` for tracked changes, then `git add` with `:(exclude)` pathspecs for new files |
+| `secureWorkTree`'s staging | `git add -u`, then `git add` of the untracked files that aren't seeded, then `git reset` of every seeded path that ended up in the index |
 | the clone | the same paths written into `.git/info/exclude` — by the agent on the turn that clones (`cloud-coding-session`), by the runner before every turn after it |
 
-Both are confined to files git does not already track, so a repo with a
-`config/` or a `.claude/` of its own keeps its edits. And it is `info/exclude`
-rather than a `.gitignore`: a `.gitignore` would be a change to someone else's
-codebase, visible in the diff and in the PR.
+The two differ on paths git *already* tracks, and deliberately. `info/exclude`
+is gitignore semantics, which never apply to a tracked path, so a repo with a
+`config/` or a `.claude/` of its own still shows its changes in the agent's own
+`git status` — a session that means to edit those should see that it did, and
+stage and commit them itself. The staging drops them either way, because the
+launcher writes into those paths before every turn: a *tracked* change under one
+of them is the harness's doing far more often than the turn's, and committing it
+is how a tracked `.claude/skills` symlink was deleted out of MatildaAI/matilda
+and merged to its main. The cost is that an uncommitted edit to the repo's own
+`.claude/` is not rescued; the alternative was corrupting the repo on every turn.
+
+And it is `info/exclude` rather than a `.gitignore`: a `.gitignore` would be a
+change to someone else's codebase, visible in the diff and in the PR.
+
+#### A repo that tracks `.claude/skills` keeps it
+
+The same collision as `settings.json` above, one path over, and a destructive
+one: `mountSkills` assembles a real directory of per-skill symlinks at
+`<workspace>/.claude/skills`, unlinking whatever is already there. MatildaAI/matilda
+tracks that path as a symlink to `../.agents/skills`, so every turn deleted a
+tracked file — and with the staging above only filtering *new* files, the rescue
+committed the deletion and pushed it (matilda#771's restore was undone twelve
+minutes later; #774 merged the deletion).
+
+So the launcher asks git first (`repoOwnedPaths` in `seeded-paths.ts`) and never
+writes over a path the checkout owns — tracked, or an untracked symlink that
+resolves back inside the work tree, which would land the per-skill links in the
+repo's own directory. Three paths are checked: `.claude/skills`,
+`.claude/skills-src` and `.claude/settings.json`.
+
+When the repo owns the skills path the mount **moves to Claude Code's user
+scope**, `$HOME/.claude/skills`, which it auto-loads alongside the project's own.
+Skipping the mount would be simpler and is wrong: a coding session without
+`cloud-coding-session` has no branch discipline, which is the thing keeping a
+container's work alive. In a container `$HOME` is the image's root home and the
+workspace is `/workspace`, so they never collide; the sweep of unwanted entries
+is narrowed there to links this launcher made, since that directory may hold
+skills that are somebody's own. `skills-src` and `settings.json` are simply
+skipped and the loss logged — there is nothing to relocate.
 
 ### And the next turn is told which branch that was
 

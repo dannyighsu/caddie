@@ -6,11 +6,24 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { secureWorkTree, describeSecuredWork } from "./worktree.js";
-import { SEEDED_PATHS, isSeededPath, writeSeededGitExclude } from "./seeded-paths.js";
+import {
+  SEEDED_PATHS,
+  isSeededPath,
+  repoOwnedPaths,
+  writeSeededGitExclude,
+} from "./seeded-paths.js";
 
 let root: string;
 let remote: string;
@@ -295,11 +308,8 @@ describe("secureWorkTree: the agent's seeded home", () => {
     expect(remoteFiles("wip/lane-1")).toEqual(["README", "on-main.txt"]);
   });
 
-  it("still commits changes to a path the repo itself tracks", async () => {
-    // A repo with a `config/` and a `.claude/` of its own. The exclusions are
-    // for untracked seeded copies; a tracked path is the repo's business and
-    // its edits must survive — which is why staging is `add -u` and then `add`,
-    // not one `add -A` with exclusions.
+  /** Commit a repo of its own that happens to use `.claude/` and `config/`. */
+  function repoWithItsOwnSeededDirs(): void {
     mkdirSync(join(ws, "config"), { recursive: true });
     mkdirSync(join(ws, ".claude"), { recursive: true });
     writeFileSync(join(ws, "config", "app.yml"), "theirs: 1");
@@ -308,20 +318,79 @@ describe("secureWorkTree: the agent's seeded home", () => {
     git(ws, "commit", "-q", "-m", "the repo's own config");
     git(ws, "push", "-q", "origin", "main");
     git(ws, "checkout", "-q", "-b", "task");
+  }
+
+  it("leaves a tracked seeded path alone even when it is modified", async () => {
+    // The launcher writes into `.claude/` and `config/` before every turn, so a
+    // *tracked* change under one of them is overwhelmingly the harness's doing
+    // and not the turn's work. The rescue is a backstop against silent loss, and
+    // the harness's own mounts are never that — a session that means to change
+    // the repo's `.claude/` commits it itself. Filtering only untracked files
+    // here is what pushed a deleted `.claude/skills` to MatildaAI/matilda.
+    repoWithItsOwnSeededDirs();
 
     writeFileSync(join(ws, "config", "app.yml"), "theirs: 2");
     writeFileSync(join(ws, ".claude", "settings.json"), '{"theirs":2}');
-    // …and the install's own seeded files land in the same directories.
-    writeFileSync(join(ws, "config", "preferences.md"), "the install's, not theirs");
-    mkdirSync(join(ws, ".claude", "skills"), { recursive: true });
-    writeFileSync(join(ws, ".claude", "skills", "x.md"), "seeded");
+    write("src.ts", "the work the turn actually did");
 
     const work = await secureWorkTree(ws, "lane-1");
 
     expect(work).toMatchObject({ kind: "secured", committed: true });
-    expect(git(remote, "show", "task:config/app.yml")).toBe("theirs: 2");
-    expect(git(remote, "show", "task:.claude/settings.json")).toBe('{"theirs":2}');
-    expect(remoteFiles("task")).toEqual([".claude/settings.json", "README", "config/app.yml"]);
+    // The turn's real work is on the remote; the seeded paths are as main had them.
+    expect(git(remote, "show", "task:src.ts")).toBe("the work the turn actually did");
+    expect(git(remote, "show", "task:config/app.yml")).toBe("theirs: 1");
+    expect(git(remote, "show", "task:.claude/settings.json")).toBe('{"theirs":1}');
+  });
+
+  it("does not stage the deletion of a tracked .claude/skills symlink", async () => {
+    // MatildaAI/matilda tracks `.claude/skills` as a symlink to
+    // `../.agents/skills`. `mountSkills` used to unlink it on every turn and
+    // this rescue staged the deletion, committed it as WIP and pushed it: PR
+    // #771's restore was undone twelve minutes later, and #774 merged the
+    // deletion to main.
+    mkdirSync(join(ws, ".agents", "skills", "theirs"), { recursive: true });
+    writeFileSync(join(ws, ".agents", "skills", "theirs", "SKILL.md"), "the repo's own skill");
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    symlinkSync("../.agents/skills", join(ws, ".claude", "skills"));
+    git(ws, "add", ".agents", ".claude/skills");
+    git(ws, "commit", "-q", "-m", "the repo's tracked skills symlink");
+    git(ws, "push", "-q", "origin", "main");
+    git(ws, "checkout", "-q", "-b", "task");
+
+    // What a launcher that mounts over it leaves behind: the link gone, a real
+    // directory of the agent's own per-skill links in its place.
+    rmSync(join(ws, ".claude", "skills"));
+    mkdirSync(join(ws, ".claude", "skills"), { recursive: true });
+    symlinkSync("/caddie/harness/skills/core/cloud-coding-session",
+      join(ws, ".claude", "skills", "cloud-coding-session"));
+    write("src.ts", "the work the turn actually did");
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    expect(work).toMatchObject({ kind: "secured", branch: "task", committed: true });
+    // Still a symlink on the remote, still pointing where the repo put it.
+    expect(git(remote, "ls-tree", "task", ".claude/skills")).toContain("120000");
+    expect(git(remote, "show", "task:.claude/skills")).toBe("../.agents/skills");
+    // And the agent's own mount was not committed in its place.
+    expect(remoteFiles("task")).toEqual([
+      ".agents/skills/theirs/SKILL.md",
+      ".claude/skills",
+      "README",
+      "src.ts",
+    ]);
+  });
+
+  it("reports clean when the only change is to a tracked seeded path", async () => {
+    repoWithItsOwnSeededDirs();
+    git(ws, "push", "-q", "-u", "origin", "task");
+    writeFileSync(join(ws, ".claude", "settings.json"), '{"the launcher":"was here"}');
+
+    const work = await secureWorkTree(ws, "lane-1");
+
+    // Nothing of the turn's to keep, so nothing is pushed and nothing is said.
+    expect(work.kind).toBe("clean");
+    expect(describeSecuredWork(work)).toBe("");
+    expect(git(remote, "show", "task:.claude/settings.json")).toBe('{"theirs":1}');
   });
 
   it("commits a deletion the turn made", async () => {
@@ -333,6 +402,68 @@ describe("secureWorkTree: the agent's seeded home", () => {
 
     expect(work).toMatchObject({ kind: "secured", committed: true });
     expect(remoteFiles("task")).toEqual([]);
+  });
+});
+
+/**
+ * The launcher's half of the fix: a path the checkout owns is never the
+ * harness's to write over. Real git, for the same reason the rest of this file
+ * uses it — the question is what the index actually says.
+ */
+describe("repoOwnedPaths", () => {
+  const ASKED = [".claude/skills", ".claude/skills-src", ".claude/settings.json"];
+
+  it("owns nothing when the workspace isn't a repo — every orchestrator run", async () => {
+    const plain = mkdtempSync(join(tmpdir(), "not-a-repo-"));
+    try {
+      mkdirSync(join(plain, ".claude"), { recursive: true });
+      writeFileSync(join(plain, ".claude", "settings.json"), "{}");
+      expect(await repoOwnedPaths(plain, ASKED)).toEqual(new Set());
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it("claims a tracked symlink — matilda's `.claude/skills -> ../.agents/skills`", async () => {
+    mkdirSync(join(ws, ".agents", "skills"), { recursive: true });
+    writeFileSync(join(ws, ".agents", "skills", "SKILL.md"), "x");
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    symlinkSync("../.agents/skills", join(ws, ".claude", "skills"));
+    git(ws, "add", ".agents", ".claude/skills");
+
+    expect(await repoOwnedPaths(ws, ASKED)).toEqual(new Set([".claude/skills"]));
+  });
+
+  it("claims a tracked directory by what is beneath it", async () => {
+    mkdirSync(join(ws, ".claude", "skills", "theirs"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "skills", "theirs", "SKILL.md"), "x");
+    git(ws, "add", ".claude/skills/theirs/SKILL.md");
+
+    expect(await repoOwnedPaths(ws, ASKED)).toEqual(new Set([".claude/skills"]));
+  });
+
+  it("claims an untracked symlink that resolves back into the work tree", async () => {
+    // Writing per-skill links *through* it would land them in the repo's own
+    // directory, which is an edit to someone else's codebase either way.
+    mkdirSync(join(ws, ".agents", "skills"), { recursive: true });
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    symlinkSync("../.agents/skills", join(ws, ".claude", "skills"));
+
+    expect(await repoOwnedPaths(ws, ASKED)).toEqual(new Set([".claude/skills"]));
+  });
+
+  it("leaves the harness's own mounts alone", async () => {
+    // What the launcher itself left there last turn: links out of the workspace,
+    // and a real assembled directory. None of it is the repo's.
+    mkdirSync(join(ws, ".claude", "skills"), { recursive: true });
+    symlinkSync(join(root, "elsewhere"), join(ws, ".claude", "skills-src"));
+    symlinkSync(join(root, "settings.json"), join(ws, ".claude", "settings.json"));
+
+    expect(await repoOwnedPaths(ws, ASKED)).toEqual(new Set());
+  });
+
+  it("asks nothing of git when asked for nothing", async () => {
+    expect(await repoOwnedPaths(ws, [])).toEqual(new Set());
   });
 });
 

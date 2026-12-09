@@ -136,10 +136,19 @@ branches mid-session, the next turn is pointed at the new one.
 **Before you write your final message**, make the work survive:
 
 ```bash
-git add -A
-git commit -m "<what changed>"   # WIP is fine; existing beats tidy
+git status --short                      # read it; stage what is yours
+git add <the paths you changed>         # not `-A` — see below
+git commit -m "<what changed>"          # WIP is fine; existing beats tidy
 git push -u origin <task-branch>
 ```
+
+**Stage the paths you changed, never `git add -A`.** The same rule as
+`repo-mount`, and it bites harder here: your home shares the workspace root with
+the checkout, so `-A` sweeps up anything of yours that `.git/info/exclude`
+doesn't name — and it stages the harness's own edits to `.claude/`, which is how
+a repo that tracks `.claude/skills` had that file deleted by a session's commit.
+Read `git status --short` and stage from it. If a change you don't recognise is
+in there, it isn't yours to commit.
 
 **This push is expected to work.** Pushing your own clone is allowed — the only
 repo a push is refused for is the live caddie checkout the harness itself runs
