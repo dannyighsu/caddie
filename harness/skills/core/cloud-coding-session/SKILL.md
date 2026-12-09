@@ -322,8 +322,9 @@ where the ticket stands has the full list. Keep it true as review changes the PR
 (`mcp__mcp-proxy__<capability>__…`): In Progress belongs at the moment you
 started executing, and In Review here, once the PR is up — or once the *last*
 PR is up, when the work needs more than one. `CODING.md` has the rest, including
-what to do when a status move fails. Don't close the ticket yourself — the
-section above is how you say it *could* be closed.
+what to do when a status move fails. Don't close the ticket while the PR is
+open — the section above is how you say it *could* be closed, and the merge is
+when you act on it (next section).
 
 ## Closing the session when the work is done
 
@@ -343,6 +344,19 @@ It takes no channel — the session is this one, supplied by the harness — so 
 can only ever close your own. The report is the session's last word in the
 channel, so put in it what the person needs rather than leaving it in a final
 message they will read above an archived channel.
+
+**When the PR merges on ticketed work, the ticket comes first.** Reread the
+ticket-state section as it stands on the merged PR. If it says *yes* and nothing
+in it or in review needs a human decision, move the ticket to the team's
+completed state (Done), read it back to confirm, say so in the report, then call
+`close_session` — explicitly non-blocking follow-ups don't hold it open; list
+them in the report. If anything *is* open — the section says *no* or is unsure,
+a decision only a human can make, scope that may or may not belong to the
+ticket — don't move the ticket and don't call `close_session`: make the turn's
+answer the question, short and with your recommendation, and act on the reply
+next turn. If the status move fails, say so and leave the session open rather
+than archiving with the ticket silently in the wrong state. `CODING.md` § When
+the pull request merges has the whole rule.
 
 **Closing with the PR still open is allowed**, and `prState: "open"` puts a line
 in the report saying it is unmerged. But a review on that PR, and a CI failure on

@@ -779,6 +779,12 @@ export function composeCiStopNotice(run: WorkflowRunEvent, cap: number): string 
  * outstanding, then close the session itself (`close_session`, MAT-182), which
  * is how its channel gets archived with a report in it.
  *
+ * On ticketed work the ticket is settled first. Sessions used to close
+ * themselves and leave the ticket In Review for a person to close by hand, even
+ * when the PR's own ticket-state section said it could close. Now: nothing open
+ * means the session moves the ticket to Done, then closes; anything open means
+ * it asks, and neither the ticket nor the session is closed until the answer.
+ *
  * A close without a merge is the opposite: somebody turned the work down, or
  * superseded it, and the session cannot tell which. It is told not to reopen
  * or re-push on its own and to ask — unless the conversation already says the
@@ -811,6 +817,17 @@ export function composeClosedTurnText(pr: PullRequestClosedEvent): string {
       "This is usually where the session's work ends. Check whether anything you were asked " +
         "for is still outstanding — another pull request of this session still open, a " +
         "follow-up you said you would do, a ticket status that is yours to move.",
+      "",
+      "If this work has a ticket, settle it before anything else (`CODING.md` § When the pull " +
+        "request merges). Reread the `## TICKET STATE AFTER THIS PR IS SHIPPED` section as it " +
+        "stands on the merged PR. If it says the ticket can close and nothing in it or in review " +
+        "needs a human decision, move the ticket to the team's completed state (Done) with the " +
+        "tracker's tools, confirm the move, and say so in the closing report — follow-ups it " +
+        "calls non-blocking don't hold it open; list them in the report. If anything is open — " +
+        "the section says no or is unsure, a decision only a human can make, scope that may or " +
+        "may not belong to this ticket — don't move the ticket and don't close the session: make " +
+        "this turn's answer the question, short and with your recommendation, and act on the " +
+        "reply next turn. If the move fails, say so and leave the session open.",
       "",
       "If nothing is left, close the session with `close_session` (`prState: merged`): that is " +
         "the last thing you do this turn, and its report is the session's final word. If " +
