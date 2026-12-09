@@ -87,6 +87,13 @@ export interface PendingBackgroundWork {
 const BACKGROUND_AGENT_TOOLS = new Set(["Agent", "Task"]);
 
 /**
+ * Tools that end a background task outright. Naming a task id from one of these
+ * accounts for it however little of its output was read — the agent decided it
+ * was done with it, which is a decision and not an oversight.
+ */
+const STOP_TOOLS = new Set(["TaskStop", "KillShell", "KillBash"]);
+
+/**
  * Id fields the engine uses for a registered background task, in the order we
  * trust them. `backgroundTaskId` is the verified one for a shell; the others
  * appear on the task-registering tools in the CLI's schema (`Monitor`,
@@ -151,8 +158,14 @@ function labelFor(tool: string, input: Record<string, unknown>): string {
  * - a task notification for its id carrying a terminal `<status>`, which means
  *   the engine delivered the completion into the conversation and the model was
  *   given it;
- * - a later tool call that names its id or its output path: `BashOutput`,
- *   `KillShell`, `TaskStop`, or a plain `Read` of the output file;
+ * - a `BashOutput` on it whose own result reported a terminal status, which is
+ *   the result being read;
+ * - an explicit stop (`TaskStop`, `KillShell`) naming its id — the agent decided
+ *   it was done with it, and a decision is not an oversight;
+ * - any later tool call naming its **output path**: a `Read` of the file, or a
+ *   `grep` of it. Weaker than the others, since the file may still be being
+ *   written, but an agent that went to the file did go after the result, and
+ *   treating that as stranded would nudge every turn that tails a log;
  * - for a subagent whose id the engine never reported, any terminal task
  *   notification delivered after it — the weakest of the rules, and chosen
  *   deliberately so that a collected subagent does not provoke a continuation
@@ -165,8 +178,15 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
   const launches: Launch[] = [];
   /** tool_use id -> the call, for labelling and for spotting uncollected ones. */
   const toolUses = new Map<string, ToolUse>();
-  /** Every id or path named by a tool call, other than the launch's own. */
-  const referenced = new Set<string>();
+  /**
+   * Task ids named by a stop tool. Kept apart from `pathReferences` because a
+   * bare mention of an id is not collection: a `BashOutput` on a shell that is
+   * still running is a glance, and ending the turn after one is the original
+   * failure rather than a resolution of it.
+   */
+  const stopped = new Set<string>();
+  /** Every string any tool call named, matched only against output paths. */
+  const pathReferences = new Set<string>();
   /** Task ids whose completion was delivered into the conversation. */
   const notified = new Set<string>();
   /** Whether any terminal notification arrived at all. */
@@ -197,13 +217,14 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
         if (!id || !name) continue;
         const input = asRecord(block.input) ?? {};
         toolUses.set(id, { id, name, input });
-        // Anything this call named, so a later BashOutput / Read / TaskStop
-        // counts as having gone back for the result. The launching call cannot
-        // name its own task id (the engine mints it afterwards), so there is no
-        // need to exclude it.
+        // Anything this call named. The launching call cannot name its own task
+        // id (the engine mints it afterwards), so there is no need to exclude
+        // it from either set.
         for (const value of Object.values(input)) {
           const s = str(value);
-          if (s) referenced.add(s);
+          if (!s) continue;
+          pathReferences.add(s);
+          if (STOP_TOOLS.has(name)) stopped.add(s);
         }
       }
       continue;
@@ -267,11 +288,15 @@ export function pendingBackgroundWork(jsonl: string): PendingBackgroundWork[] {
   for (const launch of launches) {
     const call = toolUses.get(launch.toolUseId);
     const resolvedById = Boolean(
-      launch.id && (notified.has(launch.id) || referenced.has(launch.id))
+      launch.id && (notified.has(launch.id) || stopped.has(launch.id))
     );
+    // Substring rather than equality: the path is usually an argument inside a
+    // longer command (`tail -f /tmp/.../abc.output`, or a `grep` of it), so an
+    // exact match would only ever catch a bare `Read`. Verified against a real
+    // transcript, where exactly that near-miss happened.
     const resolvedByPath = Boolean(
       launch.outputPath &&
-        (referenced.has(launch.outputPath) || notified.has(launch.outputPath))
+        [...pathReferences].some((ref) => ref.includes(launch.outputPath!))
     );
     // A subagent the engine gave us no id for: the only evidence available is
     // that *something* reported back. Weak on purpose — see the doc comment.

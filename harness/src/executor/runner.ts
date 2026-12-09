@@ -226,14 +226,14 @@ interface TurnOutcome {
 }
 
 /**
- * Await `work`, or give up when `budgetMs` runs out.
+ * Await `work`, or give up when `budgetMs` runs out. Exported for tests.
  *
  * Abandoning a turn leaves it running in an engine process that is closed a
  * moment later, so the rejection that follows has nobody to report it to —
  * hence the swallow. What must not happen is the loop holding the run open past
  * its wall-clock ceiling waiting for a nudge turn it asked for.
  */
-async function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | null> {
+export async function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | null> {
   let timer: NodeJS.Timeout | undefined;
   const expired = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), budgetMs);
