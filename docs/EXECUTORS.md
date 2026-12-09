@@ -436,6 +436,28 @@ conversation: its continuity *between* turns comes from the exported transcript
 and `--resume` above, not from a process that stays alive. A container may sleep
 between turns, and nothing is held open across that.
 
+That one-shot path is where an ephemeral conversation's `--resume` is decided,
+and `portal/lib/session-resume.ts` is the decision. It is one answer with two
+consequences — the session id the run launches with, **and** which prompt it
+carries — because they cannot be chosen separately: a resumed run sent the
+rendered thread replays the conversation at an engine that already lived
+through it, and a cold run sent only the new message is an agent answering a
+reply to something it has never seen. So the turn is resumed only when all
+three hold, and otherwise runs cold with the thread rendered in:
+
+- the conversation has a `session_id` from a previous run;
+- `conversations.session_key` equals this message's key — the same
+  `sessionKeyOf` string a live session is gated on ([SESSIONS.md](SESSIONS.md)
+  § Who may use an existing session), so a session a team member started is
+  never continued for a guest;
+- and this machine actually has the transcript (`hasTranscript`, the same
+  question `exportSession` answers moments later).
+
+A refusal is logged with its reason and the turn still runs. The session id and
+its key are written together after the run, from the executor the run landed on
+rather than the one it was launched with — a first turn has nothing pinned yet,
+so storing the launch key would refuse every second turn.
+
 **Within** a turn, though, there is a process: the container holds `claude` for
 the run's whole duration, and since MAT-177 it holds it as a streaming session
 (`launchSession` inside `harness/src/executor/runner.ts`) rather than a one-shot
@@ -535,7 +557,8 @@ delivers the answer:
 |---|---|---|
 | Delivery mode | `tool` — the agent calls `reply()` mid-run | `auto` — the run's final text *is* the reply |
 | Who posts to the channel | the control API, during the run | the portal, when the run returns |
-| Mid-turn steering | yes, live session | no; each message is its own run, resumed by session id |
+| Mid-turn steering | yes, live session | yes, over `POST /run/{runId}/steer` into the container's own session |
+| Between turns | the process stays open | each message is its own run, resumed by session id from the exported transcript |
 
 `portal/lib/messaging.ts` forces `auto` for a conversation pinned to
 `ephemeral`. That also makes the prompt correct, because `assembleInboundPrompt`
