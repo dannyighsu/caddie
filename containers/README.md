@@ -339,9 +339,10 @@ cd ../caddie-preview-test/containers/worker && pnpm install --ignore-workspace
 
 # 2. A staging config next to the real one (the image path is relative to it).
 #    The script names the Worker and its container application
-#    caddie-runner-preview-test, sets the preview route, and DROPS the R2
-#    binding: that bucket is production's, and nothing in the check may write
-#    to it. The output is git-ignored.
+#    caddie-runner-preview-test, sets the preview route, keeps workers.dev on
+#    (the verifier uses it, and wrangler disables it for a config with routes),
+#    and DROPS the R2 binding: that bucket is production's, and nothing in the
+#    check may write to it. The output is git-ignored.
 node scripts/staging-config.mjs preview-test.<zone> <zone>
 
 # 3. Deploy it, then its secrets

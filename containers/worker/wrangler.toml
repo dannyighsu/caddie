@@ -6,6 +6,11 @@
 name = "caddie-runner"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
+# The orchestrator reaches this Worker at its workers.dev URL
+# (EXECUTOR_ENDPOINT). wrangler turns workers.dev off for any config with
+# `routes` unless this is set, so without it, uncommenting the preview route
+# below would cut every cloud run off at the next deploy.
+workers_dev = true
 
 [[durable_objects.bindings]]
 name = "CADDIE_RUNNER"

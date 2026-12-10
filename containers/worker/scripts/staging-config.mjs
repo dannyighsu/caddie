@@ -17,7 +17,13 @@
  *     snapshot bucket, and the staging Worker (and the agent run it hosts)
  *     must not be able to write to it. Without it `dev-env` builds in full,
  *     which the check never needs anyway;
- *   - the preview route is set to `*.<suffix>/*` on `<zone>`.
+ *   - the preview route is set to `*.<suffix>/*` on `<zone>`;
+ *   - `preview_urls = false`, which otherwise defaults on alongside
+ *     workers.dev and adds per-version URLs nothing here needs.
+ *
+ * `workers_dev = true` comes from wrangler.toml and must stay: the verifier
+ * drives the Worker at its workers.dev URL, and wrangler turns workers.dev off
+ * for a config with routes unless it is set.
  *
  * Written next to wrangler.toml because the image path is relative to the
  * config file. Never commit the output.
@@ -67,14 +73,19 @@ for (const line of lines) {
   // A top-level key: it has to come before the first [table], or TOML files it
   // under that table. Right after compatibility_date is before all of them.
   if (/^compatibility_date\s*=/.test(line)) {
-    out.push(`routes = [`, `  { pattern = "*.${suffix}/*", zone_name = "${zone}" },`, `]`);
+    out.push(
+      `preview_urls = false`,
+      `routes = [`,
+      `  { pattern = "*.${suffix}/*", zone_name = "${zone}" },`,
+      `]`
+    );
   }
 }
 const text = `${out.join("\n").trimEnd()}\n`;
 
-if (!renamed || !containerNamed || !text.includes(`pattern = "*.${suffix}/*"`) || /\[\[r2_buckets\]\]|caddie-dev-env-cache"/.test(text.replace(/^#.*$/gm, ""))) {
+if (!renamed || !containerNamed || !text.includes(`pattern = "*.${suffix}/*"`) || !/^workers_dev = true$/m.test(text) || /\[\[r2_buckets\]\]|caddie-dev-env-cache"/.test(text.replace(/^#.*$/gm, ""))) {
   console.error("wrangler.toml no longer has the shape this script expects; refusing to write a staging config");
   process.exit(1);
 }
 writeFileSync(resolve(dir, "wrangler.staging.toml"), text);
-console.log(`wrote wrangler.staging.toml: Worker and container app "${name}", route *.${suffix}/* on ${zone}, no R2 binding`);
+console.log(`wrote wrangler.staging.toml: Worker and container app "${name}", route *.${suffix}/* on ${zone}, workers.dev on, no R2 binding`);
