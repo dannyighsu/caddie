@@ -1,0 +1,32 @@
+name: "Executor Worker: Test"
+
+on:
+  pull_request:
+    paths:
+      - "containers/worker/**"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: containers/worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: containers/worker/pnpm-lock.yaml
+
+      # Its own lockfile, outside the workspace: the Worker is deployed from here.
+      - run: pnpm install --frozen-lockfile --ignore-workspace
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test

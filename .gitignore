@@ -160,3 +160,6 @@ artifacts/.dev.vars
 /.claude/skills/
 /.claude/skills-src
 /config/
+
+# The preview end-to-end check's staging config (scripts/staging-config.mjs).
+containers/worker/wrangler.staging.toml

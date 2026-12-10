@@ -45,6 +45,17 @@
  * claim the kernel enforces, where a route that merely skips an auth check is
  * one line away from being wrong. See harness/src/executor/control-broker.ts
  * and MAT-161.
+ *
+ * **Previews ride the same loopback listener.** `expose_preview` posts to
+ * `POST /preview` there, and the runner — not the agent's turn — starts and owns
+ * the app's process, registers its port with the Worker and answers with the
+ * URL. Answered here rather than brokered: nothing about it needs the
+ * orchestrator, and the Worker learns which lane is asking from the container's
+ * own outbound request. See harness/src/executor/preview.ts and MAT-179.
+ *
+ *   POST   /preview         {port, command, cwd?, env?, readyTimeoutMs?}
+ *   GET    /preview         -> { previews: [...] }
+ *   DELETE /preview/{port}  -> { stopped }
  */
 
 import { createServer } from "node:http";
@@ -54,6 +65,7 @@ import {
   createLauncher,
   createRunner,
   createRuntime,
+  createPreviewManager,
   installGracefulShutdown,
   CONTROL_POLL_HOLD_MS,
 } from "../../harness/dist/index.js";
@@ -114,6 +126,11 @@ const runner = createRunner({
 // which is how the claude child died of a redeploy while this process carried on
 // as if nothing had happened.
 const shutdown = installGracefulShutdown({ runner });
+
+// The processes behind preview URLs. Children of this process rather than of a
+// turn, so a preview outlives the turn that exposed it; they die with the
+// container, which is the intended lifetime.
+const previews = createPreviewManager({ workspace: WORKSPACE });
 
 function authorized(req) {
   const header = req.headers.authorization ?? "";
@@ -259,6 +276,26 @@ const server = createServer(async (req, res) => {
  */
 const controlServer = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://control.local");
+
+  if (url.pathname === "/preview" && req.method === "POST") {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return json(res, 400, { error: `unparseable request: ${err.message}` });
+    }
+    const result = await previews.expose(body ?? {});
+    if (result.ok) console.log(`[Runner] Preview on :${result.port} -> ${result.url} (ready: ${result.ready})`);
+    return json(res, result.ok ? 200 : result.status, result);
+  }
+  if (url.pathname === "/preview" && req.method === "GET") {
+    return json(res, 200, { previews: previews.list() });
+  }
+  if (url.pathname.startsWith("/preview/") && req.method === "DELETE") {
+    const port = Number(url.pathname.slice("/preview/".length));
+    return json(res, 200, { stopped: await previews.stop(port) });
+  }
+
   if (req.method !== "POST" || url.pathname !== "/control") {
     return json(res, 404, { error: "not found" });
   }
