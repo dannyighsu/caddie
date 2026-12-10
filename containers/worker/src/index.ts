@@ -93,11 +93,17 @@ export class CaddieRunner extends Container<Env> {
   // The dev-env snapshot cache (docs/DEV-ENV.md, "Kept snapshots"). Plain HTTP
   // only, which is all `dev-env` speaks to it: intercepting HTTPS would mean
   // every container trusting Cloudflare's CA for all of its traffic.
-  static outboundByHost = {
-    [DEV_ENV_CACHE_HOST]: (request: Request, env: Env) => devEnvCache(request, env),
-    [PREVIEW_CONTROL_HOST]: (request: Request, env: Env, ctx: { containerId: string }) =>
-      previewControl(request, env, ctx.containerId),
-  };
+  // Assigned, not declared: a `static outboundByHost = …` field *defines* an own
+  // property that hides the base class's static setter, so the library's
+  // handler registry stays empty and every intercepted request falls through
+  // to the internet (530 for these made-up hosts).
+  static {
+    this.outboundByHost = {
+      [DEV_ENV_CACHE_HOST]: (request: Request, env: Env) => devEnvCache(request, env),
+      [PREVIEW_CONTROL_HOST]: (request: Request, env: Env, ctx: { containerId: string }) =>
+        previewControl(request, env, ctx.containerId),
+    };
+  }
 
   /**
    * Preview traffic is answered by `previewFetch`, which reaches the running
