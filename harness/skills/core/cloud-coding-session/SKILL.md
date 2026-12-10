@@ -189,6 +189,14 @@ wait for it in this turn and act on what it says** — poll it, read its output,
 and let what it found change what you do next. That is the whole reason to
 have started it.
 
+**Waiting for it is not a reason to stay silent.** Once the implementation is
+written and pushed and what is left is waiting — the suite, the pull request's
+checks, a review subagent — call `post_update` once, *before* you start
+waiting: what you changed, the branch or the pull request's full URL, and what
+you are now waiting on. Then wait, collect the result, and act on it as above.
+That one update is not a progress log (`CODING.md` § Mid-turn); it is how the
+person learns the work is done without sitting through the length of a CI run.
+
 **Never end a turn with "I'll report back when X finishes."** Nothing will wake
 you up. The suite's result is never read, the findings are never acted on, the
 pull request is never opened, and the session sits silent until a person
@@ -468,8 +476,9 @@ open and close it when that is done. If you are unsure, don't close:
   else's: the tracker, when the profile proxies it — read and comment on your
   own ticket and move its status — `close_session`, which closes this session
   (above), and `post_update`, a rare mid-turn line in this session's own
-  channel (blocked, something unexpected, a decision taken, the PR opened —
-  never a progress log; `CODING.md` § Mid-turn). None can reach another ticket,
+  channel (blocked, something unexpected, a decision taken, the PR opened,
+  the implementation done while you wait on checks — never a progress log;
+  `CODING.md` § Mid-turn). None can reach another ticket,
   session or channel.
 - Headless chromium only — no persistent profile, no logged-in browser
   sessions. Enough to screenshot a UI change (see above); not enough to drive

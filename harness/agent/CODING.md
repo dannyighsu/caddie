@@ -232,7 +232,14 @@ can't point it anywhere else. It is for:
 - **something unexpected** that changes the task — it is bigger, smaller, or
   not what the brief assumed;
 - **a decision you took** on their behalf that they may want to reverse;
-- **the pull request is open** — its full URL.
+- **the pull request is open** — its full URL;
+- **the implementation is done and you are now waiting** on something slow — a
+  test suite, CI checks on the pull request, a background subagent. Post it
+  once, when the change is written and pushed: what you changed, where it is
+  (the branch or the pull request's URL), and what you are waiting on. Don't
+  hold it until the checks pass. The person should not sit in silence for the
+  length of a CI run to learn that the work itself is finished; the final
+  answer still reports how the checks came out.
 
 It is not a progress log. Never "starting on X", "running the tests now",
 "still working", or your plan restated; most turns should post nothing. At most
