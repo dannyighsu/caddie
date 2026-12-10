@@ -68,6 +68,8 @@ import {
   createPreviewManager,
   harnessOwnedNames,
   loadAgentSecrets,
+  laneStateHooks,
+  LANE_STATE_URL_ENV,
   installGracefulShutdown,
   CONTROL_POLL_HOLD_MS,
 } from "../../harness/dist/index.js";
@@ -121,6 +123,13 @@ const runner = createRunner({
   // What the run's `reply` and `email_team` post to, injected into the run's
   // environment as CADDIE_CONTROL_URL.
   controlUrl: `http://127.0.0.1:${CONTROL_PORT}/control`,
+  // The lane's disk, saved to R2 after every turn and restored on a cold
+  // start, through the Worker (`lane-state.internal`, which the image names in
+  // LANE_STATE_URL). Unset — a runner outside the image — means neither
+  // happens. Never fatal: see harness/src/executor/lane-state.ts and MAT-194.
+  laneState: process.env[LANE_STATE_URL_ENV]
+    ? laneStateHooks({ url: process.env[LANE_STATE_URL_ENV], workspace: WORKSPACE })
+    : undefined,
 });
 
 // Installed before anything listens, so there is no window in which a signal

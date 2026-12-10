@@ -178,3 +178,11 @@ describe("the harness-owned names", () => {
     expect(names.has("BEDROCK_REGION")).toBe(false);
   });
 });
+
+describe("dev-env stop", () => {
+  it("needs no manifest and says when nothing was running", () => {
+    const r = devEnv(["stop"]);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("stopped: nothing was running");
+  });
+});

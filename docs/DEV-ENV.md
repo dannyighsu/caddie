@@ -245,10 +245,19 @@ testing against the old build.
   install's export policy, and an app sees only what the manifest's `secrets`
   lists of that ([Secrets](#secrets)). The dev environment is for tests, local
   services and previews, not a staging deploy.
-- **Survive a sleep.** Services, data and the setup stamp live on the
-  container's disk and die with it, like the checkout. The agent re-clones and
-  runs `up` again, which is why setup has to be repeatable. A step with a
-  `cache` restores its kept snapshot then; every other step runs again.
+- **Survive a sleep, on its own.** Services, data and the setup stamp live on
+  the container's disk and die with it, like the checkout. What brings them
+  back is the runner (MAT-194). At the end of each turn it runs `dev-env stop`,
+  saves `/var/lib/dev-env` and the workspace to R2, and runs `up` again. On the
+  next cold start it restores both before the turn, and its `up` restarts the
+  services and finds the setup stamp, so setup is skipped. The restore is used
+  only when the saved checkout matches the pushed branch
+  ([EXECUTORS.md § Resume](EXECUTORS.md#resume)). When there is no saved state,
+  or it doesn't match, the agent re-clones and runs `up` from scratch, which is
+  why setup still has to be repeatable. A step with a `cache` restores its kept
+  snapshot then; every other step runs again. Saved state expires about three
+  days after a lane's last turn, and processes never survive: a preview has to
+  be exposed again.
 
 On the `persistent` executor none of this applies. The orchestrator has Docker,
 and a repo's own `make db` works there.

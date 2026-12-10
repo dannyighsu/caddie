@@ -1542,3 +1542,136 @@ describe("commitIdentity", () => {
     expect(commitIdentity({ login: "octo", id: 42, name: "  " }).name).toBe("octo");
   });
 });
+
+/**
+ * The lane's disk cache, as the runner drives it (MAT-194). What save and
+ * restore do is lane-state.test.ts; what matters here is *when*: a restore
+ * only on a cold container's first run, into an empty workspace, for a session
+ * with a branch; a save after every finished turn, never before its result is
+ * reported; and no run starting underneath a save still in flight.
+ */
+describe("the runner's lane state", () => {
+  function hooks() {
+    const calls: string[] = [];
+    return {
+      calls,
+      laneState: {
+        async save() {
+          calls.push("save");
+          return { saved: true as const, bytes: 1, archiveMs: 0, uploadMs: 0 };
+        },
+        async restore(branch: string) {
+          calls.push(`restore ${branch}`);
+          return { restored: false as const, reason: "test" };
+        },
+      },
+    };
+  }
+
+  async function runOnce(runner: ReturnType<typeof makeRunner>, branch?: string) {
+    const runId = runner.start({ input: serializeInput({ ...input, branch }), env: {} } as RunRequest);
+    expect(runId).toBeTruthy();
+    for (let i = 0; i < 300 && runner.status(runId!)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runner.status(runId!)?.status).toBe("done");
+    // Let the save that follows the result begin.
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  it("restores on a cold start into an empty workspace, once, and saves after every turn", async () => {
+    const empty = mkdtempSync(join(tmpdir(), "runner-cold-"));
+    try {
+      const { calls, laneState } = hooks();
+      const runner = createRunner({
+        agentDir: join(root, "agent"),
+        workspace: empty,
+        home: root,
+        launcher: {
+          launch: async () => {
+            calls.push("launch");
+            return ok("done");
+          },
+        },
+        laneState,
+      });
+      await runOnce(runner, "fix-the-bug");
+      await runOnce(runner, "fix-the-bug");
+      expect(calls).toEqual(["restore fix-the-bug", "launch", "save", "launch", "save"]);
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
+  });
+
+  it("doesn't restore over a checkout, or for a session with no branch yet", async () => {
+    const withCheckout = hooks();
+    await runOnce(
+      createRunner({
+        agentDir: join(root, "agent"),
+        workspace: ws,
+        home: root,
+        launcher: { launch: async () => ok("done") },
+        laneState: withCheckout.laneState,
+      }),
+      "fix-the-bug"
+    );
+    expect(withCheckout.calls).toEqual(["save"]);
+
+    const empty = mkdtempSync(join(tmpdir(), "runner-cold-"));
+    try {
+      const firstTurn = hooks();
+      await runOnce(
+        createRunner({
+          agentDir: join(root, "agent"),
+          workspace: empty,
+          home: root,
+          launcher: { launch: async () => ok("done") },
+          laneState: firstTurn.laneState,
+        })
+      );
+      expect(firstTurn.calls).toEqual(["save"]);
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
+  });
+
+  it("reports the result before the save finishes, and holds the next run until it does", async () => {
+    const order: string[] = [];
+    let releaseSave!: () => void;
+    const saveHeld = new Promise<void>((r) => (releaseSave = r));
+    const runner = createRunner({
+      agentDir: join(root, "agent"),
+      workspace: ws,
+      home: root,
+      launcher: {
+        launch: async () => {
+          order.push("launch");
+          return ok("done");
+        },
+      },
+      laneState: {
+        async save() {
+          order.push("save started");
+          await saveHeld;
+          order.push("save finished");
+          return { saved: true, bytes: 1, archiveMs: 0, uploadMs: 0 };
+        },
+        async restore() {
+          return { restored: false, reason: "test" };
+        },
+      },
+    });
+    // The first turn's result is "done" while its save is still running.
+    await runOnce(runner);
+    expect(order).toEqual(["launch", "save started"]);
+
+    const second = runner.start({ input: serializeInput(input), env: {} } as RunRequest);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(order).toEqual(["launch", "save started"]);
+    releaseSave();
+    for (let i = 0; i < 300 && runner.status(second!)?.status !== "done"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(order.slice(0, 4)).toEqual(["launch", "save started", "save finished", "launch"]);
+  });
+});

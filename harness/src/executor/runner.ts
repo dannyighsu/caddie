@@ -33,6 +33,11 @@
  *      name and hand it back on the next turn — the agent remembering it is
  *      exactly what must not be depended on.
  *   8. Export the transcript so the result can carry it home.
+ *   9. After the result is reported, save the lane's disk — the checkout and
+ *      `dev-env`'s state — so a cold start can restore it instead of
+ *      re-cloning; and on a cold start, restore it before step 4, if it agrees
+ *      with the pushed branch. A cache of the branch, never a substitute for
+ *      it: see ./lane-state.ts and MAT-194.
  *
  * It also holds the **control broker** — the queue a run's `reply` or
  * `email_team` lands in, drained by the orchestrator's own poll and answered
@@ -92,6 +97,7 @@
  */
 
 import { mkdir, readFile, writeFile } from "fs/promises";
+import { existsSync } from "fs";
 import { resolve } from "path";
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
@@ -138,6 +144,7 @@ import {
 import { trustWorkspace } from "./workspace-trust.js";
 import { writeSeededGitExclude } from "./seeded-paths.js";
 import { stampSessionPullRequests } from "./session-marker.js";
+import type { LaneStateHooks } from "./lane-state.js";
 
 export interface RunnerConfig {
   /** The launcher, built for this container's agent dir and workspace. */
@@ -196,6 +203,15 @@ export interface RunnerConfig {
    * `SIGNAL_RACE_MS`; settable so a test can make the ordinary-crash case fast.
    */
   signalRaceMs?: number;
+  /**
+   * The lane's disk cache across container sleeps (MAT-194), or nothing —
+   * which is every runner outside a container with `LANE_STATE_URL` set, and
+   * behaves exactly as before. With it, every finished turn is followed by a
+   * save, and the first run of this process restores the saved state when the
+   * workspace has no checkout and the session has a branch to check it
+   * against. Neither ever fails a run. See ./lane-state.ts.
+   */
+  laneState?: LaneStateHooks;
 }
 
 /**
@@ -507,10 +523,22 @@ export function createRunner(config: RunnerConfig) {
     continuationFloorMs = MIN_CONTINUATION_BUDGET_MS,
     heldSessionIdleMs = DEFAULT_HELD_SESSION_IDLE_MS,
     signalRaceMs = SIGNAL_RACE_MS,
+    laneState,
   } = config;
 
   const runs = new Map<string, TrackedRun>();
   const control = createControlBroker();
+
+  /**
+   * The lane's disk cache (./lane-state.ts). `restoreTried` makes the restore a
+   * cold-start thing: only the first run this process executes is a candidate,
+   * because every later one finds the disk the previous turn left. `saving` is
+   * the save a finished turn started, which the next run waits out before it
+   * touches the workspace — the save stops the dev environment's services and
+   * reads the tree, and a run must not start underneath it.
+   */
+  let restoreTried = false;
+  let saving: Promise<void> | null = null;
 
   /** Each run's `execute`, while it is in flight — what `interrupt()` waits on. */
   const executing = new Map<string, Promise<void>>();
@@ -981,6 +1009,8 @@ export function createRunner(config: RunnerConfig) {
 
   /** Execute one run to completion. Never throws: a crash is a failed result. */
   async function execute(runId: string, request: RunRequest): Promise<void> {
+    // The previous turn's save, still running. It never rejects.
+    if (saving) await saving;
     let input = reviveInput(request.input);
     let result: AgentResult;
     // The run's wall-clock ceiling, as a moment rather than a duration, so the
@@ -1004,6 +1034,19 @@ export function createRunner(config: RunnerConfig) {
       // After materializeEnv, which is what puts GH_TOKEN in `process.env`.
       await setupGitCredential();
       await setupGitIdentity();
+      // A cold container: put back what the lane saved at the end of its last
+      // turn, before anything else looks at the workspace. After the
+      // credential, because deciding whether the saved checkout is still good
+      // means fetching the branch. Only when the session has a branch — a first
+      // turn has nothing saved worth checking — and the workspace has no
+      // checkout yet. Never throws; a restore that doesn't happen is today's
+      // fresh clone.
+      if (laneState && !restoreTried) {
+        restoreTried = true;
+        if (input.branch && !existsSync(resolve(workspace, ".git"))) {
+          await laneState.restore(input.branch);
+        }
+      }
       // Answer the trust dialog nobody is here to answer, so the repo cloned
       // into the workspace gets its own `.claude/settings.json` honoured
       // instead of silently discarded. Never fatal: a run whose project
@@ -1173,6 +1216,23 @@ export function createRunner(config: RunnerConfig) {
     );
     announceFinished();
     sweep();
+
+    // Save the lane's disk for the next cold start — after the result is
+    // reported, so the person's answer never waits on an upload. Not for an
+    // interrupted turn: the container is going away and its fifteen minutes
+    // belong to getting the result home. See ./lane-state.ts.
+    if (laneState && !interrupted) {
+      const save: Promise<void> = laneState
+        .save()
+        .then(
+          () => undefined,
+          (err: unknown) => console.warn(`[Runner] Lane state save threw: ${(err as Error).message}`)
+        )
+        .finally(() => {
+          if (saving === save) saving = null;
+        });
+      saving = save;
+    }
   }
 
   return {

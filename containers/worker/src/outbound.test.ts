@@ -9,7 +9,8 @@
  * because the per-host list is read through the own property, but the
  * registry is empty, so `ContainerProxy` finds no handler and passes the
  * request to the internet, where a made-up `*.internal` name answers 530.
- * That broke preview registration and the dev-env snapshot cache, silently.
+ * That broke preview registration and the dev-env snapshot cache, silently,
+ * and would break lane state saves the same way.
  *
  * The mock below reproduces the library's accessor exactly, so this fails on
  * the class-field form and passes on assignment.
@@ -38,6 +39,7 @@ describe("CaddieRunner outbound handlers", () => {
     expect(Object.hasOwn(CaddieRunner, "outboundByHost")).toBe(false);
     expect(Object.keys(registry.get("CaddieRunner") ?? {}).sort()).toEqual([
       "dev-env-cache.internal",
+      "lane-state.internal",
       "preview.internal",
     ]);
   });

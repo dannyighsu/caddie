@@ -135,6 +135,15 @@ export {
   RUNNER_REDEPLOY,
   describeInterruption,
 } from "./executor/interruption.js";
+// A lane's disk, cached in R2 across container sleeps (MAT-194).
+export {
+  laneStateHooks,
+  saveLaneState,
+  restoreLaneState,
+  LANE_STATE_URL_ENV,
+  type LaneStateHooks,
+  type LaneStateOptions,
+} from "./executor/lane-state.js";
 export {
   installGracefulShutdown,
   type GracefulShutdownConfig,

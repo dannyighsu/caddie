@@ -6,6 +6,7 @@
  *   dev-env setup    run the manifest's setup steps again (after a migration, say)
  *   dev-env status   which services are up
  *   dev-env env      print the variables every Bash command now sees (secret names, not values)
+ *   dev-env stop     stop the services cleanly, so their data on disk is consistent
  *
  * A cloud coding run has no Docker: Cloudflare Containers give it no socket and
  * no privileged mode, so `docker compose up` — how a repo starts its database on
@@ -17,7 +18,11 @@
  *
  * State lives outside the workspace, in /var/lib/dev-env, so nothing here shows
  * up in the checkout's `git status`. It dies with the container, like the
- * workspace does: after a sleep the agent re-clones and runs `up` again.
+ * workspace does — except that the runner saves it with the checkout at the end
+ * of each turn and restores both on the next cold start (MAT-194). `stop` is
+ * what makes that copy consistent: Postgres shut down cleanly, not copied
+ * mid-write. After a restore, `up` restarts the services and, finding the
+ * setup stamp, skips setup. See "Survive a sleep" in docs/DEV-ENV.md.
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -749,6 +754,59 @@ async function up({ forceSetup, cache }) {
   console.log(`\n[dev-env] ready in ${since(began)}.`);
 }
 
+/**
+ * Stop every service that is running, cleanly, and say which. What the runner
+ * calls before it saves this state (harness/src/executor/lane-state.ts): a
+ * Postgres data directory copied while the server runs is a crash image at
+ * best, and a clean shutdown also removes `postmaster.pid`, which a restored
+ * copy would otherwise trip over. Needs no manifest — it stops what is up.
+ */
+async function stop() {
+  const stopped = [];
+  const pidFile = join(STATE, "postgres", "postmaster.pid");
+  if (existsSync(pidFile)) {
+    const pid = Number(readFileSync(pidFile, "utf-8").split("\n")[0]);
+    if (Number.isSafeInteger(pid) && pid > 0 && alive(pid)) {
+      // SIGINT is Postgres's "fast" shutdown: roll back open transactions,
+      // checkpoint, exit. The pid file goes when it is done.
+      process.kill(pid, "SIGINT");
+      await waitFor("postgres", () => !existsSync(pidFile) && !alive(pid), 60);
+      stopped.push("postgres");
+    }
+  }
+  if (await SERVICES.redis.status()) {
+    ok("redis-cli", ["-h", "127.0.0.1", "-p", "6379", "shutdown", "nosave"]);
+    await waitFor("redis", async () => !(await SERVICES.redis.status()), 30);
+    stopped.push("redis");
+  }
+  if (await SERVICES.minio.status()) {
+    ok("pkill", ["-TERM", "-f", "^minio server"]);
+    await waitFor("minio", async () => !(await SERVICES.minio.status()), 30);
+    stopped.push("minio");
+  }
+  console.log(`[dev-env] stopped: ${stopped.join(", ") || "nothing was running"}`);
+}
+
+/**
+ * Whether `pid` is still a running process. A zombie is not: `daemon` detaches
+ * the services, so once `up` exits they are orphans of PID 1 — the runner, in
+ * the image, which never reaps them — and a stopped server lingers as a zombie
+ * that `kill(pid, 0)` still answers for.
+ */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+  } catch {
+    return true;
+  }
+}
+
 async function status() {
   for (const [name, service] of Object.entries(SERVICES)) {
     console.log(`${name}: ${(await service.status()) ? "up" : "down"}`);
@@ -769,13 +827,14 @@ function readSecretsRecord() {
   }
 }
 
-const USAGE = `usage: dev-env <up | setup | status | env> [--no-cache]
+const USAGE = `usage: dev-env <up | setup | status | env | stop> [--no-cache]
 
   up      start the services .caddie/dev-env.json asks for, write its env, and
           run its setup steps if they have not run on this container
   setup   run the setup steps again
   status  which services are up
   env     print the variables every Bash command now sees
+  stop    stop the running services cleanly (\`up\` starts them again)
 
   --no-cache   (up, setup) run every step, even one a kept snapshot could
                stand in for — for when a snapshot itself is suspect`;
@@ -796,6 +855,8 @@ async function main(argv) {
     }
     case "status":
       return status();
+    case "stop":
+      return stop();
     case "env":
       if (!existsSync(ENV_FILE)) fail("no dev environment yet — run `dev-env up`");
       process.stdout.write(readFileSync(ENV_FILE, "utf-8"));
