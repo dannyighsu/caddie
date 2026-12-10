@@ -315,6 +315,81 @@ dashboard or `wrangler`, on the account that owns the Worker:
 Until step 4 is done, `expose_preview` answers that previews aren't configured
 on this Worker, and nothing is served.
 
+### Verifying previews end to end
+
+Unit tests cover the auth and no-cold-start logic. What they can't show is the
+platform: Access in front of a wildcard route, outbound interception reaching
+`preview.internal`, a WebSocket through `getTcpPort()`, and a lane really
+sleeping under preview traffic. `scripts/verify-preview.mjs` checks all of
+that against a **staging Worker deployed under its own name**. A separate
+Worker has its own Durable Object namespaces and its own container
+application, so production lanes are never touched and deploying it
+interrupts no live turn.
+
+Do this from the live checkout's machine, which has Docker, `wrangler` login and
+the untracked agent definition the image carries:
+
+```bash
+# 1. A worktree of the branch, with the untracked agent files the image needs
+git fetch origin mat-179-preview-urls
+git worktree add ../caddie-preview-test origin/mat-179-preview-urls
+cp harness/agent/PERSONA.md ../caddie-preview-test/harness/agent/
+cp -r harness/agent/.claude ../caddie-preview-test/harness/agent/ 2>/dev/null || true
+cd ../caddie-preview-test/containers/worker && pnpm install --ignore-workspace
+
+# 2. A staging config next to the real one (the image path is relative to it).
+#    Never commit it.
+sed -e 's/^name = "caddie-runner"/name = "caddie-runner-preview-test"/' wrangler.toml > wrangler.staging.toml
+#    …then uncomment `routes` in it: *.preview-test.<zone>/*, zone_name = "<zone>"
+
+# 3. Deploy it, then its secrets
+pnpm dlx wrangler deploy -c wrangler.staging.toml
+pnpm dlx wrangler secret put EXECUTOR_TOKEN      -c wrangler.staging.toml   # a fresh one
+pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX -c wrangler.staging.toml   # preview-test.<zone>
+pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN  -c wrangler.staging.toml
+pnpm dlx wrangler secret put ACCESS_AUD          -c wrangler.staging.toml
+```
+
+In the dashboard, do the one-time steps above for `*.preview-test.<zone>`
+(certificate, DNS, Access application). Then add a **service token** (Zero Trust
+→ Access → Service credentials → Service Tokens) and a second policy on that
+Access application: action **Service Auth**, include that token. The script
+gets through Access with it.
+
+```bash
+WORKER_URL=https://caddie-runner-preview-test.<sub>.workers.dev \
+EXECUTOR_TOKEN=<the staging token> CLAUDE_CODE_OAUTH_TOKEN=<…> \
+PREVIEW_HOST_SUFFIX=preview-test.<zone> \
+ACCESS_CLIENT_ID=<…> ACCESS_CLIENT_SECRET=<…> \
+node scripts/verify-preview.mjs
+```
+
+The script runs one short agent run on the `cloud-preview` profile (`cloud`
+plus `preview`, with nothing that waits on an orchestrator) that calls
+`expose_preview` on a fixture app (`scripts/preview-fixture.mjs`). Then it
+checks, printing PASS/FAIL for each:
+- Access is in front, and the Worker verifies the token Access issues.
+- The URL serves the app after the run has ended.
+- Access credentials are stripped, and no runner secrets are in the app's
+  environment.
+- A WebSocket upgrade passes through.
+- Hitting the URL once a minute does **not** stop the lane sleeping (about 15
+  minutes, so the whole run takes 20–25).
+- Once the lane sleeps, the URL shows the asleep page, and five more requests
+  leave the lane asleep. `GET /lane/state` reads this from the Durable Object
+  without starting anything.
+
+`--skip-sleep` stops before the wait.
+
+To see the Worker **fail closed** without Access, temporarily remove the Access
+application's policies (or the application itself) and run `node
+scripts/verify-preview.mjs --access-only`. Step 1 should then report the
+Worker's own 403, and step 2 fails the same way, which is expected in that
+mode. Put the policies back afterwards.
+
+Tear down: `pnpm dlx wrangler delete -c wrangler.staging.toml`, then remove the
+DNS record, Access application, service token and the worktree.
+
 ## What a cloud run can't do yet
 
 The egress capabilities (`reply`, `email_team`, `egress`, `email`, `purge`,

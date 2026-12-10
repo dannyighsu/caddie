@@ -106,6 +106,24 @@ describe("shipped agent.json: profiles placed on ephemeral", () => {
     }
   });
 
+  it("the cloud-preview profile is `cloud` with previews, and nothing that waits on the orchestrator", async () => {
+    // The preview end-to-end check's profile (containers/README.md, "Verifying
+    // previews end to end"). scripts/verify-preview.mjs posts a run straight to
+    // a staging Worker with no orchestrator polling it, so the profile must
+    // queue no control call and proxy no MCP server — either would leave the
+    // run waiting on an answer nobody sends.
+    const agent = await shippedAgent();
+    const profile = agent.profiles?.["cloud-preview"];
+    expect(profile, "no `cloud-preview` profile in agent.json").toBeDefined();
+    expect(profile?.executor).toBe("ephemeral");
+    expect(profile?.proxyCapabilities ?? []).toEqual([]);
+    const effective = resolveProfileCapabilities(agent.capabilities ?? [], profile);
+    expect(effective).toContain("preview");
+    for (const name of ["reply", "email-team", "close-session", "egress", "email", "purge", "introspect"]) {
+      expect(effective, `${name} would wait on the orchestrator`).not.toContain(name);
+    }
+  });
+
   it("the cloud profile exists and keeps nothing that needs the control API", async () => {
     // It is the smoke-test profile for the ephemeral lane (containers/README.md),
     // and stays the minimal one: it proves a container runs the agent, with

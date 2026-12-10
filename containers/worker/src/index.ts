@@ -18,9 +18,10 @@
  * reach the same instance. Everything else — auth, the run protocol — is the
  * container's own (containers/runner/server.mjs).
  *
- * One route is answered *here* instead of being proxied in:
+ * Two routes are answered *here* instead of being proxied in:
  * `GET /lane/stop-reason`, which reports why this lane's container last
- * stopped. It exists because the container cannot answer a question about its
+ * stopped, and `GET /lane/state`, whether it is running now (MAT-179).
+ * The stop reason exists because the container cannot answer a question about its
  * own disappearance, and because the answer used to live only in
  * `wrangler tail` — see `onStop` and MAT-181.
  *
@@ -190,6 +191,20 @@ export class CaddieRunner extends Container<Env> {
    */
   async lastStop(): Promise<LaneStop | null> {
     return (await this.ctx.storage.get<LaneStop>(LAST_STOP_KEY)) ?? null;
+  }
+
+  /**
+   * Whether this lane's container is running right now, and its previews.
+   * RPC for the same reason as `lastStop`: asking must not start one. It is how
+   * the preview end-to-end check (scripts/verify-preview.mjs) confirms that a
+   * request to a sleeping lane's preview left it asleep.
+   */
+  async laneState(): Promise<{ running: boolean; previews: Record<string, PreviewEntry> }> {
+    const previews = await this.ctx.storage.list<PreviewEntry>({ prefix: PREVIEW_KEY_PREFIX });
+    return {
+      running: this.ctx.container?.running ?? false,
+      previews: Object.fromEntries([...previews].map(([key, entry]) => [key.slice(PREVIEW_KEY_PREFIX.length), entry])),
+    };
   }
 }
 
@@ -408,6 +423,11 @@ export default {
     if (new URL(request.url).pathname === "/lane/stop-reason") {
       const stop = await stub.lastStop().catch(() => null);
       return Response.json(stop ?? {});
+    }
+    // The same, for "is this lane's container up?" — answered from the Durable
+    // Object without starting anything. Used by scripts/verify-preview.mjs.
+    if (new URL(request.url).pathname === "/lane/state") {
+      return Response.json(await stub.laneState());
     }
 
     // The preview marker is the Worker's to set, after an Access check; one

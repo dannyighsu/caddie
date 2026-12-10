@@ -20,6 +20,14 @@
       "grant": "user",
       "executor": "ephemeral"
     },
+    "cloud-preview": {
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "addCapabilities": ["preview"],
+      "skills": [],
+      "enableChrome": false,
+      "grant": "user",
+      "executor": "ephemeral"
+    },
     "coding": {
       "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
       "addCapabilities": ["web-search", "close-session", "preview"],
