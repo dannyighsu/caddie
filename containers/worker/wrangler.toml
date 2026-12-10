@@ -11,9 +11,18 @@ compatibility_date = "2026-11-01"
 name = "CADDIE_RUNNER"
 class_name = "CaddieRunner"
 
+# Preview id -> lane, for preview URLs (MAT-179). One instance, no container.
+[[durable_objects.bindings]]
+name = "PREVIEW_REGISTRY"
+class_name = "PreviewRegistry"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["CaddieRunner"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["PreviewRegistry"]
 
 [[containers]]
 class_name = "CaddieRunner"
@@ -57,3 +66,26 @@ bucket_name = "caddie-dev-env-cache"
 # EXECUTOR_TOKEN is the container's bearer token. Set it as a secret, never here:
 #   pnpm dlx wrangler secret put EXECUTOR_TOKEN
 # It must match the orchestrator's EXECUTOR_TOKEN.
+
+# ── Preview URLs (MAT-179) ──────────────────────────────────────────────────
+# A cloud coding session's running app, at https://<id>.<PREVIEW_HOST_SUFFIX>/,
+# behind Cloudflare Access. Off until the three values below are set and the
+# route is uncommented: with PREVIEW_HOST_SUFFIX unset no hostname is a
+# preview, and with either ACCESS_ value unset every preview request is refused
+# (503) rather than served unprotected.
+#
+# Set as secrets, not [vars]: none is sensitive, but `wrangler deploy` replaces
+# [vars] wholesale, and this file is shared by every install so it can't carry
+# one install's zone or Access app.
+#   pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX   # e.g. preview.example.com
+#   pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN    # e.g. yourteam.cloudflareaccess.com
+#   pnpm dlx wrangler secret put ACCESS_AUD            # the Access app's AUD tag
+#
+# The wildcard route that sends preview hostnames to this Worker. A route, not
+# a custom domain: custom domains can't be wildcards. It needs a proxied
+# wildcard DNS record for the same name on a zone in this account, and the
+# Access application in front of it — containers/README.md, "Preview URLs",
+# has the one-time dashboard steps. Uncomment with your zone:
+# routes = [
+#   { pattern = "*.preview.example.com/*", zone_name = "example.com" },
+# ]

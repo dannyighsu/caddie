@@ -23,9 +23,28 @@
  * stopped. It exists because the container cannot answer a question about its
  * own disappearance, and because the answer used to live only in
  * `wrangler tail` — see `onStop` and MAT-181.
+ *
+ * And one hostname is answered differently: a preview hostname
+ * (`<id>.<PREVIEW_HOST_SUFFIX>`) carries a coding session's running app to a
+ * reviewer's browser. It skips the bearer check, requires a Cloudflare Access
+ * token instead, and never starts a container — see ./preview.ts and MAT-179.
  */
 
+import { DurableObject } from "cloudflare:workers";
 import { Container, getContainer } from "@cloudflare/containers";
+import {
+  PREVIEW_ID_HEADER,
+  PREVIEW_ID_PATTERN,
+  handlePreviewRequest,
+  newPreviewId,
+  page,
+  previewFetch,
+  previewIdFromHost,
+  previewUrl,
+  validPreviewPort,
+  type PreviewEntry,
+  type PreviewTarget,
+} from "./preview";
 
 // Outbound interception is delivered through this entrypoint: the runtime hands
 // a container's intercepted request to `ContainerProxy`, which looks up the
@@ -40,6 +59,15 @@ export { ContainerProxy } from "@cloudflare/containers";
  * `DEV_ENV_CACHE_URL` in containers/Dockerfile names it to `dev-env`.
  */
 const DEV_ENV_CACHE_HOST = "dev-env-cache.internal";
+
+/**
+ * The host a container registers its previews on — the same trick as the cache
+ * host. The runner (harness/src/executor/preview.ts) posts here when the agent
+ * calls `expose_preview`; the handler is `previewControl`, which knows which
+ * container is asking from the interception itself, so a container can only
+ * ever register or withdraw previews of its own lane.
+ */
+const PREVIEW_CONTROL_HOST = "preview.internal";
 
 export class CaddieRunner extends Container<Env> {
   defaultPort = 8080;
@@ -66,7 +94,62 @@ export class CaddieRunner extends Container<Env> {
   // every container trusting Cloudflare's CA for all of its traffic.
   static outboundByHost = {
     [DEV_ENV_CACHE_HOST]: (request: Request, env: Env) => devEnvCache(request, env),
+    [PREVIEW_CONTROL_HOST]: (request: Request, env: Env, ctx: { containerId: string }) =>
+      previewControl(request, env, ctx.containerId),
   };
+
+  /**
+   * Preview traffic is answered by `previewFetch`, which reaches the running
+   * instance's port directly and has no path that starts one. Everything else
+   * is the library's `fetch`, which does start one — that is how a run begins.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const id = request.headers.get(PREVIEW_ID_HEADER);
+    if (id === null) return super.fetch(request);
+    const entry = PREVIEW_ID_PATTERN.test(id)
+      ? await this.ctx.storage.get<PreviewEntry>(previewKey(id))
+      : undefined;
+    return previewFetch(this.ctx.container, entry, request);
+  }
+
+  /**
+   * Registers (or re-activates) this lane's preview of `port` and returns its
+   * id. One id per port for the life of the lane, so a link already posted in a
+   * pull request keeps working when the session brings the app back up after a
+   * sleep. RPC, so asking never starts the container.
+   */
+  async registerPreview(port: number): Promise<string> {
+    if (!validPreviewPort(port)) throw new Error(`not a port a preview may expose: ${port}`);
+    const existing = await this.ctx.storage.list<PreviewEntry>({ prefix: PREVIEW_KEY_PREFIX });
+    let id: string | undefined;
+    for (const [key, entry] of existing) {
+      if (entry.port === port) id = key.slice(PREVIEW_KEY_PREFIX.length);
+    }
+    id ??= newPreviewId();
+    await this.ctx.storage.put(previewKey(id), { port, active: true } satisfies PreviewEntry);
+    await previewRegistry(this.env).put(id, { runner: this.ctx.id.toString(), port });
+    return id;
+  }
+
+  /** Marks this lane's preview of `port` as no longer served. The id is kept. */
+  async withdrawPreview(port: number): Promise<boolean> {
+    const existing = await this.ctx.storage.list<PreviewEntry>({ prefix: PREVIEW_KEY_PREFIX });
+    for (const [key, entry] of existing) {
+      if (entry.port === port) {
+        await this.ctx.storage.put(key, { ...entry, active: false } satisfies PreviewEntry);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Every preview of this lane goes inactive: the processes died with the instance. */
+  private async withdrawAllPreviews(): Promise<void> {
+    const existing = await this.ctx.storage.list<PreviewEntry>({ prefix: PREVIEW_KEY_PREFIX });
+    const updates: Record<string, PreviewEntry> = {};
+    for (const [key, entry] of existing) if (entry.active) updates[key] = { ...entry, active: false };
+    if (Object.keys(updates).length) await this.ctx.storage.put(updates);
+  }
 
   override onStart() {
     console.log("[CaddieRunner] container started");
@@ -88,6 +171,13 @@ export class CaddieRunner extends Container<Env> {
       .catch((err: unknown) => {
         console.log(`[CaddieRunner] couldn't record the stop reason: ${err}`);
       });
+    // A preview's process lived in the instance that just stopped. Its id stays
+    // (the link keeps answering, with the asleep page), but a later instance of
+    // this lane must not serve whatever happens to be on that port until the
+    // session exposes the preview again.
+    void this.withdrawAllPreviews().catch((err: unknown) => {
+      console.log(`[CaddieRunner] couldn't withdraw previews: ${err}`);
+    });
   }
 
   /**
@@ -105,6 +195,65 @@ export class CaddieRunner extends Container<Env> {
 
 /** Durable Object storage key for the record `onStop` leaves. */
 const LAST_STOP_KEY = "lastStop";
+
+/** A lane's own record of its previews: `preview:<id>` -> `PreviewEntry`. */
+const PREVIEW_KEY_PREFIX = "preview:";
+const previewKey = (id: string) => `${PREVIEW_KEY_PREFIX}${id}`;
+
+/**
+ * Preview id -> lane, for the whole install. A preview request arrives with
+ * nothing but the id in its hostname, and Durable Object storage is per
+ * object, so the lookup needs one object every lane registers with. It never
+ * owns a container, so asking it is never a cold start.
+ */
+export class PreviewRegistry extends DurableObject<Env> {
+  async put(id: string, target: PreviewTarget): Promise<void> {
+    await this.ctx.storage.put(id, target);
+  }
+
+  async lookup(id: string): Promise<PreviewTarget | null> {
+    return (await this.ctx.storage.get<PreviewTarget>(id)) ?? null;
+  }
+}
+
+function previewRegistry(env: Env): DurableObjectStub<PreviewRegistry> {
+  return env.PREVIEW_REGISTRY.get(env.PREVIEW_REGISTRY.idFromName("previews"));
+}
+
+/**
+ * A container's own preview control, reached through outbound interception:
+ *
+ *   POST   /previews          {port}  -> {id, url}   register or re-activate
+ *   DELETE /previews/<port>           -> {withdrawn}
+ *
+ * The lane is the one the interception says is asking (`containerId`), never
+ * one named in the request.
+ */
+async function previewControl(request: Request, env: Env, containerId: string): Promise<Response> {
+  if (!env.PREVIEW_HOST_SUFFIX) {
+    return Response.json(
+      { error: "previews aren't configured on this Worker (PREVIEW_HOST_SUFFIX is unset)" },
+      { status: 503 }
+    );
+  }
+  const runner = env.CADDIE_RUNNER.get(env.CADDIE_RUNNER.idFromString(containerId));
+  const path = new URL(request.url).pathname;
+
+  if (request.method === "POST" && path === "/previews") {
+    const body = (await request.json().catch(() => null)) as { port?: unknown } | null;
+    if (!validPreviewPort(body?.port)) {
+      return Response.json({ error: "a preview needs a port from 1024 to 65535, other than 8080 and 8081" }, { status: 400 });
+    }
+    const id = await runner.registerPreview(body.port);
+    return Response.json({ id, url: previewUrl(id, env.PREVIEW_HOST_SUFFIX) });
+  }
+
+  const match = /^\/previews\/(\d+)$/.exec(path);
+  if (request.method === "DELETE" && match) {
+    return Response.json({ withdrawn: await runner.withdrawPreview(Number(match[1])) });
+  }
+  return Response.json({ error: "not found" }, { status: 404 });
+}
 
 /**
  * What `GET /lane/stop-reason` answers with. Mirrors `LaneStop` in
@@ -183,6 +332,18 @@ const MAX_SNAPSHOT_BYTES = 1024 * 1024 * 1024;
 
 interface Env {
   CADDIE_RUNNER: DurableObjectNamespace<CaddieRunner>;
+  /** Preview id -> lane. See `PreviewRegistry`. */
+  PREVIEW_REGISTRY: DurableObjectNamespace<PreviewRegistry>;
+  /**
+   * The parent of every preview hostname: a preview is
+   * `https://<id>.<PREVIEW_HOST_SUFFIX>/`. Unset means previews are off — no
+   * hostname is treated as one and registering answers 503.
+   */
+  PREVIEW_HOST_SUFFIX?: string;
+  /** `<team>.cloudflareaccess.com`: whose Access signs the tokens previews require. */
+  ACCESS_TEAM_DOMAIN?: string;
+  /** The Audience (AUD) tag of the Access application on the preview hostname. */
+  ACCESS_AUD?: string;
   /**
    * Where `dev-env` keeps its snapshots. Optional: without it every snapshot
    * request is a 503 and setup simply runs in full. See `[[r2_buckets]]` in
@@ -209,6 +370,21 @@ function tokenMatches(presented: string, expected: string): boolean {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    // A preview hostname is a reviewer's browser, not the orchestrator: no
+    // bearer token, a Cloudflare Access token instead, and never a cold start.
+    const previewId = previewIdFromHost(request.headers.get("host") ?? new URL(request.url).host, env.PREVIEW_HOST_SUFFIX);
+    if (previewId !== undefined) {
+      return handlePreviewRequest(previewId, request, {
+        access: { teamDomain: env.ACCESS_TEAM_DOMAIN, aud: env.ACCESS_AUD },
+        lookup: (id) => previewRegistry(env).lookup(id),
+        forward: (target, req) =>
+          env.CADDIE_RUNNER.get(env.CADDIE_RUNNER.idFromString(target.runner)).fetch(req),
+      }).catch((err: unknown) => {
+        console.log(`[preview] ${err}`);
+        return page(502, "Preview unavailable", "Something went wrong reaching this preview.");
+      });
+    }
+
     // Authorize BEFORE reaching for a container. `getContainer().fetch()` starts
     // an instance, so checking auth only inside the container would let anybody
     // who finds this URL spin up billable compute. The container checks the
@@ -234,6 +410,13 @@ export default {
       return Response.json(stop ?? {});
     }
 
+    // The preview marker is the Worker's to set, after an Access check; one
+    // arriving from outside on the executor route is dropped, not honoured.
+    if (request.headers.has(PREVIEW_ID_HEADER)) {
+      const headers = new Headers(request.headers);
+      headers.delete(PREVIEW_ID_HEADER);
+      return stub.fetch(new Request(request, { headers }));
+    }
     return stub.fetch(request);
   },
 };
