@@ -25,6 +25,7 @@
       "orchestrator-check": true,
       "purge": true,
       "reply": true,
+      "session-update": true,
       "web-search": true,
       "base-tools": true
     },
@@ -50,6 +51,7 @@
       "orchestrator-check": true,
       "purge": true,
       "reply": true,
+      "session-update": true,
       "web-search": true,
       "base-tools": true
     }
@@ -78,6 +80,7 @@
       "orchestrator-check": false,
       "purge": true,
       "reply": true,
+      "session-update": false,
       "web-search": false,
       "base-tools": false
     },
@@ -102,6 +105,7 @@
       "orchestrator-check": false,
       "purge": true,
       "reply": true,
+      "session-update": false,
       "web-search": false,
       "base-tools": false
     }

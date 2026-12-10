@@ -1478,6 +1478,38 @@ describe("brokering the control API over the poll", () => {
     expect(svc.sent[0].input).not.toHaveProperty("sessionChannel");
   });
 
+  it("brokers a post_update into the session's own channel and no other", async () => {
+    // A mid-turn update: the text travels, the channel comes from the run.
+    const svc = brokerService([
+      {
+        callId: "call-1",
+        action: "post_update",
+        payload: { message: "Opened https://github.com/o/r/pull/7", slackChannel: "C-SOMEONE-ELSES" },
+      },
+    ]);
+    const result = await dispatcher(svc.fetchImpl).launch({ ...inboundInput, sessionChannel: "C-MINE" });
+
+    expect(svc.controlPosts).toEqual([
+      { action: "post_update", message: "Opened https://github.com/o/r/pull/7", slackChannel: "C-MINE" },
+    ]);
+    expect(svc.returned[0].status).toBe(200);
+    // The update is a side post: the run's own result — its final text, which
+    // the portal relays as the turn's answer — comes back untouched.
+    expect(result).toMatchObject({ success: true, rawText: okResult.rawText });
+  });
+
+  it("tells a session's container that it is one, but not which channel", async () => {
+    // `post_update` lists itself only in a code-channel session, so the
+    // container gets the placeholder — never the channel.
+    const svc = brokerService([]);
+    await dispatcher(svc.fetchImpl).launch({ ...inboundInput, sessionChannel: "C-MINE" });
+    expect(svc.sent[0].input.additionalEnv?.CADDIE_SESSION_CHANNEL).toBe("brokered");
+
+    const plain = brokerService([]);
+    await dispatcher(plain.fetchImpl).launch(inboundInput);
+    expect(plain.sent[0].input.additionalEnv?.CADDIE_SESSION_CHANNEL).toBeUndefined();
+  });
+
   it("refuses close_session from a run that is not a session", async () => {
     // An ordinary cloud run, or a session that fell back to a thread: there is
     // no channel to archive, and the reply target's is not a substitute.

@@ -1,0 +1,13 @@
+{
+  "name": "session-update",
+  "description": "Post a short mid-turn update (`post_update`) top-level into the Slack Code channel of the coding session this run IS. Minimal-privilege like `reply` and `close_session`: the channel is supplied by the harness from the run's own record — brokered on a container, injected as CADDIE_SESSION_CHANNEL locally — so a session can post into its own channel and nowhere else. The tool lists itself only for a run that is a code-channel session; the turn's final text is still its answer.",
+  "requirements": [
+    "brokered-control"
+  ],
+  "server": {
+    "command": "node",
+    "args": [
+      "${HARNESS_ROOT}/tools/session-update-mcp.mjs"
+    ]
+  }
+}

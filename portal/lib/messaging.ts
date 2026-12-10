@@ -50,6 +50,7 @@ import {
 } from "./live-sessions";
 import { claimLane, awaitLane, releaseLane, type LaneTicket } from "./lane-gate";
 import { holdTurn, drainPendingTurns } from "./pending-turns";
+import { beginActivity } from "./conversation-activity";
 import { notifyInboundFailure, noteInboundDelivery } from "./inbound-failure-alerts";
 import { recordReplyTarget } from "./reply-targets";
 import {
@@ -295,6 +296,13 @@ export async function handleInboundMessage(
       return false;
     }
   };
+
+  // This message holds the conversation's turn until it returns — which, for a
+  // message steered into the running turn or held behind it, is at once, and
+  // costs nothing: the handler that owns the run holds it too. A Slack Code
+  // channel's "processing" status is derived from these holds, whichever path
+  // started the turn (./conversation-activity).
+  const releaseActivity = beginActivity(externalId);
 
   try {
     let conversation = await getConversationByExternalId(externalId);
@@ -642,15 +650,30 @@ export async function handleInboundMessage(
         await finishSkipped(runId!, false, note);
         await completeTrace(traceId, { success: true });
         heldOwnMessage = true;
+        // A held message is a turn still to run, so it keeps the conversation
+        // busy until it has run or been given up on — even when the turn it is
+        // waiting behind belongs to no handler in this process. Its own run
+        // takes a hold before this one is released, so there is no gap.
+        const releaseHeld = beginActivity(externalId);
         holdTurn(externalId, {
           label: `${traceName}: ${text.substring(0, 60)}`,
-          run: () => handleInboundMessage(params, { replayOf: opts.replayOf }),
+          run: async () => {
+            try {
+              return await handleInboundMessage(params, { replayOf: opts.replayOf });
+            } finally {
+              releaseHeld();
+            }
+          },
           expired: async (waitedMs) => {
-            await replyFn(
-              `I couldn't get this message to the turn that was running, and the ` +
-                `lane hasn't freed in ${Math.round(waitedMs / 60_000)} minutes. ` +
-                `Send it again when the session is idle:\n\n> ${text.substring(0, 300)}`
-            );
+            try {
+              await replyFn(
+                `I couldn't get this message to the turn that was running, and the ` +
+                  `lane hasn't freed in ${Math.round(waitedMs / 60_000)} minutes. ` +
+                  `Send it again when the session is idle:\n\n> ${text.substring(0, 300)}`
+              );
+            } finally {
+              releaseHeld();
+            }
           },
         });
         delivered = await postNotice(HELD_NOTICE, "held notice");
@@ -869,6 +892,9 @@ export async function handleInboundMessage(
     // prompt trigger; ./pending-turns also has a timer for the holder that
     // isn't a run in this process.
     if (laneOf && !heldOwnMessage) void drainPendingTurns(externalId);
+    // Last, after the drain has (synchronously) started whatever was held, so
+    // a held turn that starts now is counted before this one lets go.
+    releaseActivity();
   }
 }
 

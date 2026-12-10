@@ -1091,7 +1091,16 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       disableBuiltinTools: !baseToolsAllowed,
       disallowedTools: resolved?.disallowedTools,
       commandPolicy,
-      env: { ...secrets, ...input.additionalEnv },
+      env: {
+        ...secrets,
+        ...input.additionalEnv,
+        // The code channel this run's session is, for `post_update` on this
+        // machine: injected from the run's own record, after everything else,
+        // so it is never the agent's to set. A cloud run has had it withheld by
+        // the dispatcher and carries the placeholder instead (see
+        // `BROKERED_SESSION_CHANNEL` in ../executor/protocol.ts).
+        ...(input.sessionChannel && { CADDIE_SESSION_CHANNEL: input.sessionChannel }),
+      },
     };
   }
 

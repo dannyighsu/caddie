@@ -88,6 +88,7 @@ import type { RunDispatcher } from "./dispatch.js";
 import {
   serializeInput,
   BROKERED_REPLY_TARGET,
+  BROKERED_SESSION_CHANNEL,
   PARTIAL_TRANSCRIPT_INTERVAL_MS,
   type ControlCall,
   type LaneStop,
@@ -592,8 +593,10 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
    * name the session it closes is a container that can archive someone else's,
    * and the only thing it gains by being told is the ability to get it wrong.
    *
-   * So the container is handed nothing, `close_session` carries no channel, and
-   * the broker substitutes this when it executes the call. A run that is not a
+   * So the container is handed only a placeholder (`BROKERED_SESSION_CHANNEL`,
+   * which is how `post_update` knows it is in a session), `close_session` and
+   * `post_update` carry no channel, and the broker substitutes this when it
+   * executes the call. A run that is not a
    * code-channel session leaves it unset, and the call is refused with a reason
    * rather than archiving a guess. See ./control-broker.ts.
    */
@@ -603,7 +606,15 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
   } {
     const { sessionChannel, ...rest } = input;
     if (!sessionChannel) return { scope: {}, input };
-    return { scope: { sessionChannel }, input: rest };
+    // Told that it is a session, not which: enough for `post_update` to list
+    // itself. See `BROKERED_SESSION_CHANNEL`.
+    return {
+      scope: { sessionChannel },
+      input: {
+        ...rest,
+        additionalEnv: { ...rest.additionalEnv, CADDIE_SESSION_CHANNEL: BROKERED_SESSION_CHANNEL },
+      },
+    };
   }
 
   /**

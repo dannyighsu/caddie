@@ -41,7 +41,6 @@ import {
   createCodeChannel,
   inviteToChannel,
   archiveCodeChannel,
-  setCodeChannelStatus,
   slackIdForMember,
   isOriginRefusal,
   channelState,
@@ -578,11 +577,13 @@ async function finishCodeChannelSession(opts: {
     { role: "assistant", content: body, timestamp: new Date().toISOString() },
   ]);
 
-  await setCodeChannelStatus(channel, "processing");
-
   // The first turn, in the background, exactly as the thread path does it. The
-  // status goes back to `active` when it lands; inbound turns do their own
-  // bookkeeping in ./slack-handler.
+  // channel's status is not set here: `handleInboundMessage` holds the
+  // conversation's turn for as long as it runs, and ./conversation-activity
+  // shows the channel `processing` until the last hold on it goes — this turn,
+  // a message said in the channel meanwhile, or one held behind it. Setting it
+  // back to `active` from here, when this turn alone ended, is what showed a
+  // channel idle for the half hour a later turn still had to run.
   void handleInboundMessage({
     text: input.task,
     externalId,
@@ -605,9 +606,6 @@ async function finishCodeChannelSession(opts: {
       } catch {
         // Best effort.
       }
-    })
-    .finally(async () => {
-      await setCodeChannelStatus(channel, "active");
     });
 
   console.log(

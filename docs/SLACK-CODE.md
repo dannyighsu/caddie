@@ -332,7 +332,8 @@ Code: [portal/lib/session-message.ts](../portal/lib/session-message.ts).
 | Where the answer goes | In the thread | Top-level; in a thread only if the person replied in one |
 | Delivery mode | `tool` (the agent calls `reply`) | `auto` (the run's final text is the reply) |
 | Profile of a new conversation | The default profile | Settings → Slack, code channel profile |
-| Session status | — | `processing` at turn start, `active` at turn end |
+| Session status | — | `processing` while a turn is running or held, `active` once none is |
+| Mid-turn posts | — (the agent calls `reply`) | `post_update`, rarely, top-level ([Mid-turn updates](#mid-turn-updates)) |
 
 The code is in `portal/lib/slack.ts` (events, detection, status),
 `portal/lib/slack-inbound.ts` (what is answered, and where) and
@@ -433,10 +434,26 @@ the guest policy whatever grant the profile declares.
 ### Session status
 
 Caddie sets the channel's status with `agents.sessions.setStatus`:
-`processing` when a turn starts, `active` when it ends. A steer joins the turn
-in flight, so the channel goes back to `active` only when that turn's work is
-done. The call carries no `thread_ts` — in a code channel the session is the
-channel, and Slack rejects one.
+`processing` while the channel's conversation has a turn running **or held**,
+and `active` only once it has neither. The call carries no `thread_ts` — in a
+code channel the session is the channel, and Slack rejects one.
+
+The status is derived in one place, `portal/lib/conversation-activity.ts`,
+from holds on the conversation's turn: `handleInboundMessage` takes one for its
+whole length, whichever path called it — a message in the channel,
+`open_session`'s first turn, `message_session`, a review or CI turn, a held
+message being drained — and a message held behind a busy lane keeps one until
+it has run or been given up on. A message steered into the running turn, or
+held behind it, returns at once and lets its own hold go; that changes nothing,
+because the handler that owns the run still holds one. Until 2026-12-10 the
+inbound handler and `open_session` kept separate bookkeeping, and a second
+message in a channel whose first turn was still running cleared the spinner
+for the rest of that turn. A self-closed session's archive is flushed at the
+same idle moment, after the `active` write.
+
+The holds are in memory, on `globalThis` (the Slack listeners and the control
+API are bundled separately). A turn reaped as orphaned is settled idle by the
+scheduler (`settleOrphanedTurn`).
 
 Status updates are best-effort. A failed one is logged and leaves a stale
 indicator; it never drops the person's message or the agent's answer.
@@ -450,12 +467,43 @@ is a message that could not be run at all — a held turn whose lane never
 freed — because that is silence rather than progress, and silence is the
 failure MAT-177 is about.
 
+### Mid-turn updates
+
+A code channel's answer is the run's final text, relayed when the run ends, so
+a long turn is otherwise silent until then. `post_update(text)`
+(`harness/tools/session-update-mcp.mjs`, capability `session-update`) lets the
+session say something *during* the turn — and only in its own channel:
+
+- **The channel is the harness's, never the agent's.** The tool takes no
+  channel. On a cloud run the broker substitutes `BrokerScope.sessionChannel`
+  (the container only sees the placeholder `CADDIE_SESSION_CHANNEL=brokered`,
+  which is how the tool knows to list itself); on a local run the launcher
+  injects `CADDIE_SESSION_CHANNEL` from `AgentInput.sessionChannel`. The portal
+  (`portal/lib/session-updates.ts`) then refuses any channel that isn't a
+  code-channel session with a turn running.
+- **Top-level, via `sendMessage`**, which records it as a self-post — so the
+  event Slack sends back for it is dropped by the inbound filter instead of
+  becoming a turn.
+- **Never the answer.** The turn's final text is still relayed exactly as
+  before. The update is recorded in the conversation as an `assistant` row
+  marked `update`, rendered in later turns' history as a mid-turn update, and
+  not counted as a reply.
+- **Rare.** The tool description and `CODING.md` § Mid-turn limit it to being
+  blocked, something unexpected, a decision taken, or a PR opened — not
+  progress. At most five per turn (a "turn" being one busy stretch, steers
+  included); past that it is refused.
+
+The tool is listed only for a run that is a code-channel session. It is in the
+base capabilities (so a code channel on the default, persistent profile has it
+too) and removed from `cloud`, `cloud-preview` and the orchestrator-check
+profiles.
+
 ## The stop button
 
 Pressing stop sends `agent_session_stopped`. Caddie then:
 
 1. Marks every turn in flight in that channel as stopped, so nothing it produces
-   — answer, error notice or status change — is posted.
+   — answer or error notice — is posted.
 2. Closes the channel's live session. On the `persistent` executor this ends the
    turn now.
 3. Sets the channel to `active`. Slack does not move the status off
