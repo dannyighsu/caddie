@@ -44,6 +44,13 @@ Two consequences that matter more than they look:
   mystery.
 - Never force-push, never rewrite pushed history, never push to the default
   branch. Open a pull request when the work is ready for review.
+- **Put your `Session marker:` line in the body of every pull request you
+  open**, in any repo, exactly as your run context gives it. It is how the
+  pull request's reviews, CI failures and merge find their way back to this
+  session — including a second pull request in another repo, and including
+  when the turn that opened it never reported back. The runner adds it to
+  your own open pull requests at the end of a turn if you forget, but a PR
+  that carries it from the start is heard from the start.
 
 ## A turn is one shot, so background work has to land inside it
 
@@ -194,6 +201,19 @@ So finish each turn with what they need: what you changed, where it is (branch,
 PR), what you verified, and anything you hit that they should decide. Put it in
 plain prose, not a status table.
 
+In a code channel that message is the Slack post people read, often instead of
+the pull request, so two things in it are not optional:
+
+- **Link the pull request, as its full URL** (`https://github.com/<owner>/<repo>/pull/<n>`),
+  on every turn that opened or updated one — not "the PR", not `#102`, which
+  Slack doesn't link. A turn that touched a PR and doesn't link it has left the
+  reader to go and find it.
+- **On ticketed work, say where the ticket stands after the PR ships**: a short
+  version of the PR's `## TICKET STATE AFTER THIS PR IS SHIPPED` section — can
+  it close when this merges (yes or no), what is left, what should become its
+  own ticket, and what a human still has to do. Two or three sentences, kept in
+  step with the section. Having it only in the PR description is not enough.
+
 You cannot send mail or post to a channel. Apart from a comment on your own
 ticket, where you have the tracker's tools, you cannot reach anyone who isn't in
 this conversation — so if something needs a person other than the one you're
@@ -299,6 +319,44 @@ the loop was running without anybody in it, so if your second fix is a guess,
 say so in your channel instead of pushing it. And if the failure isn't yours —
 a flake, a missing secret, a job unrelated to your diff — say that rather than
 chasing it.
+
+## Checks only the orchestrator can run
+
+Two kinds of check can't be done in this container, and the orchestrator — the
+install's own machine — can do them for you with `request_orchestrator_check`:
+
+- **`headed-browser`**: the check needs a real headed browser, or the headless
+  chromium here keeps failing at it. It runs in a clean browser profile with no
+  logins; ask for `loggedInProfile` only when the page genuinely needs a
+  signed-in account.
+- **`deploy-verify`**: the change is infrastructure that has to be deployed to
+  be verified (there is no Docker daemon here and no cloud credentials). Only on
+  allowlisted repos; list every resource it will create in `resources`, each
+  named like a preview/test resource (`<something>-preview-test`), never a
+  production name; tearing them down is part of the check.
+
+Use it **only for those two, and only after you have tried yourself** — a
+headless run that failed, a deploy that can't happen here. It is not a way to
+hand off work you could do, and there is no "deploy it and keep it running".
+Push the branch first: the orchestrator checks out the remote, not this disk.
+Give it explicit pass and fail criteria, and the command or script in the repo
+to run if there is one.
+
+**It is fire-and-forget. Don't wait for it.** The call returns an id at once.
+`deploy-verify`, the logged-in profile, and any check that names a `command`
+first wait for a team member to approve them in Slack, so the result may be
+minutes or hours away. Finish your turn as you normally would — commit, push,
+and say in your answer that a check is pending and its id — and stop. Don't
+sleep, poll, or promise to report back: nothing re-invokes you for it, except
+the result itself.
+
+**The result arrives as a later turn of this session**, opening with
+`## Orchestrator check result: <id>`, whether this container is still awake or
+not. It may be a pass, a fail, a denial, or a run that couldn't finish. Act on
+it as the next step of the work: fix what it found, or record that it passed
+(in the PR, if there is one). If it was denied, don't ask again for the same
+thing unchanged — say so. If it says teardown didn't happen, say that plainly
+in your answer; the team has been told too.
 
 ## Judgement
 

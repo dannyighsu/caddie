@@ -241,10 +241,50 @@ CREATE INDEX IF NOT EXISTS idx_conversations_updated
   ON conversations(updated_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_external
   ON conversations(external_id) WHERE external_id IS NOT NULL;
--- The GitHub webhook's lookup: which session owns this repo's branch. Both
--- sides are lowercased, as the query is (see getSessionByRepoBranch).
-CREATE INDEX IF NOT EXISTS idx_conversations_repo_branch
-  ON conversations(lower(repo), lower(branch)) WHERE repo IS NOT NULL AND branch IS NOT NULL;
+-- Routing moved to session_refs (below); the pair on the row is no longer a key.
+DROP INDEX IF EXISTS idx_conversations_repo_branch;
+
+-- A self-closed session's archive, waiting for the closing turn's answer to be
+-- delivered into its channel ({ summaryTs?, at }). See lib/session-close.ts.
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'conversations' AND column_name = 'pending_archive'
+  ) THEN
+    ALTER TABLE conversations ADD COLUMN pending_archive JSONB;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_conversations_pending_archive
+  ON conversations(external_id) WHERE pending_archive IS NOT NULL;
+
+-- Every (repo, branch) a coding session's work is on — the GitHub webhook's
+-- routing key. A session may hold several (a follow-up PR in another repo);
+-- a pair belongs to at most one session, so a branch is never shared between
+-- two candidates. Both sides lowercased, as GitHub compares them. 'source' says
+-- how the pair was learned: 'run' (a finished turn's work tree), 'marker' (a
+-- pull request carrying the session's marker) or 'backfill'.
+CREATE TABLE IF NOT EXISTS session_refs (
+  conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  repo TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  source TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_refs_pair
+  ON session_refs(lower(repo), lower(branch));
+CREATE INDEX IF NOT EXISTS idx_session_refs_conversation
+  ON session_refs(conversation_id);
+-- One-time cutover from the single (repo, branch) on the row; a no-op once done.
+INSERT INTO session_refs (conversation_id, repo, branch, source)
+  SELECT id, repo, branch, 'backfill' FROM (
+    SELECT DISTINCT ON (lower(repo), lower(branch)) id, repo, branch
+      FROM conversations
+     WHERE repo IS NOT NULL AND branch IS NOT NULL
+       AND external_id ~ '^slack:[^:]+$'
+     ORDER BY lower(repo), lower(branch), updated_at DESC
+  ) latest
+  ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS app_settings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -365,6 +405,30 @@ DO $$ BEGIN
     ALTER TABLE team_members ADD COLUMN github_login TEXT UNIQUE;
   END IF;
 END $$;
+
+-- A check a cloud coding session asked the orchestrator to run for it
+-- (request_orchestrator_check). Durable because the request outlives the turn
+-- that made it, the container that made it, and possibly this process: its
+-- result has to reach the session whatever happens in between. status is
+-- 'awaiting_approval' | 'running' | 'finished'; a finished row with no
+-- delivered_at is a result still owed to the session. See
+-- lib/orchestrator-checks.ts.
+CREATE TABLE IF NOT EXISTS orchestrator_checks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_channel TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  request JSONB NOT NULL,
+  status TEXT NOT NULL,
+  approval_channel TEXT,
+  approval_ts TEXT,
+  decided_by TEXT,
+  result TEXT,
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_orchestrator_checks_owed
+  ON orchestrator_checks(created_at) WHERE delivered_at IS NULL;
 `;
 
 let schemaEnsured = false;
@@ -444,78 +508,181 @@ export async function registerSessionConversation(input: {
   return rowToConversation(result.rows[0]);
 }
 
+/** A session as routing sees it: the conversation and the repo a pair names. */
+export interface SessionRefRow {
+  id: string;
+  external_id: string | null;
+  repo: string;
+}
+
 /**
- * The open code-channel session whose work is on this repo and branch, or null.
+ * Record that a coding session's work is on `(repo, branch)`.
  *
- * This is what a GitHub review comment is routed by: the PR carries a head
- * branch and a repo, and the session that owns them is the one whose turn the
- * feedback should be. Both halves are needed — branch names collide across
- * repos — and both are compared lowercased, since GitHub does not distinguish
- * `MatildaAI/matilda` from `matildaai/matilda` and a branch recorded off a work
- * tree should not have to match a webhook's byte for byte.
+ * The routing key for every GitHub event (./github-handler). A session may hold
+ * any number of pairs — the follow-up pull request in a second repo is the
+ * reason this is a table and not two columns — but a pair belongs to one
+ * session: recording it again moves it, latest writer wins. That is the same
+ * rule the single column had (the most recently touched session won), made
+ * explicit, and it keeps the lookup from ever having two candidates to guess
+ * between.
+ *
+ * Callers record only what they can attribute: the branch a turn's own work
+ * tree ended on, or a pull request carrying the session's own marker.
+ */
+export async function recordSessionRef(
+  conversationId: string,
+  repo: string,
+  branch: string,
+  source: "run" | "marker"
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `INSERT INTO session_refs (conversation_id, repo, branch, source)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT ((lower(repo)), (lower(branch))) DO UPDATE
+       SET conversation_id = EXCLUDED.conversation_id,
+           repo = EXCLUDED.repo,
+           branch = EXCLUDED.branch,
+           source = EXCLUDED.source,
+           updated_at = now()`,
+    [conversationId, repo, branch, source]
+  );
+}
+
+/**
+ * The code-channel session that owns `(repo, branch)`, or null.
  *
  * Restricted to **code-channel** conversations (the two-segment `slack:C123`
- * shape; see ./session-sweep) because those are the sessions: a thread
- * conversation that happens to have touched the same branch is not one, and
- * waking it would put review feedback in somebody's DM.
- *
- * Most recently touched first, and only one is returned. Two live sessions on
- * one repo and branch would be two agents in one branch's worth of work, which
- * the lane gate exists to prevent; if it ever happens, the one being worked on
- * is the better guess than the one that was abandoned.
+ * shape; see ./session-sweep) because those are the sessions: waking a thread
+ * conversation would put review feedback in somebody's DM.
  */
-export async function getSessionByRepoBranch(
+export async function getSessionByRef(
   repo: string,
   branch: string
-): Promise<Conversation | null> {
+): Promise<SessionRefRow | null> {
   await ensureSchema();
   const result = await getPool().query(
-    `SELECT * FROM conversations
-      WHERE lower(repo) = lower($1)
-        AND lower(branch) = lower($2)
-        AND external_id ~ '^slack:[^:]+$'
-      ORDER BY updated_at DESC
+    `SELECT c.id, c.external_id, r.repo
+       FROM session_refs r JOIN conversations c ON c.id = r.conversation_id
+      WHERE lower(r.repo) = lower($1)
+        AND lower(r.branch) = lower($2)
+        AND c.external_id ~ '^slack:[^:]+$'
       LIMIT 1`,
     [repo, branch]
   );
-  if (result.rows.length === 0) return null;
-  return rowToConversation(result.rows[0]);
+  return result.rows[0] ? (result.rows[0] as SessionRefRow) : null;
 }
 
 /**
- * Every code-channel session whose work is on `branch`, in any repo — newest
- * first. The fallback `getSessionByRepoBranch` needs when a repo was renamed
- * or transferred after the session recorded it: the webhook names the repo as
- * it is now, the row as it was. `findSessionAcrossRenames` in
- * ./github-handler asks GitHub what each candidate's repo is called now.
+ * Every code-channel session holding `branch` in any repo, newest first: the
+ * candidates `findSessionAcrossRenames` asks GitHub about when a repo was
+ * renamed after the pair was recorded.
  */
-export async function getSessionsByBranch(branch: string): Promise<Conversation[]> {
+export async function getSessionRefsByBranch(branch: string): Promise<SessionRefRow[]> {
   await ensureSchema();
   const result = await getPool().query(
-    `SELECT * FROM conversations
-      WHERE lower(branch) = lower($1)
-        AND repo IS NOT NULL
-        AND external_id ~ '^slack:[^:]+$'
-      ORDER BY updated_at DESC
+    `SELECT c.id, c.external_id, r.repo
+       FROM session_refs r JOIN conversations c ON c.id = r.conversation_id
+      WHERE lower(r.branch) = lower($1)
+        AND c.external_id ~ '^slack:[^:]+$'
+      ORDER BY r.updated_at DESC
       LIMIT 20`,
     [branch]
   );
-  return result.rows.map(rowToConversation);
+  return result.rows as SessionRefRow[];
 }
 
 /**
- * Point a session at its repo's current name, once a rename has been seen.
- * Hard cutover: the old name is not kept anywhere.
+ * Re-point a session's pairs from a repo's old name to its current one, once a
+ * rename has been seen. Hard cutover: the old name is not kept anywhere.
  */
-export async function updateConversationRepo(
+export async function renameSessionRefRepo(
   conversationId: string,
-  repo: string
+  oldRepo: string,
+  newRepo: string
 ): Promise<void> {
   await ensureSchema();
-  await getPool().query(`UPDATE conversations SET repo = $1 WHERE id = $2`, [
-    repo,
-    conversationId,
-  ]);
+  await getPool().query(
+    `UPDATE session_refs SET repo = $3, updated_at = now()
+      WHERE conversation_id = $1 AND lower(repo) = lower($2)`,
+    [conversationId, oldRepo, newRepo]
+  );
+  await getPool().query(
+    `UPDATE conversations SET repo = $3 WHERE id = $1 AND lower(repo) = lower($2)`,
+    [conversationId, oldRepo, newRepo]
+  );
+}
+
+/** A self-closed session's archive, as stored on its conversation. */
+export interface PendingArchive {
+  summaryTs?: string;
+  /** When the session closed itself (ISO). */
+  at: string;
+}
+
+/**
+ * Register a pending archive on the conversation keyed `externalId`. Returns
+ * false when there is no such conversation — the caller then has nothing
+ * durable to wait on.
+ */
+export async function setPendingArchive(
+  externalId: string,
+  entry: PendingArchive
+): Promise<boolean> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `UPDATE conversations SET pending_archive = $2::jsonb WHERE external_id = $1`,
+    [externalId, JSON.stringify(entry)]
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * Take the pending archive off a conversation, atomically: exactly one caller
+ * gets it, however many deliveries race to flush the same channel.
+ */
+export async function takePendingArchive(externalId: string): Promise<PendingArchive | null> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `UPDATE conversations c SET pending_archive = NULL
+       FROM (SELECT id, pending_archive FROM conversations
+              WHERE external_id = $1 AND pending_archive IS NOT NULL
+              FOR UPDATE) old
+      WHERE c.id = old.id
+      RETURNING old.pending_archive AS entry`,
+    [externalId]
+  );
+  const entry = result.rows[0]?.entry;
+  if (!entry) return null;
+  return (typeof entry === "string" ? JSON.parse(entry) : entry) as PendingArchive;
+}
+
+/** Whether a conversation has an archive waiting. */
+export async function hasPendingArchive(externalId: string): Promise<boolean> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT 1 FROM conversations WHERE external_id = $1 AND pending_archive IS NOT NULL`,
+    [externalId]
+  );
+  return result.rows.length > 0;
+}
+
+/** Every conversation with an archive waiting, oldest first. */
+export async function listPendingArchives(): Promise<
+  { externalId: string; entry: PendingArchive }[]
+> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT external_id, pending_archive FROM conversations
+      WHERE pending_archive IS NOT NULL AND external_id IS NOT NULL
+      ORDER BY pending_archive->>'at' ASC`
+  );
+  return result.rows.map((row) => ({
+    externalId: row.external_id as string,
+    entry: (typeof row.pending_archive === "string"
+      ? JSON.parse(row.pending_archive)
+      : row.pending_archive) as PendingArchive,
+  }));
 }
 
 export async function getConversation(id: string): Promise<Conversation | null> {
@@ -921,4 +1088,115 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
     created_at: (row.created_at as Date).toISOString(),
     updated_at: (row.updated_at as Date).toISOString(),
   };
+}
+
+// --- Orchestrator checks (see lib/orchestrator-checks.ts) ---
+
+export interface OrchestratorCheckRow {
+  id: string;
+  session_channel: string;
+  kind: string;
+  request: Record<string, unknown>;
+  status: "awaiting_approval" | "running" | "finished";
+  approval_channel: string | null;
+  approval_ts: string | null;
+  decided_by: string | null;
+  result: string | null;
+  delivered_at: string | null;
+  created_at: string;
+}
+
+function checkRow(row: Record<string, unknown> | undefined): OrchestratorCheckRow | null {
+  if (!row) return null;
+  return {
+    ...(row as unknown as OrchestratorCheckRow),
+    request: (typeof row.request === "string" ? JSON.parse(row.request) : row.request) as Record<
+      string,
+      unknown
+    >,
+    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    delivered_at:
+      row.delivered_at instanceof Date ? row.delivered_at.toISOString() : (row.delivered_at as string | null),
+  };
+}
+
+export async function insertOrchestratorCheck(input: {
+  sessionChannel: string;
+  kind: string;
+  request: Record<string, unknown>;
+  status: OrchestratorCheckRow["status"];
+}): Promise<OrchestratorCheckRow> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `INSERT INTO orchestrator_checks (session_channel, kind, request, status)
+     VALUES ($1, $2, $3::jsonb, $4) RETURNING *`,
+    [input.sessionChannel, input.kind, JSON.stringify(input.request), input.status]
+  );
+  return checkRow(result.rows[0]) as OrchestratorCheckRow;
+}
+
+export async function getOrchestratorCheck(id: string): Promise<OrchestratorCheckRow | null> {
+  await ensureSchema();
+  const result = await getPool().query(`SELECT * FROM orchestrator_checks WHERE id::text = $1`, [id]);
+  return checkRow(result.rows[0]);
+}
+
+export async function setOrchestratorCheckApproval(
+  id: string,
+  channel: string,
+  ts: string
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE orchestrator_checks SET approval_channel = $2, approval_ts = $3, updated_at = now()
+      WHERE id::text = $1`,
+    [id, channel, ts]
+  );
+}
+
+/**
+ * Settle an approval, atomically: exactly one decision wins however many
+ * clicks race. Returns null when the check was not awaiting one.
+ */
+export async function decideOrchestratorCheck(
+  id: string,
+  decision: { status: "running" | "finished"; decidedBy: string; result?: string }
+): Promise<OrchestratorCheckRow | null> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `UPDATE orchestrator_checks
+        SET status = $2, decided_by = $3, result = COALESCE($4, result), updated_at = now()
+      WHERE id::text = $1 AND status = 'awaiting_approval'
+      RETURNING *`,
+    [id, decision.status, decision.decidedBy, decision.result ?? null]
+  );
+  return checkRow(result.rows[0]);
+}
+
+export async function finishOrchestratorCheck(id: string, resultText: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE orchestrator_checks SET status = 'finished', result = $2, updated_at = now()
+      WHERE id::text = $1`,
+    [id, resultText]
+  );
+}
+
+export async function markOrchestratorCheckDelivered(id: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE orchestrator_checks SET delivered_at = now(), updated_at = now() WHERE id::text = $1`,
+    [id]
+  );
+}
+
+/** Every check whose result is still owed to its session, oldest first. */
+export async function listOwedOrchestratorChecks(): Promise<OrchestratorCheckRow[]> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT * FROM orchestrator_checks
+      WHERE delivered_at IS NULL AND status IN ('running', 'finished')
+      ORDER BY created_at ASC`
+  );
+  return result.rows.map((r) => checkRow(r) as OrchestratorCheckRow);
 }

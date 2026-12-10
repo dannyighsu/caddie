@@ -17,11 +17,13 @@ import {
   appendMessages,
   updateConversationExecutor,
   updateConversationBranch,
+  recordSessionRef,
   updateSessionId,
   type Message,
 } from "./db";
-import { branchForTurn, branchAfterRun } from "./session-branch";
+import { branchForTurn, branchAfterRun, refAfterRun } from "./session-branch";
 import { codeChannelFromExternalId } from "./session-sweep";
+import { sessionPrMarker } from "./github-webhook";
 import { resumptionFor, sessionKeyForRecord } from "./session-resume";
 import { currentTimePST } from "./helpers";
 import { assembleInboundPrompt, promptAttachments, type Attachment } from "./inbound-prompt";
@@ -501,6 +503,12 @@ export async function handleInboundMessage(
       // for every conversation that isn't a code channel, which cannot close
       // anything. See `AgentInput.sessionChannel` and MAT-182.
       sessionChannel: codeChannelFromExternalId(externalId) ?? undefined,
+      // What the session puts in its pull requests' bodies, so GitHub's own
+      // events say whose branch it is — see `sessionPrMarker`. Only a code
+      // channel is a session a pull request can route back to.
+      sessionMarker: codeChannelFromExternalId(externalId)
+        ? sessionPrMarker(conversation.id)
+        : undefined,
       identity: toRunIdentity(identity),
       // Both from the one resumption above, never picked separately.
       prompt: resumption.prompt,
@@ -662,6 +670,14 @@ export async function handleInboundMessage(
     const nextBranch = branchAfterRun(conversation, result);
     if (nextBranch) {
       await updateConversationBranch(conversation.id, nextBranch);
+    }
+    // And the pair GitHub events route on — see refAfterRun for which
+    // branches never count. Not fatal: the turn is done and answered.
+    const ref = refAfterRun(conversation, result);
+    if (ref) {
+      await recordSessionRef(conversation.id, ref.repo, ref.branch, "run").catch((err) =>
+        console.warn(`[Session] Could not record ${ref.repo}@${ref.branch}:`, err)
+      );
     }
 
     // In "tool" mode a run that delivered no reply leaves the sender with

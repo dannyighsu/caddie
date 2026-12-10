@@ -1,0 +1,13 @@
+{
+  "name": "browser-clean",
+  "description": "Headed Playwright browser with a clean, in-memory profile: no cookies, no logins, nothing kept between runs. What an orchestrator check uses by default instead of the logged-in `browser` profile, so a check requested by a container never acts as the install's accounts. Mounted only by the `orchestrator-check` profile.",
+  "requirements": [
+    "headed-display"
+  ],
+  "server": {
+    "command": "${HARNESS_ROOT}/node_modules/.bin/playwright-mcp",
+    "args": [
+      "--isolated"
+    ]
+  }
+}

@@ -16,9 +16,10 @@ import {
   updateSessionId,
   updateConversationExecutor,
   updateConversationBranch,
+  recordSessionRef,
   type Message,
 } from "./db";
-import { branchForTurn, branchAfterRun } from "./session-branch";
+import { branchForTurn, branchAfterRun, refAfterRun } from "./session-branch";
 import { currentTimePST } from "./helpers";
 import {
   portalIdentity,
@@ -173,6 +174,14 @@ export async function runPortalAgent(
     const nextBranch = branchAfterRun(conversation, result);
     if (nextBranch) {
       await updateConversationBranch(conversation.id, nextBranch);
+    }
+    // And the pair GitHub events route on — see refAfterRun for which
+    // branches never count. Not fatal: the turn is done and answered.
+    const ref = refAfterRun(conversation, result);
+    if (ref) {
+      await recordSessionRef(conversation.id, ref.repo, ref.branch, "run").catch((err) =>
+        console.warn(`[Session] Could not record ${ref.repo}@${ref.branch}:`, err)
+      );
     }
 
     await finishFromResult(runId, result);

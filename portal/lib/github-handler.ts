@@ -13,12 +13,26 @@
  * for which comments are "worth" waking a session for — that judgment needs
  * reading comprehension, which is the session's, not a route's.
  *
- * How the session is found: on `(repo, branch)`. A conversation records the
- * branch its work is on after every run (./session-branch) and the repo it is
- * on when it is opened (`open_session`), and `getSessionByRepoBranch` is the
- * pair. Branch alone would be ambiguous — `main` and anything named after a
- * ticket exist in several repos at once — and waking the wrong session is worse
- * than waking none.
+ * How the session is found: on `(repo, branch)`, through the pairs recorded
+ * for it in `session_refs` (`getSessionByRef`). A session may hold several — a
+ * follow-up pull request in a second repo is its own pair — but a pair belongs
+ * to one session, so there is never a choice between candidates to guess at.
+ * Branch alone would be ambiguous — `main` and anything named after a ticket
+ * exist in several repos at once — and waking the wrong session is worse than
+ * waking none.
+ *
+ * A pair is learned two ways, and the second is the one that doesn't depend on
+ * the portal outliving the turn:
+ *
+ *   - **A finished turn** reports the branch its work tree ended on, recorded
+ *     against the repo the session opened on (./session-branch, ./messaging).
+ *   - **A pull request carrying the session's marker** in its body
+ *     (`sessionPrMarker`, `recordSessionClaim`). GitHub sends the body on every
+ *     `pull_request` event, so the pair is learned from the PR itself — opened,
+ *     pushed to, edited or merged — whether or not the run that opened it was
+ *     orphaned by a redeploy, and in whichever repo it was opened. The session
+ *     is told its marker in its run context, and the runner stamps it onto the
+ *     session's own open PRs at the end of every turn in case it forgot.
  *
  * Delivery is `handleInboundMessage`, the same call ./linear-handler makes. That
  * is what makes this a real turn: it lands in the session's own conversation
@@ -74,6 +88,7 @@ import {
   type MergeConflict,
   type PullRequestClosedEvent,
   type ReviewEvent,
+  type SessionClaim,
   type WorkflowRunEvent,
 } from "./github-webhook.ts";
 
@@ -88,10 +103,10 @@ const realFindSession = async (repo: string, branch: string) => {
   const db = await import("./db.ts");
   const github = await import("./github.ts");
   return findSessionAcrossRenames(repo, branch, {
-    exact: db.getSessionByRepoBranch,
-    byBranch: db.getSessionsByBranch,
+    exact: db.getSessionByRef,
+    byBranch: db.getSessionRefsByBranch,
     currentName: github.currentRepoName,
-    updateRepo: db.updateConversationRepo,
+    updateRepo: db.renameSessionRefRepo,
   });
 };
 const realStartTurn = async (params: InboundMessageParams) =>
@@ -113,20 +128,20 @@ type SessionRef = { id: string; external_id: string | null };
 export interface RenameDeps {
   /** The session recorded under exactly `(repo, branch)`. */
   exact: (repo: string, branch: string) => Promise<SessionRef | null>;
-  /** Every session on `branch`, whatever repo it recorded. */
+  /** Every session holding `branch`, in whatever repo it recorded. */
   byBranch: (branch: string) => Promise<(SessionRef & { repo: string | null })[]>;
   /** What GitHub calls `repo` now — follows a rename or transfer. */
   currentName: (repo: string) => Promise<string | undefined>;
-  /** Re-point a session at its repo's current name. */
-  updateRepo: (id: string, repo: string) => Promise<void>;
+  /** Re-point a session's pairs from a repo's old name to its current one. */
+  updateRepo: (id: string, oldRepo: string, newRepo: string) => Promise<void>;
 }
 
 /**
  * The session that owns `(repo, branch)`, including one that recorded the repo
  * under a name it has since lost.
  *
- * A session records its repo once, when it opens. Rename or transfer the repo
- * afterwards and every webhook names it by its new name, so the exact lookup
+ * A pair records the repo under the name it had then. Rename or transfer the
+ * repo afterwards and every webhook names it by its new name, so the exact lookup
  * misses and the session goes deaf — which is what happened to a session opened
  * for a repo that was renamed mid-session. GitHub keeps answering an old name
  * with a redirect to the new one, so on a miss each session on the same branch
@@ -161,7 +176,7 @@ export async function findSessionAcrossRenames(
         `${repo}; re-pointing it`,
     );
     try {
-      await deps.updateRepo(candidate.id, repo);
+      await deps.updateRepo(candidate.id, candidate.repo!, repo);
     } catch (err) {
       // Routing this delivery doesn't depend on the write; the next one just
       // pays for the lookup again.
@@ -170,6 +185,62 @@ export async function findSessionAcrossRenames(
     return candidate;
   }
   return null;
+}
+
+/** What `recordSessionClaim` reads and writes, injectable for tests. */
+export interface ClaimDeps {
+  /** The conversation the marker names, as much as this needs. */
+  lookup?: (conversationId: string) => Promise<{ external_id: string | null } | null>;
+  /** Record the pair. */
+  record?: (conversationId: string, repo: string, branch: string) => Promise<void>;
+}
+
+const realLookup = async (id: string) => (await import("./db.ts")).getConversation(id);
+const realRecord = async (id: string, repo: string, branch: string) =>
+  (await import("./db.ts")).recordSessionRef(id, repo, branch, "marker");
+
+/**
+ * A pull request names a session in its body: record its head `(repo, branch)`
+ * as that session's, so every later event on it routes there.
+ *
+ * Three refusals, each logged and none an error:
+ *
+ *   - **The author is not on the team.** The marker is an id in a PR body, and
+ *     on a public repo anybody can read one and paste it into a pull request
+ *     of their own, which would point that stranger's branch at the session.
+ *     So the pull request has to have been opened by a roster member — which
+ *     a session's always is, since it opens them with the install's own
+ *     `GH_TOKEN`, whose login is a team member's `githubLogin`.
+ *   - **No such conversation, or not a code-channel session.** A marker that
+ *     names nothing routable records nothing.
+ *   - **The write fails.** Routing this very delivery may still work from what
+ *     is already recorded; the next event on the PR tries again.
+ *
+ * Re-recording a pair moves it (latest writer wins; see `recordSessionRef`), so
+ * a branch a second session took over follows the marker it now carries.
+ */
+export async function recordSessionClaim(claim: SessionClaim, deps: ClaimDeps = {}): Promise<boolean> {
+  const where = `${claim.prRepo}#${claim.prNumber} (${claim.repo}@${claim.branch})`;
+  if (resolveGitHubIdentity(claim.author).kind !== "authenticated") {
+    console.warn(
+      `[GitHub Handler] ${where} names session ${claim.conversationId} but was opened by ` +
+        `${claim.author ?? "an unknown author"}, who is not on the team; not recording it`,
+    );
+    return false;
+  }
+  try {
+    const conversation = await (deps.lookup ?? realLookup)(claim.conversationId);
+    if (!codeChannelFromExternalId(conversation?.external_id ?? null)) {
+      console.log(`[GitHub Handler] ${where} names ${claim.conversationId}, which is not a session; ignoring`);
+      return false;
+    }
+    await (deps.record ?? realRecord)(claim.conversationId, claim.repo, claim.branch);
+  } catch (err) {
+    console.warn(`[GitHub Handler] Could not record ${where} for session ${claim.conversationId}:`, err);
+    return false;
+  }
+  console.log(`[GitHub Handler] ${where} is session ${claim.conversationId}'s work (marker)`);
+  return true;
 }
 
 /**

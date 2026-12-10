@@ -292,6 +292,22 @@ export interface AgentInput {
    */
   sessionChannel?: string;
   /**
+   * The line a coding session puts in the body of every pull request it opens,
+   * naming the session, so GitHub's own `pull_request` events tell the portal
+   * which session the branch is — whether or not the turn that pushed it ever
+   * reported back, and in whichever repo it was opened (2026-12-09: turns
+   * orphaned by a redeploy never recorded their branch, and a follow-up PR in a
+   * second repo was never recorded at all).
+   *
+   * Opaque here: the portal composes it (`sessionPrMarker` in
+   * portal/lib/github-webhook.ts) and reads it back. Carried into the run
+   * context (`Session marker:`), and used by the runner to stamp the session's
+   * own open pull requests at the end of a turn in case the agent didn't —
+   * see ../executor/session-marker.ts. Unlike `sessionChannel` it is *not*
+   * withheld: it grants nothing, and the container is where it is needed.
+   */
+  sessionMarker?: string;
+  /**
    * Origin identity for this run — trust tier, sender, and origin channel,
    * bundled so they always travel together. Required: every entry point must
    * state who is driving the run and at what trust.

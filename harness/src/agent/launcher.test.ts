@@ -312,6 +312,27 @@ describe("createLauncher", () => {
 
       const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
       expect(prompt).not.toContain("Session branch:");
+      expect(prompt).not.toContain("Session marker:");
+    });
+
+    it("hands a session its pull request marker, from its first turn on", async () => {
+      // The marker is how GitHub's own events say whose a pull request is, so
+      // it has to be there before the first PR is opened — on turn one, when
+      // there is no branch yet.
+      mockAgent({ systemPrompt: "CODING.md" }, { "CODING.md": "You are a coding agent." });
+      mockFs.readdir.mockResolvedValue([] as any);
+      const runtime = mockRuntime();
+      const launcher = createLauncher(runtime, {
+        agentDir: "/agent",
+        capabilitiesDir: "/caps",
+        team: () => [],
+      });
+
+      const marker = "<!-- caddie-session:0b6f6c2e-6a3e-4d55-9a4b-6f0c1d2e3f40 -->";
+      await launcher.launch({ identity: ID, profile: "sub", prompt: "start", sessionMarker: marker });
+
+      const prompt: string = (runtime.execute as any).mock.calls[0][0].prompt;
+      expect(prompt).toContain(`Session marker: ${marker}`);
     });
 
     it("keeps the team directory for a run that is the agent", async () => {

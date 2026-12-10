@@ -62,7 +62,10 @@ rather than in an orchestrator turn. Only two kinds of work genuinely need the
 orchestrator — a **headed browser**, and **credentialling or local state that
 only exists on that machine** — and reading a repo to answer a question is not
 change-making and stays inline (`repo-mount`). The agent-facing side of this is
-capability 13 in `harness/agent/SYSTEM.md` and the `self-modification` skill.
+capability 13 in `harness/agent/SYSTEM.md` and the `self-modification` skill. A cloud
+session that needs one of those two for a **check** asks the orchestrator with
+`request_orchestrator_check`, fire-and-forget, and gets the result as a later
+turn — see [docs/EXECUTORS.md](docs/EXECUTORS.md) § Orchestrator checks.
 
 A conversation is also **pinned** to the executor its first run landed on, and
 to one container lane when that is `ephemeral`: its turns reach the same

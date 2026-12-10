@@ -14,7 +14,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { branchForTurn, branchAfterRun } from "./session-branch.ts";
+import { branchForTurn, branchAfterRun, refAfterRun } from "./session-branch.ts";
 
 // --- Out to the container ---
 
@@ -102,4 +102,30 @@ test("the branch survives a sleep, a failed dispatch and a read-only turn", () =
   // Turn five answers a question without touching the checkout; still no loss.
   assert.equal(turn({}), "mat-164-the-task");
   assert.equal(conversation.branch, "mat-164-the-task");
+});
+
+// --- The pair GitHub routes on ---
+
+test("a finished turn's branch is recorded against the repo the session opened on", () => {
+  assert.deepEqual(
+    refAfterRun({ repo: "dannyighsu/caddie" }, { branch: "session-routing-durability" }),
+    { repo: "dannyighsu/caddie", branch: "session-routing-durability" }
+  );
+});
+
+test("a rescue branch routes; nothing is recorded without a repo or a branch", () => {
+  assert.deepEqual(refAfterRun({ repo: "o/r" }, { branch: "wip/conv-77" }), {
+    repo: "o/r",
+    branch: "wip/conv-77",
+  });
+  assert.equal(refAfterRun({ repo: null }, { branch: "fix" }), null);
+  assert.equal(refAfterRun({ repo: "o/r" }, {}), null);
+});
+
+test("a turn that ended on a shared branch doesn't claim it for routing", () => {
+  // A read-only turn ends clean on `main`. Recording that pair would make
+  // every failing CI run on main a turn of this session.
+  for (const branch of ["main", "master", "develop", "trunk", "HEAD"]) {
+    assert.equal(refAfterRun({ repo: "o/r" }, { branch }), null, branch);
+  }
 });

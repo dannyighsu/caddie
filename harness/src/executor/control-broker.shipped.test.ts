@@ -16,6 +16,7 @@ import { readdir, readFile } from "fs/promises";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { BROKERED_ACTIONS, isBrokeredAction } from "./control-broker.js";
+import { CHECK_KINDS, CHECK_REQUEST_FIELDS, loadOrchestratorCheckConfig } from "./orchestrator-check.js";
 
 const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CAPABILITIES_DIR = resolve(HARNESS_ROOT, "capabilities");
@@ -34,7 +35,7 @@ async function declarations(): Promise<Declaration[]> {
 }
 
 describe("shipped capabilities vs the broker's allowlist", () => {
-  it("only reply, email-team and close-session are brokered", async () => {
+  it("only reply, email-team, close-session and orchestrator-check are brokered", async () => {
     // Not a style assertion. Adding a capability here is a decision about what
     // a container may make the orchestrator do on its behalf, and it belongs
     // in a diff someone reads — together with the `BROKERED_ACTIONS` change it
@@ -45,11 +46,15 @@ describe("shipped capabilities vs the broker's allowlist", () => {
     // travels, and which session is closed comes from the run's own record
     // (MAT-182). The orchestrator's channel-taking `close_session` stays on
     // `egress`, which is refused at placement.
+    //
+    // `orchestrator-check` is on it for the same reason: the container names
+    // a kind from a closed set and the criteria, and where the result is
+    // delivered comes from the run's own record.
     const brokered = (await declarations())
       .filter((d) => (d.requirements ?? []).includes("brokered-control"))
       .map((d) => d.name)
       .sort();
-    expect(brokered).toEqual(["close-session", "email-team", "reply"]);
+    expect(brokered).toEqual(["close-session", "email-team", "orchestrator-check", "reply"]);
   });
 
   it("the close-session tool sends no channel of its own", async () => {
@@ -114,5 +119,55 @@ describe("shipped capabilities vs the broker's allowlist", () => {
         "CADDIE_CONTROL_URL"
       );
     }
+  });
+
+  it("the orchestrator-check tool offers exactly the kinds the broker accepts", async () => {
+    // The tool's enum is what the agent sees; CHECK_KINDS is what is enforced.
+    // A kind in one and not the other is either a tool that is refused at
+    // first use or a kind nobody can ask for.
+    const source = await readFile(resolve(HARNESS_ROOT, "tools/orchestrator-check-mcp.mjs"), "utf-8");
+    const declared = source.match(/const CHECK_KINDS = (\[[^\]]*\]);/);
+    expect(declared, "the tool declares CHECK_KINDS").toBeTruthy();
+    expect(JSON.parse((declared as RegExpMatchArray)[1])).toEqual([...CHECK_KINDS]);
+    // And it never sends a destination of its own.
+    expect(source).not.toMatch(/slackChannel|externalId|replyTarget/);
+    // Every property it offers is a field the broker forwards.
+    const props = [...source.matchAll(/^ {8}([a-zA-Z]+): \{/gm)].map((m) => m[1]);
+    expect(props.sort()).toEqual([...CHECK_REQUEST_FIELDS].sort());
+  });
+
+  it("the config parameterizes exactly the kinds that exist", async () => {
+    // harness/orchestrator-checks.json is the reviewable half (allowlist,
+    // resource patterns). A section for a kind the code doesn't have would read
+    // as if it were enabled; a kind with no section has no reviewed rules.
+    const raw = JSON.parse(await readFile(resolve(HARNESS_ROOT, "orchestrator-checks.json"), "utf-8"));
+    expect(Object.keys(raw).filter((k) => !k.startsWith("_")).sort()).toEqual([...CHECK_KINDS].sort());
+    const config = loadOrchestratorCheckConfig();
+    expect(config["deploy-verify"].repos.length).toBeGreaterThan(0);
+    for (const pattern of config["deploy-verify"].resourceNamePatterns) {
+      // A pattern that is only a wildcard would allow any name.
+      expect(pattern.replace(/\*/g, "").length, pattern).toBeGreaterThan(0);
+    }
+  });
+
+  it("the check runs on profiles that cannot reach the install's accounts or the control API", async () => {
+    // A check is a persistent run driven by text a container wrote. Its
+    // profiles keep it to the browser and the shell: no mail, no egress, no
+    // purge — and the clean browser unless the request asked (and a person
+    // approved) otherwise.
+    const agent = JSON.parse(await readFile(resolve(HARNESS_ROOT, "agent/agent.json"), "utf-8"));
+    const all: string[] = agent.capabilities;
+    for (const [name, browser] of [
+      ["orchestrator-check", "browser-clean"],
+      ["orchestrator-check-logged-in", "browser"],
+    ] as const) {
+      const profile = agent.profiles[name];
+      expect(profile, name).toBeTruthy();
+      expect(profile.executor ?? "persistent", name).toBe("persistent");
+      const mounted = new Set(all.filter((c) => !(profile.removeCapabilities ?? []).includes(c)));
+      for (const c of profile.addCapabilities ?? []) mounted.add(c);
+      expect([...mounted].sort(), name).toEqual([browser]);
+    }
+    expect(agent.profiles.coding.addCapabilities).toContain("orchestrator-check");
   });
 });

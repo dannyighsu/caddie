@@ -30,13 +30,26 @@
     },
     "coding": {
       "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
-      "addCapabilities": ["web-search", "close-session", "preview"],
+      "addCapabilities": ["web-search", "close-session", "orchestrator-check", "preview"],
       "skills": ["cloud-coding-session"],
       "systemPrompt": "CODING.md",
       "proxyCapabilities": ["linear"],
       "enableChrome": false,
       "grant": "user",
       "executor": "ephemeral"
+    },
+    "orchestrator-check": {
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "addCapabilities": ["browser-clean"],
+      "enableChrome": false,
+      "grant": "user",
+      "executor": "persistent"
+    },
+    "orchestrator-check-logged-in": {
+      "removeCapabilities": ["notion", "egress", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "enableChrome": false,
+      "grant": "user",
+      "executor": "persistent"
     },
     "compliant": {
       "removeCapabilities": ["notion", "google-gmail", "email", "browser", "linear", "artifacts"],

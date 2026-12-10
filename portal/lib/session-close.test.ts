@@ -4,20 +4,24 @@
  * The rule is the whole point — the archive waits for the turn's answer to be
  * delivered into the channel, because a cloud session's last message is
  * relayed after its run ends and Slack refuses a post into an archived
- * channel. Slack itself is injected, so these are the ordering rules rather
- * than the plumbing.
+ * channel. The register is durable now (a column on the conversation), so the
+ * other half is the sweep that finishes an archive nobody was left to flush.
+ * Slack, the store and the ledger are injected, so these are the ordering
+ * rules rather than the plumbing.
  *
  * Run: node --test --experimental-strip-types lib/session-close.test.ts
  */
 
-import { test, beforeEach } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
   archivePendingFor,
-  clearPendingArchives,
   deferArchive,
   flushArchive,
+  flushStaleArchives,
+  memoryArchiveStore,
+  STALE_ARCHIVE_GRACE_MS,
 } from "./session-close.ts";
 
 /** Records what Slack was asked to archive. */
@@ -32,63 +36,166 @@ function recorder(result: { ok: boolean; code?: string } = { ok: true }) {
   };
 }
 
-beforeEach(() => {
-  clearPendingArchives();
-});
+/** A fresh store and Slack per test — nothing shared through the module. */
+function setup(result?: { ok: boolean; code?: string }) {
+  const store = memoryArchiveStore();
+  const slack = recorder(result);
+  return { store, slack, deps: { store, archive: slack.archive } };
+}
+
+const T0 = new Date("2026-12-09T23:30:00Z");
+const later = (ms: number) => new Date(T0.getTime() + ms);
 
 test("a channel nobody closed is never archived by a delivery", async () => {
   // Every ordinary turn in every code channel takes this path, so it has to be
   // a no-op rather than a lookup that goes wrong quietly.
-  const slack = recorder();
-  assert.equal(archivePendingFor("C1"), false);
-  assert.equal(await flushArchive("C1", slack.archive), false);
+  const { deps, slack } = setup();
+  assert.equal(await archivePendingFor("C1", deps), false);
+  assert.equal(await flushArchive("C1", deps), false);
   assert.deepEqual(slack.calls, []);
 });
 
 test("a session that closed itself is archived once its answer is delivered", async () => {
-  const slack = recorder();
-  deferArchive("C1", "1733.0001");
+  const { deps, slack } = setup();
+  assert.equal(await deferArchive("C1", "1733.0001", deps), true);
   // Still open while the turn finishes: this is the window the session's own
   // final message is posted in.
-  assert.equal(archivePendingFor("C1"), true);
+  assert.equal(await archivePendingFor("C1", deps), true);
   assert.deepEqual(slack.calls, []);
 
-  assert.equal(await flushArchive("C1", slack.archive), true);
+  assert.equal(await flushArchive("C1", deps), true);
   // The closing report's ts travels, so Slack shares it back on the message
   // that asked for the session.
   assert.deepEqual(slack.calls, [{ channel: "C1", summaryTs: "1733.0001" }]);
 });
 
 test("the archive happens once, not on every later delivery", async () => {
-  const slack = recorder();
-  deferArchive("C1");
-  assert.equal(await flushArchive("C1", slack.archive), true);
-  assert.equal(await flushArchive("C1", slack.archive), false);
+  const { deps, slack } = setup();
+  await deferArchive("C1", undefined, deps);
+  assert.equal(await flushArchive("C1", deps), true);
+  assert.equal(await flushArchive("C1", deps), false);
   assert.equal(slack.calls.length, 1);
 });
 
 test("only the channel that closed itself is archived", async () => {
-  const slack = recorder();
-  deferArchive("C1");
-  assert.equal(await flushArchive("C2", slack.archive), false);
+  const { deps, slack } = setup();
+  await deferArchive("C1", undefined, deps);
+  assert.equal(await flushArchive("C2", deps), false);
   assert.deepEqual(slack.calls, []);
-  assert.equal(archivePendingFor("C1"), true);
+  assert.equal(await archivePendingFor("C1", deps), true);
 });
 
 test("a Slack refusal leaves the channel open instead of throwing at the handler", async () => {
   // The turn is over and its answer is already out. A channel left open with
   // its closing report in it is what `list_sessions` surfaces for the
   // orchestrator's own close_session to finish off.
-  const slack = recorder({ ok: false, code: "restricted_action" });
-  deferArchive("C1");
-  assert.equal(await flushArchive("C1", slack.archive), false);
+  const { deps, slack } = setup({ ok: false, code: "restricted_action" });
+  await deferArchive("C1", undefined, deps);
+  assert.equal(await flushArchive("C1", deps), false);
   assert.equal(slack.calls.length, 1);
 });
 
 test("a Slack client that throws is not allowed to take the handler down", async () => {
-  deferArchive("C1");
-  const archived = await flushArchive("C1", async () => {
-    throw new Error("socket hang up");
+  const { store } = setup();
+  await deferArchive("C1", undefined, { store });
+  const archived = await flushArchive("C1", {
+    store,
+    archive: async () => {
+      throw new Error("socket hang up");
+    },
   });
   assert.equal(archived, false);
+});
+
+test("a store that can't be written reports it rather than throwing at close_session", async () => {
+  const store = memoryArchiveStore();
+  store.set = async () => {
+    throw new Error("connection terminated");
+  };
+  assert.equal(await deferArchive("C1", undefined, { store }), false);
+});
+
+test("the register outlives the process that wrote it", async () => {
+  // The 2026-12-09 failure: the close was registered, the process went away,
+  // and the entry went with it. A second process — a second set of functions
+  // over the same store — finds it and archives on its first delivery.
+  const { store, slack } = setup();
+  await deferArchive("C1", "1733.0002", { store, now: T0 });
+  assert.equal(await flushArchive("C1", { store, archive: slack.archive }), true);
+  assert.deepEqual(slack.calls, [{ channel: "C1", summaryTs: "1733.0002" }]);
+});
+
+// --- The sweep for an archive nobody flushed ---
+
+test("the sweep leaves an archive alone inside its grace period", async () => {
+  const { deps, slack } = setup();
+  await deferArchive("C1", undefined, { ...deps, now: T0 });
+  const archived = await flushStaleArchives({
+    ...deps,
+    now: later(STALE_ARCHIVE_GRACE_MS - 1),
+    runningIn: async () => new Set(),
+  });
+  assert.deepEqual(archived, []);
+  assert.deepEqual(slack.calls, []);
+});
+
+test("the sweep never archives under a turn that may still answer", async () => {
+  // The MAT-188 shape: the session closed itself from a turn orphaned by a
+  // redeploy. Until the ledger stops calling that turn running, its answer
+  // may yet be delivered, and the channel has to be there for it.
+  const { deps, slack } = setup();
+  await deferArchive("C1", undefined, { ...deps, now: T0 });
+  const archived = await flushStaleArchives({
+    ...deps,
+    now: later(STALE_ARCHIVE_GRACE_MS * 6),
+    runningIn: async (channels) => new Set(channels),
+  });
+  assert.deepEqual(archived, []);
+  assert.deepEqual(slack.calls, []);
+});
+
+test("the sweep archives one left behind once its grace has passed and nothing runs", async () => {
+  const { deps, slack, store } = setup();
+  await deferArchive("C1", "1733.0003", { ...deps, now: T0 });
+  await deferArchive("C2", undefined, { ...deps, now: later(STALE_ARCHIVE_GRACE_MS) });
+  const asked: string[][] = [];
+  const archived = await flushStaleArchives({
+    ...deps,
+    now: later(STALE_ARCHIVE_GRACE_MS + 1),
+    runningIn: async (channels) => {
+      asked.push(channels);
+      return new Set();
+    },
+  });
+  // Only the stale one is asked about and archived; the fresh one waits.
+  assert.deepEqual(asked, [["C1"]]);
+  assert.deepEqual(archived, ["C1"]);
+  assert.deepEqual(slack.calls, [{ channel: "C1", summaryTs: "1733.0003" }]);
+  assert.equal(await archivePendingFor("C2", { store }), true);
+});
+
+test("a ledger it can't read means nothing is archived this tick", async () => {
+  // Late is the failure worth having; early is the one that loses an answer.
+  const { deps, slack } = setup();
+  await deferArchive("C1", undefined, { ...deps, now: T0 });
+  const archived = await flushStaleArchives({
+    ...deps,
+    now: later(STALE_ARCHIVE_GRACE_MS * 2),
+    runningIn: async () => {
+      throw new Error("ledger down");
+    },
+  });
+  assert.deepEqual(archived, []);
+  assert.deepEqual(slack.calls, []);
+});
+
+test("an archive the sweep and a delivery race for happens once", async () => {
+  const { deps, slack } = setup();
+  await deferArchive("C1", undefined, { ...deps, now: T0 });
+  const [swept, delivered] = await Promise.all([
+    flushStaleArchives({ ...deps, now: later(STALE_ARCHIVE_GRACE_MS), runningIn: async () => new Set() }),
+    flushArchive("C1", deps),
+  ]);
+  assert.equal(slack.calls.length, 1);
+  assert.equal(swept.length + (delivered ? 1 : 0), 1);
 });

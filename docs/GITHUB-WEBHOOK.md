@@ -20,24 +20,76 @@ waking a session for; that judgment needs reading comprehension.
 
 ## How a comment finds its session
 
-On `(repo, branch)`.
+On `(repo, branch)`, through the pairs recorded for the session in the
+`session_refs` table.
 
-A conversation records the branch its work is on after every run
-(`portal/lib/session-branch.ts`) and the repo it is on when it is opened
-(`open_session`'s `repo` argument). A pull request carries both — its head
-branch and its repository — so the pair identifies the session.
+A session can hold **more than one pair**: its work in the repo it opened on,
+and a follow-up pull request in a second repo is a second pair. A pair belongs
+to **one** session — recording it again moves it, latest writer wins — so a
+lookup never has two candidates to choose between.
 
 Both halves are needed. Branch names collide across repos: `main` does, and so
 does anything named after a ticket, which is most of them. Matching on branch
 alone would eventually wake the wrong session, which is worse than waking none.
 
-**A session opened without a repo hears nothing.** Nothing breaks, but no review
-comment will ever reach it, because half the key is missing. `list_sessions`
-reports the repo, so a session missing one is visible.
-
 No session for a `(repo, branch)` is **not an error**: most pull requests on an
 install's repos were opened by a person, and an org-level webhook sees every one
 of them. It is logged and dropped — no fallback to a guessed session, no alert.
+
+### How a session's pairs are learned
+
+Two ways, and the second is the one that matters when things go wrong:
+
+1. **A finished turn.** The runner reads the branch off the work tree and the
+   portal records it against the repo the session opened on
+   (`refAfterRun` in `portal/lib/session-branch.ts`). `main`, `master`,
+   `develop` and `trunk` are never recorded: a turn that only read code ends
+   on the default branch, and every failing CI run there would otherwise wake
+   that session.
+2. **The session's marker in a pull request body.** Every coding session is
+   handed a line in its run context —
+   `Session marker: <!-- caddie-session:<conversation id> -->` — and told to
+   put it in the body of every pull request it opens, in any repo
+   (`harness/agent/CODING.md`). GitHub sends the body on every `pull_request`
+   event, so whichever of `opened`, `synchronize`, `edited` or `closed` the
+   portal hears first records the head `(repo, branch)` for that session
+   (`recordSessionClaim`) **before** anything routes on the delivery. The
+   merge of a pull request whose opening was missed still reaches its session.
+
+   The runner backs the agent up: at the end of every turn it finds the
+   branches the turn pushed — in every checkout in the workspace, read off
+   the remote-tracking reflogs — and adds the marker to the session's own open
+   pull requests on them (`harness/src/executor/session-marker.ts`). That edit
+   arrives as `pull_request` `edited`.
+
+Why the second exists: until 2026-12-09 the pair was learned only from a
+finished turn, and the portal redeployed once per merge that day. A turn
+in flight during a redeploy is orphaned — nobody is left to collect its result,
+so its branch was never recorded and the merge of its pull request found no
+session (MAT-188's `MatildaAI/matilda#786`, MAT-136's `#784`). A session's
+second pull request in another repo was never recorded at all (MAT-187's
+`#785`). The marker travels with the pull request on GitHub's side, so neither
+the portal's uptime nor which repo the PR is in matters.
+
+Why not have the container report its pushes instead: the container never dials
+home (`docs/EXECUTORS.md` § Brokered control). Everything it says rides on the
+orchestrator's poll of the run, and an orphaned run has no poll. GitHub's
+deliveries don't depend on that.
+
+**A marker is only honoured on a team member's pull request.** It is an id in a
+PR body; on a public repo anybody can read one and paste it into their own pull
+request, which would point a stranger's branch at the session. So the PR's
+author has to resolve to a roster member by `githubLogin` — which a session's
+own PRs do, since they are opened with the install's `GH_TOKEN`. **The account
+`GH_TOKEN` belongs to must have its `githubLogin` in the roster**, or markers
+are logged and ignored and only finished turns record pairs.
+
+A session's repo as given to `open_session` is checked with GitHub once and
+recorded under GitHub's current name for it. A name GitHub doesn't know is kept
+as given with a warning (the portal's token may not see a private repo), which
+is how sessions came to record `MatildaAI/caddie` — a name that never existed.
+It matters less now: a marker names the PR's real repo whatever the session was
+opened with.
 
 ## Registering it
 
@@ -240,18 +292,39 @@ was (routed on the head repo, so a fork's PR reaches nobody).
 
 Both run as the install owner, for the reasons the CI turn does.
 
+### When the session closes itself
+
+A session that calls `close_session` from inside its turn gets its closing
+report posted at once, but its channel is archived only **after** the turn's own
+answer has been relayed into it — Slack refuses a post into an archived
+channel (`portal/lib/session-close.ts`). The pending archive is stored on the
+conversation (`conversations.pending_archive`), not in the portal's memory, and
+is flushed:
+
+- by **any delivery into the channel** — the reply to a Slack message
+  (including the last of several steered into one turn), or the relayed answer
+  to a review, CI failure, conflict or merge turn;
+- by **the scheduler's tick** (every 30 seconds, from startup) for one nothing
+  flushed: once it is ten minutes old **and** the run ledger shows no turn
+  running in that conversation. A turn orphaned by a restart stays "running"
+  until its lease is reaped, so the sweep never archives under a turn whose
+  answer could still arrive.
+
+The same tick puts a code channel back to "ready" when the ledger reaps its
+orphaned turn, which the dead handler would otherwise have done.
+
 ## Renamed repos
 
-A session records its repo once, when it opens; GitHub names the repo as it is
-*now* in every delivery. So a repo renamed or transferred mid-session would
+A pair records the repo under the name it had when it was learned; GitHub names
+the repo as it is *now* in every delivery. So a repo renamed or transferred mid-session would
 make its sessions deaf. GitHub keeps answering an old name with a redirect to
 the new one, and that is what closes the gap (`findSessionAcrossRenames`):
 
 1. Look the session up on `(repo, branch)` as usual.
 2. On a miss, take the sessions on the same branch whose recorded repo
    differs, and ask GitHub what each recorded repo is called now.
-3. One that now resolves to the delivery's repo is the session. Its row is
-   re-pointed at the new name, so the next delivery is an exact hit and the old
+3. One that now resolves to the delivery's repo is the session. Its pairs
+   under the old name are re-pointed at the new one, so the next delivery is an exact hit and the old
    name is gone.
 
 Names are compared after resolution rather than numeric ids, which is enough: a
@@ -348,7 +421,11 @@ where the event carried them.
 | The route | `portal/app/api/github/webhook/route.ts` |
 | The GitHub API reads (head branch, mergeability, open PRs into a branch, a repo's current name) | `portal/lib/github.ts` |
 | The public-host gate | `portal/middleware.ts` |
-| `(repo, branch)` lookup, the by-branch fallback, and the `repo` column | `portal/lib/db.ts` |
+| `session_refs` (record, look up, by-branch fallback, rename), and `pending_archive` | `portal/lib/db.ts` |
+| The session marker's format and parsing; the claim on a `pull_request` event | `portal/lib/github-webhook.ts` |
+| Adding the marker to a session's open PRs at the end of a turn | `harness/src/executor/session-marker.ts` |
+| Which pair a finished turn records | `portal/lib/session-branch.ts` |
+| The pending self-close archive and its sweep | `portal/lib/session-close.ts`, called from `portal/lib/scheduler.ts` |
 
 The split follows the Linear webhook's (`portal/lib/linear-webhook.ts` +
 `linear-handler.ts` + its route): everything worth testing is pure, and the route
