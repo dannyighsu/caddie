@@ -274,6 +274,45 @@ The rules for reading a conversation row are in
 the listing itself is `listSlackSessions` in
 [portal/lib/sessions.ts](../portal/lib/sessions.ts).
 
+### Messaging one that is open
+
+The orchestrator can't speak to an open session the way a person does. Its own
+posts never become turns: `slack-inbound` drops the bot's messages and
+`self-posts` drops anything the harness posted, which is the guard that keeps a
+channel's bootstrap out of it and must stay. And a second `open_session` for the
+same ticket isn't a message either. It re-registers the session's conversation
+as the authority, as if the channel were new.
+
+`message_session` is the way in. It takes `conversationId` or a code `channel`
+plus the `message`, and:
+
+1. **Refuses anything that isn't an open session.** That covers no such
+   conversation, a conversation that isn't a session, a channel Slack reports
+   archived or not a code channel, and a session that closed itself and is
+   waiting to be archived. A code-channel conversation is a session by its key.
+   A thread is one only when it has a pinned profile and opens with the
+   session's seed post.
+2. **Claims the conversation's lane**, so the message queues behind anything
+   already in line instead of racing it. A turn already running is steered or
+   held and run next by the dispatcher, as any mid-turn message is. It never
+   starts a second run.
+3. **Posts it visibly**, headed `From <agent name>:`, top-level in the channel
+   or in the session's thread. The post is recorded as a self-post, so it never
+   comes back as a second copy of the turn.
+4. **Queues the turn** through `handleInboundMessage` on the session's own
+   external id and pinned profile, with its usual relay.
+
+The turn runs on `orchestratorIdentity`. That is `portalIdentity`, the identity
+`open_session` gives a first turn, so the trust tier is `team` and no higher. It
+is marked `via: "orchestrator"`, so the session's prompt and history say
+*Orchestrator, on behalf of <member>* rather than putting the words in the
+member's mouth.
+
+Only the orchestrator has it. It is an `egress` tool, which every coding and
+cloud profile removes and placement refuses on `ephemeral`. It is not in the
+control broker's `BROKERED_ACTIONS`, so a session can't message another session.
+Code: [portal/lib/session-message.ts](../portal/lib/session-message.ts).
+
 ## How Caddie handles it
 
 | Concern | Regular channel or DM | Code channel |

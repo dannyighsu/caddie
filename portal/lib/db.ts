@@ -26,7 +26,16 @@ export interface Message {
    * identity layer existed (rendered as `[User]` in history).
    */
   sender?:
-    | { kind: "authenticated"; userId: string }
+    | {
+        kind: "authenticated";
+        userId: string;
+        /**
+         * The orchestrator agent wrote this on the member's behalf
+         * (`message_session`), so history says so rather than putting the
+         * words in the member's mouth. See ResolvedIdentity in ./identity.
+         */
+        via?: "orchestrator";
+      }
     | { kind: "guest" };
   /**
    * Set when the message was purged as suspected phishing or prompt injection.

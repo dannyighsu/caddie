@@ -225,6 +225,35 @@ const tools = [
     },
   },
   {
+    name: "message_session",
+    description:
+      "Send a message into a CODING SESSION that is already open, as that session's next turn — to add a related task to it, correct it, or redirect it. " +
+      "THIS IS THE ONLY WAY TO TALK TO AN OPEN SESSION. post_to_slack into its channel shows up there but the session never hears it (its own posts are not turns), and open_session again for the same ticket re-registers the session instead of messaging it — never do that. " +
+      "Name the session by `conversationId` or by its code `channel`, both as list_sessions and open_session report them. Closed or archived sessions, and anything that is not a session, are refused with the reason. " +
+      "The message is posted visibly into the session's channel (or thread), headed 'From <your name>:', so the person there sees what you said, and it runs as a turn on your behalf at the same team trust as a team member's own message in that channel. " +
+      "If the session is mid-turn the message is folded into that turn or runs right after it; it never starts a second run. " +
+      "Returns as soon as it is queued. The session answers in its own channel, not here — so don't wait for a result, and tell the person where the answer will land. " +
+      "Like open_session's `task`, write it as a standalone instruction: the session has no memory of this conversation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        conversationId: {
+          type: "string",
+          description: "The session's conversation id (list_sessions' `conversationId`, or open_session's result).",
+        },
+        channel: {
+          type: "string",
+          description: "Or the session's code channel id (list_sessions' `channel`). Pass one of the two.",
+        },
+        message: {
+          type: "string",
+          description: "What to tell the session. Becomes its next turn, verbatim, and is posted visibly into its channel.",
+        },
+      },
+      required: ["message"],
+    },
+  },
+  {
     name: "schedule_reminder",
     description:
       "Schedule a one-shot notification (reminder) to be sent at a specific time. " +
@@ -812,6 +841,40 @@ async function handleCloseSession(args) {
   };
 }
 
+/** Queue a message as an open session's next turn. */
+async function handleMessageSession(args) {
+  if (!args.conversationId && !args.channel) {
+    return {
+      content: [{ type: "text", text: "Say which session: pass conversationId or channel (list_sessions has both)." }],
+      isError: true,
+    };
+  }
+  const result = await callControl({
+    action: "message_session",
+    message: args.message,
+    ...(args.conversationId && { conversationId: args.conversationId }),
+    ...(args.channel && { slackChannel: args.channel }),
+  });
+  if (!result.success) {
+    return {
+      content: [{ type: "text", text: `Could not message the session: ${result.error ?? "unknown error"}` }],
+      isError: true,
+    };
+  }
+  const where = result.kind === "thread" ? `its thread in ${result.channel}` : `its code channel ${result.channel}`;
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          `Message posted in ${where} and queued as the session's next turn` +
+          (result.turnInFlight ? " — a turn is running now, so it joins that turn or runs straight after it." : ".") +
+          " The session answers there, not here.",
+      },
+    ],
+  };
+}
+
 /** List the still-open code-channel sessions, for a sweep of the finished ones. */
 async function handleListSessions(args) {
   const result = await callControl({
@@ -856,6 +919,7 @@ const handlers = {
   open_session: handleOpenSession,
   close_session: handleCloseSession,
   list_sessions: handleListSessions,
+  message_session: handleMessageSession,
   schedule_reminder: handleScheduleReminder,
   schedule_recurring: handleScheduleRecurring,
   schedule_oneshot_run: handleScheduleOneshotRun,

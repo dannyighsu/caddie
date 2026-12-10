@@ -70,6 +70,14 @@ It does **not** apply to:
 3. **Say where it went.** The session answers in its own Slack place, not here,
    and its first turn takes minutes. Don't wait for the PR link and don't open a
    second session for the same change.
+   **A related change while that session is still open goes to it**, not to a
+   new one: `message_session` (by its `conversationId` or code `channel`) queues
+   it as that session's next turn and posts it visibly in its channel. Don't
+   `post_to_slack` into the channel — the session never hears your own posts —
+   and never `open_session` again for the same ticket, which re-registers the
+   open session instead of talking to it. Write the follow-up as standalone as
+   the brief. Once the session has closed, `message_session` refuses it and new
+   work on the ticket is a fresh `open_session`.
 4. **Tell the person** what you handed over and where it went, plus anything you
    decided rather than being told, and any question the session will need
    answered. `react` is enough when the session's own channel carries all of it.

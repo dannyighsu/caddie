@@ -29,6 +29,14 @@ export type ResolvedIdentity =
       channel: Channel;
       /** Original channel-specific sender, kept for tracing and replies. */
       rawSender: string;
+      /**
+       * Set when the words are not the team member's own but the orchestrator
+       * agent's, sent on their behalf into a coding session (`message_session`,
+       * ./session-message). Trust is unchanged — still the member's `team` tier,
+       * which is what lets the turn resume the session's transcript — but the
+       * session is told who actually wrote it, in the prompt and in history.
+       */
+      via?: "orchestrator";
     }
   | {
       kind: "guest";
@@ -57,6 +65,12 @@ const CHANNEL_LABELS: Record<Channel, string> = {
  * the system prompt where it could carry prompt-injection payloads.
  */
 export function describeSender(identity: ResolvedIdentity): string {
+  if (identity.kind === "authenticated" && identity.via === "orchestrator") {
+    // Before the portal branch: the orchestrator relays on the portal owner's
+    // identity, and "team owner, via the control portal" would say the person
+    // typed it.
+    return `the orchestrator agent, on behalf of ${teamMemberLabel(teamRoster(), identity.userId)} (team member)`;
+  }
   if (identity.channel === "portal") {
     // The portal doesn't verify a specific person — access is gated by the
     // network boundary (localhost/tailnet). So we say "owner", not "verified".
@@ -94,6 +108,16 @@ export function toRunIdentity(identity: ResolvedIdentity): RunIdentity {
 /** Identity for a run initiated from the control portal by a team owner. */
 export function portalIdentity(userId: UserId): ResolvedIdentity {
   return { kind: "authenticated", userId, channel: "portal", rawSender: "control-portal" };
+}
+
+/**
+ * Identity for a message the orchestrator agent sends into a coding session
+ * (`message_session`). The same identity `open_session` gives a session's first
+ * turn — `portalIdentity`, so the same `team` tier and nothing more — marked as
+ * the orchestrator's words rather than the member's own.
+ */
+export function orchestratorIdentity(userId: UserId): ResolvedIdentity {
+  return { kind: "authenticated", userId, channel: "portal", rawSender: "control-portal", via: "orchestrator" };
 }
 
 /**
