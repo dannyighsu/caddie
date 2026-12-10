@@ -57,6 +57,7 @@ A capability declares what it needs from its host in its own declaration file:
 |---|---|
 | `persistent-profile` | a browser profile directory that survives between runs |
 | `stable-egress-ip` | the same outbound IP, run after run |
+| `headed-display` | a display to drive a *headed* browser on — `browser-clean`, the clean profile an orchestrator check uses (below) |
 | `host-browser` | the host machine's own Chrome, with real logins |
 | `control-api` | direct access to the loopback control API — `run`, `schedule`, `purge`, `introspect` |
 | `brokered-control` | *a route* to the control API, direct or brokered (below) |
