@@ -84,6 +84,20 @@ scheduling_policy = "default"
 binding = "DEV_ENV_CACHE"
 bucket_name = "caddie-dev-env-cache"
 
+# Where each lane's disk state is saved between container sleeps (MAT-194): the
+# checkout with its node_modules and `dev-env`'s Postgres data, one zstd tarball
+# per lane, replaced at the end of every turn and restored on a cold start
+# (docs/EXECUTORS.md § Resume). A binding, like the cache above: the container
+# reaches it only through this Worker, and only for its own lane. Optional —
+# without it every cold start re-clones and re-runs setup, as before.
+# Create the bucket once per install, and let a lane's state expire about three
+# days after its last save (a lane that is still active rewrites it every turn):
+#   pnpm dlx wrangler r2 bucket create caddie-lane-state
+#   pnpm dlx wrangler r2 bucket lifecycle add caddie-lane-state expire-lane-state lanes/ --expire-days 3
+[[r2_buckets]]
+binding = "LANE_STATE"
+bucket_name = "caddie-lane-state"
+
 # EXECUTOR_TOKEN is the container's bearer token. Set it as a secret, never here:
 #   pnpm dlx wrangler secret put EXECUTOR_TOKEN
 # It must match the orchestrator's EXECUTOR_TOKEN.

@@ -12,6 +12,11 @@
  *     rather than being left on disk — see harness/src/executor/transcript.ts.
  *     Container snapshots (public beta) capture the root filesystem but not
  *     memory or running processes, and we deliberately don't depend on them.
+ *   • A lane's disk is *cached*, not kept (MAT-194). At the end of each turn the
+ *     runner saves the checkout and `dev-env`'s state to R2 through
+ *     `lane-state.internal` (./lane-state.ts), and a cold start restores it —
+ *     used only when it matches the pushed branch, which stays the real state.
+ *     It can't be saved from `onStop`: by then the disk is already gone.
  *
  * Routing is by `X-Caddie-Lane`: one container per lane, so two cloud runs on
  * different lanes execute in parallel, and two turns of the same conversation
@@ -52,6 +57,7 @@ import {
   type PreviewEntry,
   type PreviewTarget,
 } from "./preview";
+import { laneStateRequest } from "./lane-state";
 
 // Outbound interception is delivered through this entrypoint: the runtime hands
 // a container's intercepted request to `ContainerProxy`, which looks up the
@@ -75,6 +81,15 @@ const DEV_ENV_CACHE_HOST = "dev-env-cache.internal";
  * ever register or withdraw previews of its own lane.
  */
 const PREVIEW_CONTROL_HOST = "preview.internal";
+
+/**
+ * The host a container saves and restores its lane's disk state on — the same
+ * trick again, answered by `laneStateRequest` from the `LANE_STATE` binding.
+ * Keyed by the interception's `containerId`, so a container can only ever reach
+ * its own lane's archive. `LANE_STATE_URL` in containers/Dockerfile names it to
+ * the runner. See ./lane-state.ts and MAT-194.
+ */
+const LANE_STATE_HOST = "lane-state.internal";
 
 export class CaddieRunner extends Container<Env> {
   defaultPort = 8080;
@@ -108,6 +123,11 @@ export class CaddieRunner extends Container<Env> {
       [DEV_ENV_CACHE_HOST]: (request: Request, env: Env) => devEnvCache(request, env),
       [PREVIEW_CONTROL_HOST]: (request: Request, env: Env, ctx: { containerId: string }) =>
         previewControl(request, env, ctx.containerId),
+      [LANE_STATE_HOST]: (request: Request, env: Env, ctx: { containerId: string }) =>
+        laneStateRequest(request, env.LANE_STATE, ctx.containerId).catch((err: unknown) => {
+          console.log(`[lane-state] ${err}`);
+          return new Response(`lane state failed: ${err}\n`, { status: 502 });
+        }),
     };
   }
 
@@ -432,6 +452,13 @@ interface Env {
    * wrangler.toml.
    */
   DEV_ENV_CACHE?: R2Bucket;
+  /**
+   * Where each lane's saved disk state lives between container sleeps
+   * (MAT-194). Optional: without it a save or restore is a 503, and every cold
+   * start re-clones and re-runs setup as before. See `[[r2_buckets]]` in
+   * wrangler.toml for the bucket and its expiry rule.
+   */
+  LANE_STATE?: R2Bucket;
   /**
    * The bearer token the orchestrator presents, checked here and again inside
    * the container. Set with `wrangler secret put EXECUTOR_TOKEN`; it must match

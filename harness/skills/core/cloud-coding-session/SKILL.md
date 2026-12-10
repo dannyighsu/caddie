@@ -21,8 +21,11 @@ ls -A                     # empty? the container slept, or this is turn one
 git -C . status 2>/dev/null || true
 ```
 
-**If the workspace has the repo**, you are on the same instance as last turn.
-Confirm where you actually are before trusting anything you remember:
+**If the workspace has the repo**, either you are on the same instance as last
+turn, or the container slept and the runner put the lane's saved disk back
+before this turn started. It does that only when the saved checkout is your
+branch as pushed, or ahead of it, so the tree is good either way. Confirm where
+you actually are before trusting anything you remember:
 
 ```bash
 git status --short --branch

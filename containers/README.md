@@ -55,6 +55,8 @@ cd containers/worker && pnpm install
 pnpm dlx wrangler secret put EXECUTOR_TOKEN     # must match the orchestrator's
 pnpm dlx wrangler r2 bucket create caddie-dev-env-cache     # once; dev-env's snapshots
 pnpm dlx wrangler r2 bucket lifecycle add caddie-dev-env-cache expire-snapshots snapshots/ --expire-days 14
+pnpm dlx wrangler r2 bucket create caddie-lane-state        # once; each lane's saved disk
+pnpm dlx wrangler r2 bucket lifecycle add caddie-lane-state expire-lane-state lanes/ --expire-days 3
 pnpm dlx wrangler deploy                        # wrangler builds the image itself
 ```
 
@@ -190,11 +192,36 @@ Worth checking on the first run:
   on a pushed branch — whose *name* travels too, out on `input.branch` and home
   on `result.branch`, so recovering it doesn't depend on the agent recalling it
   (docs/EXECUTORS.md § Resume). Snapshots (public beta) capture the filesystem but not
-  memory or processes, and nothing here depends on them.
+  memory or processes, and nothing here depends on them. What the runner *does*
+  keep is a cache: after each turn it saves the workspace and
+  `/var/lib/dev-env` to the Worker's `LANE_STATE` R2 bucket, and restores them
+  on a cold start, but only when the saved checkout is the pushed branch or
+  ahead of it. Every failure falls back to the re-clone (MAT-194,
+  `harness/src/executor/lane-state.ts`). The bucket and its three-day expiry
+  are a one-time step per install; see "Lane state" below.
 - **No documented stable egress IP**, which is why headed-browser work stays on
   the orchestrator permanently rather than waiting on a container feature.
 - **No secrets in the image.** `.dockerignore` keeps every `.env` out; the
   dispatcher injects a per-run environment built from `harness/secrets.json`.
+
+## Lane state
+
+Each lane's disk is saved between container sleeps, so a session's next cold
+start skips the re-clone and the dev environment's setup (MAT-194;
+docs/EXECUTORS.md § Resume has the rules). The second bucket in the deploy
+steps above holds it, one object per lane under `lanes/`. Each turn replaces
+that object, and the lifecycle rule deletes it three days after the lane's last
+save. Like the snapshot cache, the bucket must exist before `wrangler deploy`.
+An install that would rather not have it can drop that `[[r2_buckets]]` block,
+and every cold start then re-clones as before.
+
+No credential is involved. The container reaches the bucket only through the
+Worker, at `lane-state.internal` (`LANE_STATE_URL` in the Dockerfile), and the
+Worker keys the archive by the container that is asking. In the logs
+(`wrangler tail`), `[lane-state]` lines give each save's archive size and its
+archive and upload times, and each restore's download time. That is the data
+for deciding whether the full workspace is worth its upload, or whether a
+smaller save (`/var/lib/dev-env` plus `node_modules`) would do.
 
 ## The dev environment
 

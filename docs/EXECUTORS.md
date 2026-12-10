@@ -345,6 +345,45 @@ conversation continues;
 what does not survive is a frozen process, which is why a coding run pushes WIP
 to its branch. Container snapshots are deliberately not load-bearing.
 
+### The lane's disk is cached, never trusted over the branch
+
+The disk comes back too, when it safely can (MAT-194). After each turn's result
+is reported, the runner saves the lane's workspace and `dev-env`'s state
+(`/var/lib/dev-env`: Postgres data, `env.sh`, the setup stamp) to R2 as one
+zstd tarball. It stops the services cleanly first and starts them again once
+the archive is taken. On the first run of a cold container it restores that
+archive before the turn starts, then runs `dev-env up`, which restarts the
+services and skips setup because the stamp survived. The code is
+`harness/src/executor/lane-state.ts` and `containers/worker/src/lane-state.ts`.
+
+That restored checkout is a cache of the branch, and the rule below decides
+whether it is used. **A restored checkout is used only if it is on the
+session's branch (`input.branch`) and its HEAD equals that branch's head on the
+remote or descends from it.** Otherwise it is discarded, `/var/lib/dev-env`
+with it, and the turn starts from today's fresh clone. A HEAD *behind* the
+remote means something was pushed since the save, such as a review fix from
+another machine, and resuming from the saved disk would hide it. A first turn
+has no branch to check against, so nothing is restored on it.
+
+- **What is saved:** the workspace and `/var/lib/dev-env`. Left out are the
+  agent's seeded home (`SEEDED_PATHS`, which includes the run's `.env*`
+  secrets), caches that rebuild themselves (`.cache`, `.turbo`, `.next/cache`,
+  `.pnpm-store`), and `dev-env`'s own snapshot scratch. Tracked files under a
+  seeded name are checked out again from HEAD after a restore.
+- **Where it is saved:** the Worker's `LANE_STATE` bucket, reached through
+  `lane-state.internal`. The archive is keyed by the asking container's own
+  Durable Object id, so a container can only read or replace its own lane's
+  state. The upload is multipart, and the previous archive stays in place until
+  a new one completes. Objects expire about three days after a lane's last save
+  (the bucket's lifecycle rule; containers/worker/wrangler.toml).
+- **When:** the save runs after the result is reported, so the answer never
+  waits on an upload. The next run on the instance waits for the save to
+  finish before it starts. An interrupted turn (a redeploy) is not saved.
+- **Never fatal.** A save that fails is logged, and the next cold start
+  re-clones. A restore that fails, or is refused, *is* the re-clone. The log
+  lines (`[lane-state] saved … MB … archived in …, uploaded in …` and
+  `restored … MB … downloaded in …`) are how to measure whether it pays.
+
 ### A turn does not end until its work is on the remote
 
 Transcript continuity *without* filesystem continuity is worse than no

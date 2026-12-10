@@ -124,7 +124,7 @@ COPY --from=minio /usr/bin/mc /usr/local/bin/mc
 # keep apt's share of the image to what was asked for. The GitHub CLI's keyring
 # is fetched here rather than in a layer of its own for the same reason.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git gnupg jq unzip libnss-myhostname \
+      ca-certificates curl git gnupg jq unzip zstd libnss-myhostname \
       poppler-utils qpdf python3 python3-venv \
       build-essential \
       redis-server \
@@ -172,6 +172,11 @@ ENV BASH_ENV=/etc/dev-env/bash-env.sh
 # Worker intercepts plain-HTTP requests to it and answers from its R2 binding
 # (containers/worker/src/index.ts, docs/DEV-ENV.md "Kept snapshots").
 ENV DEV_ENV_CACHE_URL=http://dev-env-cache.internal
+# Where the runner saves the lane's disk at the end of each turn and restores it
+# from on a cold start — intercepted the same way, answered from the Worker's
+# LANE_STATE binding and keyed by this container's own lane. Needs zstd, which
+# is in the apt layer above (harness/src/executor/lane-state.ts, MAT-194).
+ENV LANE_STATE_URL=http://lane-state.internal
 
 WORKDIR /caddie
 
