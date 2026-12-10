@@ -26,7 +26,7 @@
  * `wrangler tail` — see `onStop` and MAT-181.
  *
  * And one hostname is answered differently: a preview hostname
- * (`<id>.<PREVIEW_HOST_SUFFIX>`) carries a coding session's running app to a
+ * (`<id><PREVIEW_HOST_SUFFIX>`, e.g. `<id>-preview.example.com`) carries a coding session's running app to a
  * reviewer's browser. It skips the bearer check, requires a Cloudflare Access
  * token instead, and never starts a container — see ./preview.ts and MAT-179.
  */
@@ -40,6 +40,7 @@ import {
   newPreviewId,
   page,
   previewFetch,
+  previewHostSuffix,
   previewIdFromHost,
   previewUrl,
   validPreviewPort,
@@ -251,9 +252,14 @@ function previewRegistry(env: Env): DurableObjectStub<PreviewRegistry> {
  * one named in the request.
  */
 async function previewControl(request: Request, env: Env, containerId: string): Promise<Response> {
-  if (!env.PREVIEW_HOST_SUFFIX) {
+  const suffix = previewHostSuffix(env.PREVIEW_HOST_SUFFIX);
+  if (!suffix) {
     return Response.json(
-      { error: "previews aren't configured on this Worker (PREVIEW_HOST_SUFFIX is unset)" },
+      {
+        error: env.PREVIEW_HOST_SUFFIX
+          ? "previews aren't configured on this Worker (PREVIEW_HOST_SUFFIX isn't of the form -preview.<zone>)"
+          : "previews aren't configured on this Worker (PREVIEW_HOST_SUFFIX is unset)",
+      },
       { status: 503 }
     );
   }
@@ -266,7 +272,7 @@ async function previewControl(request: Request, env: Env, containerId: string): 
       return Response.json({ error: "a preview needs a port from 1024 to 65535, other than 8080 and 8081" }, { status: 400 });
     }
     const id = await runner.registerPreview(body.port);
-    return Response.json({ id, url: previewUrl(id, env.PREVIEW_HOST_SUFFIX) });
+    return Response.json({ id, url: previewUrl(id, suffix) });
   }
 
   const match = /^\/previews\/(\d+)$/.exec(path);
@@ -356,8 +362,10 @@ interface Env {
   /** Preview id -> lane. See `PreviewRegistry`. */
   PREVIEW_REGISTRY: DurableObjectNamespace<PreviewRegistry>;
   /**
-   * The parent of every preview hostname: a preview is
-   * `https://<id>.<PREVIEW_HOST_SUFFIX>/`. Unset means previews are off — no
+   * Everything in a preview hostname after the id, label suffix first: a
+   * preview is `https://<id><PREVIEW_HOST_SUFFIX>/`, so with
+   * `-preview.example.com` it is `https://<id>-preview.example.com/`. Unset, or
+   * not of that shape (`previewHostSuffix`), means previews are off — no
    * hostname is treated as one and registering answers 503.
    */
   PREVIEW_HOST_SUFFIX?: string;

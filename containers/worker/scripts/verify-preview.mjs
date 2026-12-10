@@ -11,7 +11,8 @@
  *   WORKER_URL               the staging Worker, e.g. https://caddie-runner-preview-test.<sub>.workers.dev
  *   EXECUTOR_TOKEN           that Worker's executor token
  *   CLAUDE_CODE_OAUTH_TOKEN  model credential for the one agent run
- *   PREVIEW_HOST_SUFFIX      what the Worker has, e.g. preview-test.example.com
+ *   PREVIEW_HOST_SUFFIX      what the Worker has, e.g. -preview-test.example.com
+ *                            (previews are then <id>-preview-test.example.com)
  *   ACCESS_CLIENT_ID         an Access service token allowed by the preview
  *   ACCESS_CLIENT_SECRET     application's policy (a Service Auth rule)
  *
@@ -19,6 +20,9 @@
  *   1. Access is in front of the preview hostname (or, if it isn't, that the
  *      Worker refuses on its own — fail closed).
  *   2. A request Access lets through is verified by the Worker and routed.
+ *      2b. A made-up non-preview host on the same zone gets neither Access's
+ *      login nor a preview page: the route and the Access app match only
+ *      `*<suffix>`.
  *   3. An agent run on the `cloud-preview` profile can call `expose_preview`,
  *      and the runner registers the port and hands back a URL.
  *   4. After that run has *ended*, the URL serves the app (the runner owns the
@@ -31,7 +35,7 @@
  *   7. Requests to a sleeping lane's preview do not start it.
  *
  * Steps 6–7 take up to ~25 minutes; `--skip-sleep` stops after 5.
- * `--access-only` runs steps 1–2 and stops: no agent run, no container. Run it
+ * `--access-only` runs steps 1–2b and stops: no agent run, no container. Run it
  * once with the Access application's policy temporarily removed to see the
  * Worker refuse on its own (step 1 then expects the Worker's 403).
  */
@@ -58,7 +62,13 @@ const env = (name) => {
 const WORKER = env("WORKER_URL").replace(/\/+$/, "");
 const TOKEN = env("EXECUTOR_TOKEN");
 const MODEL_TOKEN = ACCESS_ONLY ? "" : env("CLAUDE_CODE_OAUTH_TOKEN");
-const SUFFIX = env("PREVIEW_HOST_SUFFIX").replace(/^\.+|\.$/g, "");
+const SUFFIX = env("PREVIEW_HOST_SUFFIX").trim().toLowerCase().replace(/\.$/, "");
+if (!/^-[a-z0-9-]*[a-z0-9]\.[a-z0-9.-]+\.[a-z0-9-]+$/.test(SUFFIX)) {
+  console.error(`PREVIEW_HOST_SUFFIX should be -<label>.<zone>, e.g. -preview-test.example.com; got ${SUFFIX}`);
+  process.exit(2);
+}
+// The zone: a made-up host on it that isn't a preview name must not reach the preview path.
+const ZONE = SUFFIX.slice(SUFFIX.indexOf(".") + 1);
 const ACCESS = { "CF-Access-Client-Id": env("ACCESS_CLIENT_ID"), "CF-Access-Client-Secret": env("ACCESS_CLIENT_SECRET") };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -85,18 +95,18 @@ async function laneState() {
   return res.json();
 }
 
-console.log(`Worker ${WORKER}, lane ${LANE}, previews under *.${SUFFIX}`);
+console.log(`Worker ${WORKER}, lane ${LANE}, previews at *${SUFFIX}`);
 
 // 1 ─────────────────────────────────────────────────────────────────────────
 step("1. Without credentials, a preview hostname is refused");
 {
-  const res = await fetch(`https://${randomId()}.${SUFFIX}/`, { redirect: "manual" });
+  const res = await fetch(`https://${randomId()}${SUFFIX}/`, { redirect: "manual" });
   const location = res.headers.get("location") ?? "";
   const text = res.status === 403 ? await res.text() : "";
   if ((res.status === 302 || res.status === 303) && /cloudflareaccess\.com/.test(location)) {
     pass(`Access is in front: ${res.status} to the Access login`);
   } else if (res.status === 403 && /only reachable through Cloudflare Access/.test(text)) {
-    console.log("  NOTE  Access did NOT intercept this request — check the Access application covers *." + SUFFIX);
+    console.log("  NOTE  Access did NOT intercept this request — check the Access application covers *" + SUFFIX);
     pass("…but the Worker refused it on its own (fail closed): 403");
   } else {
     fail(`expected a redirect to Access (or the Worker's 403), got ${res.status} ${location}`);
@@ -106,13 +116,30 @@ step("1. Without credentials, a preview hostname is refused");
 // 2 ─────────────────────────────────────────────────────────────────────────
 step("2. Through Access, the Worker verifies the token and routes by id");
 {
-  const res = await fetch(`https://${randomId()}.${SUFFIX}/`, { headers: ACCESS, redirect: "manual" });
+  const res = await fetch(`https://${randomId()}${SUFFIX}/`, { headers: ACCESS, redirect: "manual" });
   const text = await res.text();
   if (res.status === 404 && /No such preview/.test(text)) pass("an unknown id is a 404 from the Worker — the Access JWT verified");
   else if (res.status === 403 && /only reachable through Cloudflare Access/.test(text))
     fail("the Worker rejected Access's token: check ACCESS_TEAM_DOMAIN and ACCESS_AUD on the Worker");
   else if (res.status === 503 && /aren't configured/.test(text)) fail("the Worker has no Access configuration (ACCESS_TEAM_DOMAIN / ACCESS_AUD)");
   else fail(`expected the Worker's 404, got ${res.status}: ${text.slice(0, 200)}`);
+}
+
+// 2b ────────────────────────────────────────────────────────────────────────
+step(`2b. A made-up host on ${ZONE} that isn't a preview name is neither Access's nor the preview route's`);
+{
+  const host = `caddie-verify-${randomId().slice(0, 10)}.${ZONE}`;
+  try {
+    const res = await fetch(`https://${host}/`, { headers: ACCESS, redirect: "manual" });
+    const location = res.headers.get("location") ?? "";
+    const text = await res.text();
+    if (/cloudflareaccess\.com/.test(location)) fail(`${host} was sent to the Access login: the Access application covers more than *${SUFFIX}`);
+    else if (/No such preview|only reachable through Cloudflare Access|Previews aren't configured/.test(text))
+      fail(`${host} reached the preview route: the Worker route covers more than *${SUFFIX}/*`);
+    else pass(`${host} answered ${res.status}, not a preview page (522 is expected with a *.${ZONE} wildcard record)`);
+  } catch (err) {
+    pass(`${host} didn't connect (${err.cause?.code ?? err.message}) — no wildcard DNS record, nothing to route`);
+  }
 }
 
 if (ACCESS_ONLY) {
@@ -157,7 +184,7 @@ let url;
       await sleep(5000);
     }
     const text = status?.result?.rawText ?? "";
-    const match = new RegExp(`https://[a-z2-7]{26}\\.${SUFFIX.replace(/\./g, "\\.")}/`).exec(text);
+    const match = new RegExp(`https://[a-z2-7]{26}${SUFFIX.replace(/\./g, "\\.")}/`).exec(text);
     if (match) {
       url = match[0];
       pass(`expose_preview returned ${url}`);

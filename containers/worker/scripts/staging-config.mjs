@@ -4,7 +4,14 @@
  * (containers/README.md, "Verifying previews end to end"):
  *
  *   node scripts/staging-config.mjs <preview host suffix> <zone> [name]
- *   node scripts/staging-config.mjs mat179-preview-test.example.com example.com
+ *   node scripts/staging-config.mjs -preview-test.example.com example.com
+ *
+ * The suffix is the staging Worker's PREVIEW_HOST_SUFFIX: a label suffix
+ * ending in `-preview-test`, then the zone, so staging previews are
+ * `<id>-preview-test.<zone>` — first-level names, like production's
+ * `<id>-preview.<zone>`, that production's `*-preview.<zone>/*` route and
+ * Access application don't match. (Pass it after `--` if your shell or npm
+ * would read the leading dash as an option; this script doesn't care.)
  *
  * From wrangler.toml, with exactly these differences, so nothing the staging
  * Worker does can reach a production resource:
@@ -17,7 +24,8 @@
  *     snapshot bucket, and the staging Worker (and the agent run it hosts)
  *     must not be able to write to it. Without it `dev-env` builds in full,
  *     which the check never needs anyway;
- *   - the preview route is set to `*.<suffix>/*` on `<zone>`;
+ *   - the preview route is set to `*<suffix>/*` on `<zone>`, e.g.
+ *     `*-preview-test.example.com/*`;
  *   - `preview_urls = false`, which otherwise defaults on alongside
  *     workers.dev and adds per-version URLs nothing here needs.
  *
@@ -33,9 +41,17 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [suffix, zone, name = "caddie-runner-preview-test"] = process.argv.slice(2);
+const [suffix, zone, name = "caddie-runner-preview-test"] = process.argv.slice(2).filter((a) => a !== "--");
 if (!suffix || !zone || !suffix.endsWith(`.${zone}`)) {
-  console.error("usage: staging-config.mjs <preview host suffix> <zone> [name]   (the suffix must be under the zone)");
+  console.error("usage: staging-config.mjs <preview host suffix> <zone> [name]   e.g. -preview-test.example.com example.com");
+  process.exit(2);
+}
+// The label suffix: everything before the zone. One label, ending in
+// -preview-test, so the staging route is `*-preview-test.<zone>/*` and can
+// never be production's `*-preview.<zone>/*`.
+const labelSuffix = suffix.slice(0, -(zone.length + 1));
+if (!/^-(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?preview-test$/.test(labelSuffix)) {
+  console.error(`refusing the suffix ${suffix}: staging previews are <id>-preview-test.<zone>, so the suffix is -preview-test.<zone> (or -<something>-preview-test.<zone>)`);
   process.exit(2);
 }
 if (!/-preview-test$/.test(name)) {
@@ -76,16 +92,16 @@ for (const line of lines) {
     out.push(
       `preview_urls = false`,
       `routes = [`,
-      `  { pattern = "*.${suffix}/*", zone_name = "${zone}" },`,
+      `  { pattern = "*${suffix}/*", zone_name = "${zone}" },`,
       `]`
     );
   }
 }
 const text = `${out.join("\n").trimEnd()}\n`;
 
-if (!renamed || !containerNamed || !text.includes(`pattern = "*.${suffix}/*"`) || !/^workers_dev = true$/m.test(text) || /\[\[r2_buckets\]\]|caddie-dev-env-cache"/.test(text.replace(/^#.*$/gm, ""))) {
+if (!renamed || !containerNamed || !text.includes(`pattern = "*${suffix}/*"`) || !/^workers_dev = true$/m.test(text) || /\[\[r2_buckets\]\]|caddie-dev-env-cache"/.test(text.replace(/^#.*$/gm, ""))) {
   console.error("wrangler.toml no longer has the shape this script expects; refusing to write a staging config");
   process.exit(1);
 }
 writeFileSync(resolve(dir, "wrangler.staging.toml"), text);
-console.log(`wrote wrangler.staging.toml: Worker and container app "${name}", route *.${suffix}/* on ${zone}, workers.dev on, no R2 binding`);
+console.log(`wrote wrangler.staging.toml: Worker and container app "${name}", route *${suffix}/* on ${zone}, workers.dev on, no R2 binding`);

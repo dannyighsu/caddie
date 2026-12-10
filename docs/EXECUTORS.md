@@ -979,9 +979,17 @@ before the turn ends, and say so when a sleep forced a re-clone.
 A coding session can expose the app it is running at a private URL with the
 `preview` capability (`expose_preview`, `list_previews`, `stop_preview`),
 mounted on the `coding` profile. The runner — not the turn — owns the app's
-process, the executor Worker serves it at `https://<id>.<PREVIEW_HOST_SUFFIX>/`
-behind Cloudflare Access, and a request for a lane that isn't running gets an
-"asleep" page rather than a cold start. Previews live only while the container
+process, the executor Worker serves it at `https://<id><PREVIEW_HOST_SUFFIX>/`
+— a first-level name like `https://<id>-preview.example.com/`, with
+`PREVIEW_HOST_SUFFIX = -preview.example.com` — behind Cloudflare Access, and a
+request for a lane that isn't running gets an "asleep" page rather than a cold
+start. First-level so the zone's Universal SSL certificate (`*.<zone>`) covers
+it; the fixed `-preview` label suffix so the Worker route
+(`*-preview.<zone>/*`) and the Access application (`*-preview.<zone>`) match
+previews and no other host on the zone. DNS has no partial wildcards, so the
+zone carries a proxied `*.<zone>` record, which makes any made-up name on the
+zone resolve to Cloudflare and answer 522; hosts with their own records are
+unaffected. Previews live only while the container
 is awake and do not count as activity toward `sleepAfter`, so they never keep a
 container up. The route, the Access setup and the lifecycle are in
 [containers/README.md](../containers/README.md), "Preview URLs" (MAT-179). The

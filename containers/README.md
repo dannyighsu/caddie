@@ -212,11 +212,39 @@ URL, so a reviewer clicks through the branch instead of checking it out
 the URL is
 
 ```
-https://<preview id>.<PREVIEW_HOST_SUFFIX>/
+https://<preview id><PREVIEW_HOST_SUFFIX>/
+https://<preview id>-preview.example.com/      # PREVIEW_HOST_SUFFIX = -preview.example.com
 ```
 
-with a 26-character random id (128 bits) and nothing else in the hostname — no
-lane, no session name.
+with a 26-character random id (128 bits) and nothing else variable in the
+hostname — no lane, no session name.
+
+### The hostname shape
+
+A preview is a **first-level** name on the zone: one label, the id followed by
+a fixed label suffix, `-preview`. `PREVIEW_HOST_SUFFIX` is everything after the
+id, leading dash included: `-preview.<zone>`. Both halves of that are
+deliberate:
+
+- **First-level, so Universal SSL covers it.** The free Universal certificate
+  covers `<zone>` and `*.<zone>` and nothing deeper. A second-level shape like
+  `<id>.preview.<zone>` needs an Advanced Certificate (Advanced Certificate
+  Manager or Total TLS), which this setup avoids.
+- **A fixed label suffix, so the route and Access match only previews.** A bare
+  `<id>.<zone>` would mean a Worker route of `*.<zone>/*` and an Access
+  application on `*.<zone>`, which also catch `www`, `staging` and every other
+  proxied host on the zone — each would get a login wall and then the "no such
+  preview" page. Cloudflare routes and Access applications accept a partial
+  wildcard, so `*-preview.<zone>/*` and `*-preview.<zone>` match previews and
+  nothing else.
+
+The Worker parses the same way (`previewIdFromHost` in `src/preview.ts`): a
+host is a preview only if it is one label ending in the label suffix, directly
+under the zone. Every other host on the zone (`staging.<zone>`, `www.<zone>`,
+the apex, `a.b.<zone>`) is not, and falls through to the executor route. An id
+is lowercase base32 — no `-`, no `.` — so `<id><suffix>` parses back one way
+only. A `PREVIEW_HOST_SUFFIX` that isn't `-<label>.<zone>` (for instance the old
+`preview.example.com`) turns previews off rather than building a wrong URL.
 
 ### How a request gets there
 
@@ -295,36 +323,48 @@ browser ──► Cloudflare Access (wildcard app) ──► Worker, preview hos
 The Worker code is inert until these exist. Every step is in the Cloudflare
 dashboard or `wrangler`, on the account that owns the Worker:
 
-1. **Pick the hostname.** A subdomain of a zone on this account, e.g.
-   previews at `<id>.preview.example.com` → `PREVIEW_HOST_SUFFIX =
-   preview.example.com`. A second-level wildcard like `*.preview.example.com`
-   is **not** covered by the free Universal SSL certificate (which covers
-   `example.com` and `*.example.com` only), so either enable Total TLS /
-   order an Advanced Certificate for `*.preview.example.com`, or use a zone
-   you can dedicate so previews are `<id>.example.com`.
-2. **DNS.** A proxied (orange-cloud) wildcard record for the hostname, e.g.
-   `AAAA *.preview → 100::` — the address is never used; the Worker route
-   answers.
+1. **Pick the zone.** A zone on this account; previews are
+   `<id>-preview.<zone>` and `PREVIEW_HOST_SUFFIX = -preview.<zone>`. The
+   zone's Universal SSL certificate (`*.<zone>`) covers them — no Advanced
+   Certificate, no Total TLS.
+2. **DNS.** A proxied (orange-cloud) wildcard record for the **whole zone**:
+   `AAAA * → 100::` (i.e. `*.<zone>`). The address is never used; the Worker
+   route answers. It has to be the full wildcard because DNS has no partial
+   wildcards: a record named `*-preview` is a literal name, not a pattern.
+   Explicit records take precedence over the wildcard, so the apex, `www` and
+   every other host that has its own record are unaffected.
+   **Side effect:** any made-up name on the zone (`typo.<zone>`) now resolves
+   to Cloudflare instead of NXDOMAIN; with no route or origin behind it, it
+   answers Cloudflare's 522. Only `*-preview.<zone>` reaches the Worker.
 3. **Access application.** Zero Trust → Access → Applications → Add →
-   Self-hosted. Domain: `*.preview.example.com` (wildcard subdomain). Policy:
-   Allow, include the team's emails or email domain (never Bypass or
-   Everyone). Copy the application's **Audience (AUD) tag** from its overview,
-   and note the team domain (`<team>.cloudflareaccess.com`, shown in Zero
-   Trust settings).
+   Self-hosted. Domain: `*-preview.<zone>` (a partial wildcard: Access accepts
+   it and matches only names ending in `-preview`). Never `*.<zone>`, which
+   would put a login wall in front of every host on the zone. Policy: Allow,
+   include the team's emails or email domain (never Bypass or Everyone). Copy
+   the application's **Audience (AUD) tag** from its overview, and note the
+   team domain (`<team>.cloudflareaccess.com`, shown in Zero Trust settings).
 4. **Worker secrets**, from `containers/worker`:
    ```bash
-   pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX   # preview.example.com
+   pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX   # -preview.<zone>, leading dash included
    pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN    # <team>.cloudflareaccess.com
    pnpm dlx wrangler secret put ACCESS_AUD            # the AUD tag from step 3
    ```
    Secrets rather than `[vars]` so a `wrangler deploy` from the shared
    `wrangler.toml` never blanks them.
 5. **The route.** Uncomment the `routes` entry at the bottom of
-   `wrangler.toml` with your zone, and deploy. The deploy also applies
+   `wrangler.toml` (`*-preview.<zone>/*` on `<zone>`) with your zone, and
+   deploy. The deploy also applies
    migration `v2`, which creates the `PreviewRegistry` Durable Object class.
 
 Until step 4 is done, `expose_preview` answers that previews aren't configured
 on this Worker, and nothing is served.
+
+An install that set up the earlier second-level shape (`<id>.preview.<zone>`)
+cuts over once: set `PREVIEW_HOST_SUFFIX` to `-preview.<zone>`, replace the
+`*.preview` DNS record with the zone-wide `*` record, move the Access
+application to `*-preview.<zone>`, change the route, and drop any Advanced
+Certificate bought for it. Links issued under the old shape stop working; the
+session re-exposes its preview to get the new one.
 
 ### Verifying previews end to end
 
@@ -342,37 +382,44 @@ the untracked agent definition the image carries:
 
 ```bash
 # 1. A worktree of the branch, with the untracked agent files the image needs
-git fetch origin mat-179-preview-urls
-git worktree add ../caddie-preview-test origin/mat-179-preview-urls
+git fetch origin <branch>
+git worktree add ../caddie-preview-test origin/<branch>
 cp harness/agent/PERSONA.md ../caddie-preview-test/harness/agent/
 cp -r harness/agent/.claude ../caddie-preview-test/harness/agent/ 2>/dev/null || true
 cd ../caddie-preview-test/containers/worker && pnpm install --ignore-workspace
 
 # 2. A staging config next to the real one (the image path is relative to it).
 #    The script names the Worker and its container application
-#    caddie-runner-preview-test, sets the preview route, keeps workers.dev on
+#    caddie-runner-preview-test, sets the preview route (*-preview-test.<zone>/*,
+#    which production's *-preview.<zone>/* doesn't overlap), keeps workers.dev on
 #    (the verifier uses it, and wrangler disables it for a config with routes),
 #    and DROPS the R2 binding: that bucket is production's, and nothing in the
 #    check may write to it. The output is git-ignored.
-node scripts/staging-config.mjs preview-test.<zone> <zone>
+node scripts/staging-config.mjs -preview-test.<zone> <zone>
 
 # 3. Deploy it, then its secrets
 pnpm dlx wrangler deploy -c wrangler.staging.toml
 pnpm dlx wrangler secret put EXECUTOR_TOKEN      -c wrangler.staging.toml   # a fresh one
-pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX -c wrangler.staging.toml   # preview-test.<zone>
+pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX -c wrangler.staging.toml   # -preview-test.<zone>
 pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN  -c wrangler.staging.toml
 pnpm dlx wrangler secret put ACCESS_AUD          -c wrangler.staging.toml
 ```
 
-Deploying needs only the Workers and Containers permissions the production
-deploy already uses. The hostname, certificate and Access steps below need a
-zone on the account and Zero Trust access. To have the orchestrator do them
-instead of a person, its Cloudflare token needs: Zone DNS Edit, SSL and
-Certificates Edit and Workers Routes Edit on that zone, plus Access Apps and
-Policies Edit and Access Service Tokens Edit on the account.
+Staging previews are `<id>-preview-test.<zone>`: first-level like
+production's, so the same Universal certificate and the same zone-wide `*` DNS
+record serve both, and neither the production route nor the production Access
+application (both `*-preview.<zone>`) matches them.
 
-In the dashboard, do the one-time steps above for `*.preview-test.<zone>`
-(certificate, DNS, Access application). Then add a **service token** (Zero Trust
+Deploying needs only the Workers and Containers permissions the production
+deploy already uses. The DNS and Access steps below need a zone on the account
+and Zero Trust access. To have the orchestrator do them instead of a person,
+its Cloudflare token needs: Zone DNS Edit and Workers Routes Edit on that zone,
+plus Access Apps and Policies Edit and Access Service Tokens Edit on the
+account.
+
+In the dashboard, do the one-time steps above for staging: the zone-wide
+proxied `*` DNS record if the zone doesn't have it yet, and an Access
+application on `*-preview-test.<zone>`. Then add a **service token** (Zero Trust
 → Access → Service credentials → Service Tokens) and a second policy on that
 Access application: action **Service Auth**, include that token. The script
 gets through Access with it.
@@ -380,7 +427,7 @@ gets through Access with it.
 ```bash
 WORKER_URL=https://caddie-runner-preview-test.<sub>.workers.dev \
 EXECUTOR_TOKEN=<the staging token> CLAUDE_CODE_OAUTH_TOKEN=<…> \
-PREVIEW_HOST_SUFFIX=preview-test.<zone> \
+PREVIEW_HOST_SUFFIX=-preview-test.<zone> \
 ACCESS_CLIENT_ID=<…> ACCESS_CLIENT_SECRET=<…> \
 node scripts/verify-preview.mjs
 ```
@@ -390,6 +437,9 @@ plus `preview`, with nothing that waits on an orchestrator) that calls
 `expose_preview` on a fixture app (`scripts/preview-fixture.mjs`). Then it
 checks, printing PASS/FAIL for each:
 - Access is in front, and the Worker verifies the token Access issues.
+- A made-up non-preview host on the zone gets neither the Access login nor a
+  preview page (with the `*` record it is Cloudflare's 522), so the route and
+  the Access application match only `*-preview-test.<zone>`.
 - The URL serves the app after the run has ended.
 - Access credentials are stripped, and no runner secrets are in the app's
   environment.
@@ -411,7 +461,8 @@ mode. Put the policies back afterwards.
 Tear down: `pnpm dlx wrangler delete -c wrangler.staging.toml` (check the
 `caddie-runner-preview-test` container application went with it; `wrangler
 containers delete` if not), then remove the
-DNS record, Access application, service token and the worktree.
+Access application, service token and the worktree — and the `*` DNS record
+only if production previews don't use it.
 
 ## What a cloud run can't do yet
 
