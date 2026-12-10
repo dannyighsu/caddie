@@ -405,6 +405,30 @@ DO $$ BEGIN
     ALTER TABLE team_members ADD COLUMN github_login TEXT UNIQUE;
   END IF;
 END $$;
+
+-- A check a cloud coding session asked the orchestrator to run for it
+-- (request_orchestrator_check). Durable because the request outlives the turn
+-- that made it, the container that made it, and possibly this process: its
+-- result has to reach the session whatever happens in between. status is
+-- 'awaiting_approval' | 'running' | 'finished'; a finished row with no
+-- delivered_at is a result still owed to the session. See
+-- lib/orchestrator-checks.ts.
+CREATE TABLE IF NOT EXISTS orchestrator_checks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_channel TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  request JSONB NOT NULL,
+  status TEXT NOT NULL,
+  approval_channel TEXT,
+  approval_ts TEXT,
+  decided_by TEXT,
+  result TEXT,
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_orchestrator_checks_owed
+  ON orchestrator_checks(created_at) WHERE delivered_at IS NULL;
 `;
 
 let schemaEnsured = false;
@@ -1064,4 +1088,115 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
     created_at: (row.created_at as Date).toISOString(),
     updated_at: (row.updated_at as Date).toISOString(),
   };
+}
+
+// --- Orchestrator checks (see lib/orchestrator-checks.ts) ---
+
+export interface OrchestratorCheckRow {
+  id: string;
+  session_channel: string;
+  kind: string;
+  request: Record<string, unknown>;
+  status: "awaiting_approval" | "running" | "finished";
+  approval_channel: string | null;
+  approval_ts: string | null;
+  decided_by: string | null;
+  result: string | null;
+  delivered_at: string | null;
+  created_at: string;
+}
+
+function checkRow(row: Record<string, unknown> | undefined): OrchestratorCheckRow | null {
+  if (!row) return null;
+  return {
+    ...(row as unknown as OrchestratorCheckRow),
+    request: (typeof row.request === "string" ? JSON.parse(row.request) : row.request) as Record<
+      string,
+      unknown
+    >,
+    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    delivered_at:
+      row.delivered_at instanceof Date ? row.delivered_at.toISOString() : (row.delivered_at as string | null),
+  };
+}
+
+export async function insertOrchestratorCheck(input: {
+  sessionChannel: string;
+  kind: string;
+  request: Record<string, unknown>;
+  status: OrchestratorCheckRow["status"];
+}): Promise<OrchestratorCheckRow> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `INSERT INTO orchestrator_checks (session_channel, kind, request, status)
+     VALUES ($1, $2, $3::jsonb, $4) RETURNING *`,
+    [input.sessionChannel, input.kind, JSON.stringify(input.request), input.status]
+  );
+  return checkRow(result.rows[0]) as OrchestratorCheckRow;
+}
+
+export async function getOrchestratorCheck(id: string): Promise<OrchestratorCheckRow | null> {
+  await ensureSchema();
+  const result = await getPool().query(`SELECT * FROM orchestrator_checks WHERE id::text = $1`, [id]);
+  return checkRow(result.rows[0]);
+}
+
+export async function setOrchestratorCheckApproval(
+  id: string,
+  channel: string,
+  ts: string
+): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE orchestrator_checks SET approval_channel = $2, approval_ts = $3, updated_at = now()
+      WHERE id::text = $1`,
+    [id, channel, ts]
+  );
+}
+
+/**
+ * Settle an approval, atomically: exactly one decision wins however many
+ * clicks race. Returns null when the check was not awaiting one.
+ */
+export async function decideOrchestratorCheck(
+  id: string,
+  decision: { status: "running" | "finished"; decidedBy: string; result?: string }
+): Promise<OrchestratorCheckRow | null> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `UPDATE orchestrator_checks
+        SET status = $2, decided_by = $3, result = COALESCE($4, result), updated_at = now()
+      WHERE id::text = $1 AND status = 'awaiting_approval'
+      RETURNING *`,
+    [id, decision.status, decision.decidedBy, decision.result ?? null]
+  );
+  return checkRow(result.rows[0]);
+}
+
+export async function finishOrchestratorCheck(id: string, resultText: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE orchestrator_checks SET status = 'finished', result = $2, updated_at = now()
+      WHERE id::text = $1`,
+    [id, resultText]
+  );
+}
+
+export async function markOrchestratorCheckDelivered(id: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `UPDATE orchestrator_checks SET delivered_at = now(), updated_at = now() WHERE id::text = $1`,
+    [id]
+  );
+}
+
+/** Every check whose result is still owed to its session, oldest first. */
+export async function listOwedOrchestratorChecks(): Promise<OrchestratorCheckRow[]> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT * FROM orchestrator_checks
+      WHERE delivered_at IS NULL AND status IN ('running', 'finished')
+      ORDER BY created_at ASC`
+  );
+  return result.rows.map((r) => checkRow(r) as OrchestratorCheckRow);
 }

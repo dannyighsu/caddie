@@ -183,6 +183,15 @@ export {
   type BrokerScope,
   type ControlBroker,
 } from "./executor/control-broker.js";
+export {
+  CHECK_KINDS,
+  loadOrchestratorCheckConfig,
+  needsApproval as orchestratorCheckNeedsApproval,
+  validateCheckRequest,
+  type CheckKind,
+  type CheckRequest,
+  type OrchestratorCheckConfig,
+} from "./executor/orchestrator-check.js";
 
 // The MCP proxy: how a cloud run reaches the MCP servers mounted on the
 // orchestrator, gated by a per-profile declaration that defaults to none.

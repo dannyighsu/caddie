@@ -13,6 +13,9 @@
  *   run     — Execute the agent (immediately or scheduled)
  *   schedule — Create a recurring job (an agent run, or a shell command via type: "command")
  *   list_slack_channels — List the workspace's Slack channels (id, name, whether the bot can post)
+ *   request_orchestrator_check — A cloud coding session asks for a check only this machine can
+ *                run; answered at once with an id, the result arrives later as a turn of the
+ *                session (lib/orchestrator-checks.ts). Reached only through the broker.
  *
  * Supports `scheduledFor` for one-shot deferred execution,
  * or `cron` for recurring jobs.
@@ -60,6 +63,7 @@ import type { PurgeReason } from "@/lib/db";
 import { rebuildIndex, ragEnabled } from "@/lib/workspace-index";
 import { getTeamRoster } from "@/lib/team";
 import { openSlackSession, closeSlackSession, listSlackSessions } from "@/lib/sessions";
+import { acceptOrchestratorCheck } from "@/lib/orchestrator-checks";
 
 interface ControlRequest {
   action:
@@ -76,7 +80,8 @@ interface ControlRequest {
     | "close_session"
     | "list_sessions"
     | "purge"
-    | "rag_rebuild";
+    | "rag_rebuild"
+    | "request_orchestrator_check";
 
   // --- reply fields ---
   /**
@@ -335,6 +340,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executePurge(req);
     case "rag_rebuild":
       return executeRagRebuild();
+    case "request_orchestrator_check":
+      return executeRequestOrchestratorCheck(req);
     default:
       return { success: false, error: `Unknown action: ${req.action}` };
   }
@@ -631,6 +638,18 @@ async function executeOpenSession(
     }),
   });
   return result as unknown as Record<string, unknown>;
+}
+
+/**
+ * A cloud coding session's request for an orchestrator check. The broker has
+ * already validated it and set `slackChannel` to the session the run *is*;
+ * this validates again and answers with an id at once. Everything after —
+ * approval, the run, delivering the result into the session — is
+ * lib/orchestrator-checks.ts, in the background.
+ */
+async function executeRequestOrchestratorCheck(req: ControlRequest): Promise<Record<string, unknown>> {
+  const { action: _action, ...payload } = req as unknown as Record<string, unknown>;
+  return (await acceptOrchestratorCheck(payload)) as unknown as Record<string, unknown>;
 }
 
 async function executeListSessions(req: ControlRequest): Promise<Record<string, unknown>> {
