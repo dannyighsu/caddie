@@ -422,7 +422,11 @@ export async function handleInboundMessage(
         timestamp: new Date().toISOString(),
         sender:
           identity.kind === "authenticated"
-            ? { kind: "authenticated", userId: identity.userId }
+            ? {
+                kind: "authenticated",
+                userId: identity.userId,
+                ...(identity.via && { via: identity.via }),
+              }
             : { kind: "guest" },
       },
     ]);

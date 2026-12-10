@@ -13,6 +13,8 @@
  *   run     — Execute the agent (immediately or scheduled)
  *   schedule — Create a recurring job (an agent run, or a shell command via type: "command")
  *   list_slack_channels — List the workspace's Slack channels (id, name, whether the bot can post)
+ *   message_session — Queue a message from the orchestrator as an open coding session's next
+ *                turn, posted visibly into its channel (lib/session-message.ts). Never brokered.
  *   request_orchestrator_check — A cloud coding session asks for a check only this machine can
  *                run; answered at once with an id, the result arrives later as a turn of the
  *                session (lib/orchestrator-checks.ts). Reached only through the broker.
@@ -64,6 +66,7 @@ import { rebuildIndex, ragEnabled } from "@/lib/workspace-index";
 import { getTeamRoster } from "@/lib/team";
 import { openSlackSession, closeSlackSession, listSlackSessions } from "@/lib/sessions";
 import { acceptOrchestratorCheck } from "@/lib/orchestrator-checks";
+import { messageSlackSession } from "@/lib/session-message";
 
 interface ControlRequest {
   action:
@@ -79,6 +82,7 @@ interface ControlRequest {
     | "open_session"
     | "close_session"
     | "list_sessions"
+    | "message_session"
     | "purge"
     | "rag_rebuild"
     | "request_orchestrator_check";
@@ -224,6 +228,13 @@ interface ControlRequest {
    */
   deferArchive?: boolean;
 
+  // --- message_session fields ---
+  /**
+   * The session to message, by conversation id. Or `slackChannel` (above) for
+   * its code channel. Uses `message` (above) for the text.
+   */
+  conversationId?: string;
+
   // --- list_sessions fields ---
   /**
    * Report only sessions nothing has touched for at least this many whole days.
@@ -336,6 +347,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executeCloseSession(req);
     case "list_sessions":
       return executeListSessions(req);
+    case "message_session":
+      return executeMessageSession(req, portalOwner);
     case "purge":
       return executePurge(req);
     case "rag_rebuild":
@@ -650,6 +663,31 @@ async function executeOpenSession(
 async function executeRequestOrchestratorCheck(req: ControlRequest): Promise<Record<string, unknown>> {
   const { action: _action, ...payload } = req as unknown as Record<string, unknown>;
   return (await acceptOrchestratorCheck(payload)) as unknown as Record<string, unknown>;
+}
+
+/**
+ * Send a follow-up turn into a coding session that is already open — the
+ * orchestrator's way to add to or redirect one, since its own Slack posts never
+ * become turns and a second `open_session` would re-register the session rather
+ * than talk to it. Refuses anything that isn't an open session. See
+ * lib/session-message.ts.
+ *
+ * Who may call it is the capability grid, as for `open_session`: the `egress`
+ * capability, which coding profiles remove and placement refuses on
+ * `ephemeral`. It is deliberately not in the control broker's
+ * `BROKERED_ACTIONS`, so a session in a container cannot message another one.
+ */
+async function executeMessageSession(
+  req: ControlRequest,
+  portalOwner: UserId
+): Promise<Record<string, unknown>> {
+  const result = await messageSlackSession({
+    ...(req.conversationId && { conversationId: req.conversationId }),
+    ...(req.slackChannel && { channel: req.slackChannel }),
+    message: req.message ?? "",
+    portalOwner,
+  });
+  return result as unknown as Record<string, unknown>;
 }
 
 async function executeListSessions(req: ControlRequest): Promise<Record<string, unknown>> {

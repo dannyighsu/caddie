@@ -39,7 +39,18 @@ export function senderLabel(m: Message): string {
   if (m.role === "assistant") return "Assistant";
   if (!m.sender) return "User";
   if (m.sender.kind === "guest") return "Guest";
-  return teamMemberLabel(teamRoster(), m.sender.userId);
+  return m.sender.via === "orchestrator"
+    ? orchestratorLabel(teamMemberLabel(teamRoster(), m.sender.userId))
+    : teamMemberLabel(teamRoster(), m.sender.userId);
+}
+
+/**
+ * How a message the orchestrator agent sent into a session is labelled — in
+ * history and as the current message — so the session can tell it from the
+ * member's own words. Shared with ./inbound-prompt so the two can't drift.
+ */
+export function orchestratorLabel(memberLabel: string): string {
+  return `Orchestrator, on behalf of ${memberLabel}`;
 }
 
 /**

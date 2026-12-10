@@ -195,8 +195,17 @@ parts upwards from 1 (`walkCodeChannelParts` in
 channel isn't archived is the one the session opens in. One ticket is therefore
 one *live* channel at a time:
 
-- a session opened while the ticket's channel is **open** joins that channel, as
-  it always did;
+- a session opened while the ticket's channel is **open** is **refused**. The
+  error names the live session (conversation id and channel) and points at
+  `message_session` to add to it, or at opening without that ticket. Nothing is
+  posted, registered or queued. It used to join the channel, which
+  re-registered the live session's conversation and overwrote its profile,
+  title and repo. On 2026-12-10 that moved an open MAT-179 session's repo
+  mid-run, so its PR's reviews routed to the wrong repo. The gate is
+  `gateExistingCodeChannel` in
+  [portal/lib/session-entry.ts](../portal/lib/session-entry.ts), and
+  `registerSessionConversation` refuses to update a row that already carries a
+  seed post, as a backstop;
 - a session opened after it was **closed** gets `MAT-161 (part 2)`, with the
   seed post saying so and saying that it carries none of the earlier session's
   history;
@@ -273,6 +282,46 @@ The rules for reading a conversation row are in
 [portal/lib/session-sweep.ts](../portal/lib/session-sweep.ts), pure and tested;
 the listing itself is `listSlackSessions` in
 [portal/lib/sessions.ts](../portal/lib/sessions.ts).
+
+### Messaging one that is open
+
+The orchestrator can't speak to an open session the way a person does. Its own
+posts never become turns: `slack-inbound` drops the bot's messages and
+`self-posts` drops anything the harness posted, which is the guard that keeps a
+channel's bootstrap out of it and must stay. And a second `open_session` for the
+same ticket isn't a message either. It used to re-register the session's
+conversation as if the channel were new, and is now refused (see
+[Reopening a ticket's work](#reopening-a-tickets-work)).
+
+`message_session` is the way in. It takes `conversationId` or a code `channel`
+plus the `message`, and:
+
+1. **Refuses anything that isn't an open session.** That covers no such
+   conversation, a conversation that isn't a session, a channel Slack reports
+   archived or not a code channel, and a session that closed itself and is
+   waiting to be archived. A code-channel conversation is a session by its key.
+   A thread is one only when it has a pinned profile and opens with the
+   session's seed post.
+2. **Claims the conversation's lane**, so the message queues behind anything
+   already in line instead of racing it. A turn already running is steered or
+   held and run next by the dispatcher, as any mid-turn message is. It never
+   starts a second run.
+3. **Posts it visibly**, headed `From <agent name>:`, top-level in the channel
+   or in the session's thread. The post is recorded as a self-post, so it never
+   comes back as a second copy of the turn.
+4. **Queues the turn** through `handleInboundMessage` on the session's own
+   external id and pinned profile, with its usual relay.
+
+The turn runs on `orchestratorIdentity`. That is `portalIdentity`, the identity
+`open_session` gives a first turn, so the trust tier is `team` and no higher. It
+is marked `via: "orchestrator"`, so the session's prompt and history say
+*Orchestrator, on behalf of <member>* rather than putting the words in the
+member's mouth.
+
+Only the orchestrator has it. It is an `egress` tool, which every coding and
+cloud profile removes and placement refuses on `ephemeral`. It is not in the
+control broker's `BROKERED_ACTIONS`, so a session can't message another session.
+Code: [portal/lib/session-message.ts](../portal/lib/session-message.ts).
 
 ## How Caddie handles it
 

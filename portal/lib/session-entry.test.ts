@@ -12,6 +12,9 @@ import {
   codeChannelSessionId,
   codeChannelAttempt,
   walkCodeChannelParts,
+  decideExistingCodeChannel,
+  gateExistingCodeChannel,
+  isRegisteredSession,
   CODE_CHANNEL_PART_LIMIT,
   decideSessionRoute,
   codeChannelSeedPost,
@@ -665,5 +668,121 @@ describe("walkCodeChannelParts", () => {
     const error = walked.kind === "exhausted" ? walked.error : "";
     assert.match(error, /no ticket/);
     assert.doesNotMatch(error, /undefined/);
+  });
+});
+
+describe("open_session never overwrites a live session (2026-12-10, MAT-179)", () => {
+  /**
+   * A store of conversation rows and a Slack, driven through the same gate and
+   * walk ./sessions uses. `register` stands in for the registration upsert and
+   * applies the same rule the SQL does (`isRegisteredSession`), so a test that
+   * reached it over a live session would see the row change.
+   */
+  function world(channels: Record<string, { archived: boolean } | undefined>) {
+    type Row = { id: string; external_id: string; title: string; profile: string; repo: string; messages: { role: string }[] };
+    const rows = new Map<string, Row>();
+    const registered: string[] = [];
+    const turns: string[] = [];
+    const posted: string[] = [];
+    const deps = {
+      findConversation: async (ext: string) => rows.get(ext) ?? null,
+      channelState: async (c: string) => (channels[c] ? { isArchived: channels[c]!.archived } : undefined),
+    };
+    const register = (ext: string, fields: { title: string; profile: string; repo: string }) => {
+      const row = rows.get(ext);
+      if (row && isRegisteredSession(row)) throw new Error("refusing to overwrite a registered session");
+      rows.set(ext, { id: row?.id ?? `conv-${ext}`, external_id: ext, messages: row?.messages ?? [], ...fields });
+      registered.push(ext);
+    };
+    /** One attempt, shaped like ./sessions `attemptCodeChannel`: gate, then post/register/queue. */
+    const open = (ticket: string, brief: { title: string; repo: string }) =>
+      walkCodeChannelParts({ task: `${ticket}: ${brief.title}`, ticket }, async (target) => {
+        const channel = `C-${target.part}`;
+        const gate = await gateExistingCodeChannel({ channel, ticket, part: target.part }, deps);
+        if (gate.kind === "archived") return { kind: "archived" as const, channel };
+        if (gate.kind === "live") return { kind: "done" as const, result: { ok: false as const, error: gate.error, conversationId: gate.conversationId } };
+        // The opening post is still the probe for an archived channel with no
+        // row (finishCodeChannelSession): Slack refuses it with is_archived.
+        if (channels[channel]?.archived) return { kind: "archived" as const, channel };
+        posted.push(channel);
+        register(`slack:${channel}`, { ...brief, profile: "coding" });
+        rows.get(`slack:${channel}`)!.messages.unshift({ role: "assistant" });
+        turns.push(channel);
+        return { kind: "done" as const, result: { ok: true as const, channel } };
+      });
+    return { rows, registered, turns, posted, open };
+  }
+
+  test("a ticket whose channel holds a live session is refused, naming it, and the record is untouched", async () => {
+    const w = world({ "C-1": { archived: true }, "C-2": { archived: false } });
+    w.rows.set("slack:C-2", {
+      id: "3b27d52a",
+      external_id: "slack:C-2",
+      title: "MAT-179 (part 2)",
+      profile: "coding",
+      repo: "MatildaAI/matilda",
+      messages: [{ role: "assistant" }, { role: "user" }],
+    });
+    const before = structuredClone(w.rows.get("slack:C-2"));
+
+    const walked = await w.open("MAT-179", { title: "a caddie change", repo: "dannyighsu/caddie" });
+
+    assert.strictEqual(walked.kind, "done");
+    const result = walked.kind === "done" ? walked.result : undefined;
+    assert.strictEqual(result?.ok, false);
+    const error = result && !result.ok ? result.error : "";
+    assert.match(error, /conversation 3b27d52a/);
+    assert.match(error, /C-2/);
+    assert.match(error, /message_session/);
+    assert.match(error, /without that ticket/);
+    assert.deepStrictEqual(w.rows.get("slack:C-2"), before, "profile, title and repo are what they were");
+    assert.deepStrictEqual(w.registered, [], "no upsert");
+    assert.deepStrictEqual(w.turns, [], "no queued turn");
+    assert.deepStrictEqual(w.posted, [], "nothing posted into the live channel");
+  });
+
+  test("an archived ticket channel walks to the next part, as before", async () => {
+    const w = world({ "C-1": { archived: true }, "C-2": undefined });
+    w.rows.set("slack:C-1", {
+      id: "old", external_id: "slack:C-1", title: "MAT-179", profile: "coding", repo: "MatildaAI/matilda",
+      messages: [{ role: "assistant" }],
+    });
+    const walked = await w.open("MAT-179", { title: "more", repo: "MatildaAI/matilda" });
+    assert.deepStrictEqual(walked, { kind: "done", result: { ok: true, channel: "C-2" } });
+    assert.deepStrictEqual(w.registered, ["slack:C-2"]);
+    assert.strictEqual(w.rows.get("slack:C-1")!.title, "MAT-179", "the archived session's record is untouched too");
+  });
+
+  test("a fresh channel, and a row left by a racing inbound message, still open as the authority", async () => {
+    const w = world({ "C-1": { archived: false } });
+    w.rows.set("slack:C-1", {
+      id: "raced", external_id: "slack:C-1", title: "Context from …", profile: "", repo: "",
+      messages: [{ role: "user" }],
+    });
+    const walked = await w.open("MAT-200", { title: "new work", repo: "dannyighsu/caddie" });
+    assert.strictEqual(walked.kind === "done" && walked.result.ok, true);
+    assert.strictEqual(w.rows.get("slack:C-1")!.repo, "dannyighsu/caddie");
+    assert.strictEqual(w.rows.get("slack:C-1")!.profile, "coding");
+  });
+
+  test("the registration rule can't change an existing session's repo, profile or title", () => {
+    // `registerSessionConversation`'s upsert only updates WHERE the row's first
+    // message isn't the assistant's; this is that predicate.
+    assert.strictEqual(isRegisteredSession({ messages: [{ role: "assistant" }, { role: "user" }] }), true);
+    assert.strictEqual(isRegisteredSession({ messages: [{ role: "user" }] }), false);
+    assert.strictEqual(isRegisteredSession({ messages: [] }), false);
+    assert.strictEqual(isRegisteredSession(null), false);
+  });
+
+  test("a live session whose channel Slack can't describe is refused rather than risked", () => {
+    const decision = decideExistingCodeChannel({
+      channel: "C-9",
+      ticket: "MAT-1",
+      part: 1,
+      existing: { id: "c9", messages: [{ role: "assistant" }] },
+      state: undefined,
+    });
+    assert.strictEqual(decision.kind, "live");
+    assert.match(decision.kind === "live" ? decision.error : "", /couldn't confirm/);
   });
 });

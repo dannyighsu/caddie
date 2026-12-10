@@ -48,6 +48,7 @@ import {
 } from "./slack";
 import {
   registerSessionConversation,
+  getConversationByExternalId,
   appendMessages,
   getSetting,
   listCodeChannelConversations,
@@ -67,6 +68,7 @@ import {
   codeChannelRefusal,
   codeChannelInviteProblem,
   walkCodeChannelParts,
+  gateExistingCodeChannel,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
 import { deferArchive } from "./session-close";
@@ -143,7 +145,16 @@ export type OpenSlackSessionResult =
       /** Set when a code channel was wanted but couldn't be created, and why. */
       fellBackToThread?: string;
     }
-  | { success: false; error: string };
+  | {
+      success: false;
+      error: string;
+      /**
+       * Set when the ticket's channel already has a live session. Final: it is
+       * not a reason to fall back to a thread, since the caller asked for that
+       * ticket's session and one exists — `message_session` is how to reach it.
+       */
+      liveSession?: { conversationId: string; channel: string };
+    };
 
 /**
  * The result of one attempt at a code channel, plus the one outcome that is
@@ -213,6 +224,9 @@ export async function openSlackSession(
       repo,
     });
     if (opened.success) return opened;
+    // A live session already holds the ticket's channel: refused, not degraded.
+    // A thread would be a second session for the same ticket beside the first.
+    if (opened.liveSession) return opened;
     fellBackToThread = opened.error;
     console.warn(`[Sessions] No code channel for ${route.ticket ?? route.name}: ${opened.error}`);
   }
@@ -436,6 +450,32 @@ async function attemptCodeChannel(opts: {
   // couple of muted minutes rather than a permanently deaf channel.
   beginBootstrap(channel);
   try {
+    // A ticket's key hands back its channel when one exists, and that channel
+    // may hold a live session. Decided before anything is posted, registered or
+    // queued, because each of those is a change to that session: registration
+    // would overwrite its profile, title and repo, and the brief would run as
+    // its next turn (2026-12-10, MAT-179). Checked inside the mute, so a row
+    // found here existed before this open — nothing said in the channel since
+    // the create call can have written one. See `decideExistingCodeChannel`.
+    const gate = await gateExistingCodeChannel(
+      { channel, ticket, part: opts.part },
+      { findConversation: getConversationByExternalId, channelState }
+    );
+    if (gate.kind === "archived") {
+      return {
+        success: false,
+        archived: channel,
+        error: `the code channel for ${ticket ?? "this session"} (${channel}, part ${opts.part}) is archived`,
+      };
+    }
+    if (gate.kind === "live") {
+      console.warn(`[Sessions] Refused to open over the live session ${gate.conversationId} in ${channel}`);
+      return {
+        success: false,
+        error: gate.error,
+        liveSession: { conversationId: gate.conversationId!, channel },
+      };
+    }
     return await finishCodeChannelSession({ ...opts, channel });
   } finally {
     endBootstrap(channel);

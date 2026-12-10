@@ -26,7 +26,16 @@ export interface Message {
    * identity layer existed (rendered as `[User]` in history).
    */
   sender?:
-    | { kind: "authenticated"; userId: string }
+    | {
+        kind: "authenticated";
+        userId: string;
+        /**
+         * The orchestrator agent wrote this on the member's behalf
+         * (`message_session`), so history says so rather than putting the
+         * words in the member's mouth. See ResolvedIdentity in ./identity.
+         */
+        via?: "orchestrator";
+      }
     | { kind: "guest" };
   /**
    * Set when the message was purged as suspected phishing or prompt injection.
@@ -485,6 +494,15 @@ export async function createConversation(
  *
  * Only for a channel the harness just created. An inbound message still uses
  * `createConversation`, where keeping the existing row is the right rule.
+ *
+ * **Never over a registered session.** "Created moments earlier" stopped being
+ * true for a ticket's channel, which Slack's idempotency key hands back while
+ * it is still open — and on 2026-12-10 this upsert rewrote a live session's
+ * title and repo mid-run. `open_session` now refuses that case before it gets
+ * here (`decideExistingCodeChannel` in ./session-entry); the `WHERE` below is
+ * the backstop. It lets the update through only over a row whose first
+ * message isn't the assistant's seed post (`isRegisteredSession`), i.e. a race
+ * artifact, and otherwise writes nothing and throws.
  */
 export async function registerSessionConversation(input: {
   externalId: string;
@@ -502,9 +520,15 @@ export async function registerSessionConversation(input: {
            title = EXCLUDED.title,
            repo = COALESCE(EXCLUDED.repo, conversations.repo),
            updated_at = now()
+       WHERE (conversations.messages -> 0 ->> 'role') IS DISTINCT FROM 'assistant'
      RETURNING *`,
     [uuid(), input.profile, input.title, input.externalId, input.repo ?? null]
   );
+  if (result.rows.length === 0) {
+    throw new Error(
+      `${input.externalId} already has a registered session; refusing to overwrite its profile, title or repo`
+    );
+  }
   return rowToConversation(result.rows[0]);
 }
 

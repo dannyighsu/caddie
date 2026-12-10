@@ -586,6 +586,95 @@ export function codeChannelArchivedFallback(opts: {
 }
 
 /**
+ * Whether a conversation row belongs to a session `open_session` registered —
+ * as opposed to a row the inbound path wrote for a message that raced the
+ * channel's bootstrap (MAT-177).
+ *
+ * The mark is the seed post. Every registration appends the session's opening
+ * post, the assistant's, as the conversation's first message straight after the
+ * row is written (./sessions); the inbound path writes a row whose first message
+ * is the person's. So a row whose first message is the assistant's is a session,
+ * and one that isn't is the race artifact registration is still allowed to
+ * overwrite. Mirrored in SQL by `registerSessionConversation` (./db), which is
+ * the backstop if this check is ever skipped.
+ */
+export function isRegisteredSession(row: { messages?: { role?: string }[] | null } | null | undefined): boolean {
+  return row?.messages?.[0]?.role === "assistant";
+}
+
+/** What `open_session` does with a code channel Slack handed back. */
+export type ExistingChannelDecision =
+  /** Nothing registered there: open the session in it, as for a new channel. */
+  | { kind: "open" }
+  /** Archived: this part is spent, walk to the ticket's next one. */
+  | { kind: "archived" }
+  /** A session is live there. Refuse — never re-register it or queue a turn in it. */
+  | { kind: "live"; error: string };
+
+/**
+ * Decide what to do with the channel Slack's idempotency key returned, before
+ * anything is posted into it or registered.
+ *
+ * A ticket keys its channel, so a second `open_session` for a ticket whose
+ * channel is still open is handed *that* channel. Until 2026-12-10 the open
+ * went ahead anyway: it re-registered the conversation as the authority —
+ * replacing the live session's profile, title and repo — and queued the new
+ * brief as the live session's next turn. A dannyighsu/caddie brief whose first
+ * line mentioned MAT-179 landed in the open "MAT-179 (part 2)" channel that
+ * way, retitled it, and moved its repo from MatildaAI/matilda to
+ * dannyighsu/caddie mid-run, so its PR's reviews routed to the wrong repo.
+ *
+ * - **A registered session, and the channel isn't known to be archived** →
+ *   refuse, naming the session, and point at `message_session`. A channel
+ *   Slack couldn't describe is refused too: an archived one only costs a retry,
+ *   and a live one overwritten costs the session.
+ * - **Archived** → the walk's next part, as it always was.
+ * - **No row, or only a race artifact** → open, as for a fresh channel.
+ */
+export function decideExistingCodeChannel(input: {
+  channel: string;
+  ticket?: string;
+  part: number;
+  existing: { id: string; messages?: { role?: string }[] | null } | null;
+  /** Slack's view of the channel; undefined when it couldn't be read. */
+  state: { isArchived: boolean } | undefined;
+}): ExistingChannelDecision {
+  if (input.state?.isArchived) return { kind: "archived" };
+  if (!input.existing || !isRegisteredSession(input.existing)) return { kind: "open" };
+  const which = input.ticket
+    ? `${input.ticket}${input.part > 1 ? ` (part ${input.part})` : ""}`
+    : "this session";
+  return {
+    kind: "live",
+    error:
+      `${which} already has an open session — conversation ${input.existing.id}, code channel ${input.channel}` +
+      (input.state ? "" : " (Slack couldn't confirm whether it is archived, so it is treated as open)") +
+      ". Opening another would overwrite it, so nothing was posted, registered or queued. " +
+      "To add to or redirect that session, use message_session with that conversationId or channel. " +
+      "If this is separate work, open it without that ticket (pass a different `ticket`, or none, and keep the key off the brief's first line and the title).",
+  };
+}
+
+/**
+ * Read what `decideExistingCodeChannel` needs and decide, with the database and
+ * Slack injected. This is the whole gate `open_session` runs on a channel
+ * Slack handed back, before it posts or registers anything (./sessions): a
+ * channel with no conversation row is new and costs no Slack call.
+ */
+export async function gateExistingCodeChannel(
+  input: { channel: string; ticket?: string; part: number },
+  deps: {
+    findConversation: (externalId: string) => Promise<{ id: string; messages?: { role?: string }[] | null } | null>;
+    channelState: (channel: string) => Promise<{ isArchived: boolean } | undefined>;
+  }
+): Promise<ExistingChannelDecision & { conversationId?: string }> {
+  const existing = await deps.findConversation(`slack:${input.channel}`);
+  if (!existing) return { kind: "open" };
+  const decision = decideExistingCodeChannel({ ...input, existing, state: await deps.channelState(input.channel) });
+  return decision.kind === "live" ? { ...decision, conversationId: existing.id } : decision;
+}
+
+/**
  * What to say when the person a code channel was opened for wasn't invited to
  * it. The cause decides what they should do, and they differ completely: a
  * missing scope needs a reinstall, a roster entry with no Slack id needs one

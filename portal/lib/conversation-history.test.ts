@@ -92,3 +92,17 @@ test("renderHistoryLines labels a team member by roster name, and a removed one 
   assert.match(lines[0], /Alex/);
   assert.match(lines[1], /someone-who-left/);
 });
+
+test("a message the orchestrator sent into a session is labelled as the orchestrator's, not the member's", () => {
+  primeTeamRoster([{ id: "danny", name: "Danny", emails: [], isOwner: true }]);
+  const lines = renderHistoryLines([
+    { role: "user", content: "fix it", timestamp: "t1", sender: { kind: "authenticated", userId: "danny" } },
+    {
+      role: "user",
+      content: "also add a test",
+      timestamp: "t2",
+      sender: { kind: "authenticated", userId: "danny", via: "orchestrator" },
+    },
+  ] satisfies Message[]);
+  assert.deepEqual(lines, ["[Danny]: fix it", "[Orchestrator, on behalf of Danny]: also add a test"]);
+});
