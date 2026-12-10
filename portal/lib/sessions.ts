@@ -179,7 +179,7 @@ export async function openSlackSession(
   const check = resolveSessionProfile(agent, input.profile);
   if (!check.ok) return { success: false, error: check.error };
 
-  const repo = normalizeRepo(input.repo);
+  const repo = await canonicalRepo(normalizeRepo(input.repo));
   if (input.repo && !repo) {
     console.warn(`[Sessions] "${input.repo}" isn't a repo reference; opening the session without one`);
   }
@@ -694,6 +694,37 @@ export async function listSlackSessions(input: {
 }
 
 /**
+ * The name GitHub knows `repo` by now, or `repo` as given when it can't say.
+ *
+ * Sessions were recorded as `MatildaAI/caddie`, a name that has never existed
+ * (the repo is `dannyighsu/caddie`), so every pair learned from a finished turn
+ * named a repo no webhook would ever mention. Asking GitHub once at open costs
+ * one cached GET and fixes the case and a rename for free. A name GitHub
+ * doesn't know is kept, with a warning, rather than refused: the portal's
+ * token is optional and may not see a private repo the session's can. Routing
+ * no longer depends on it being right in any case — a pull request's marker
+ * names its own repo (see ./github-handler).
+ */
+async function canonicalRepo(repo: string | undefined): Promise<string | undefined> {
+  if (!repo) return undefined;
+  try {
+    const { currentRepoName } = await import("./github");
+    const current = await currentRepoName(repo);
+    if (current) {
+      if (current !== repo) console.log(`[Sessions] Recording ${repo} as ${current}, GitHub's name for it`);
+      return current;
+    }
+    console.warn(
+      `[Sessions] GitHub doesn't know ${repo} (or the portal's token can't see it); ` +
+        `recording it as given`
+    );
+  } catch (err) {
+    console.warn(`[Sessions] Could not check ${repo} with GitHub; recording it as given:`, err);
+  }
+  return repo;
+}
+
+/**
  * Close a finished session's code channel: post the closing report, then
  * archive, sharing that report back on the message the session was asked for.
  *
@@ -733,8 +764,8 @@ export async function closeSlackSession(input: {
     summaryTs = await sendMessage(input.channel, input.summary);
   }
   if (input.deferArchive) {
-    deferArchive(input.channel, summaryTs);
-    return { success: true, summaryPosted: !!summaryTs, archiveDeferred: true };
+    const deferred = await deferArchive(input.channel, summaryTs);
+    return { success: true, summaryPosted: !!summaryTs, archiveDeferred: deferred };
   }
   const archived = await archiveCodeChannel(input.channel, summaryTs);
   if (!archived.ok) {

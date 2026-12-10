@@ -310,8 +310,17 @@ gh repo view --json isPrivate --jq .isPrivate
 When the work is ready for review:
 
 ```bash
-gh pr create --title "<title>" --body "<what, why, how you verified it>"
+gh pr create --title "<title>" --body "<what, why, how you verified it>
+
+<the Session marker line from your run context>"
 ```
+
+**The body carries your `Session marker:` line**, exactly as the run context
+gives it, in every pull request you open — in this repo or any other. It is
+an HTML comment, so GitHub renders nothing; it is how the pull request's
+reviews, CI failures and merge come back to this session. The runner adds it
+at the end of a turn if it is missing, but by then the PR may already have
+had events nobody routed.
 
 Say how you verified it — the commands you ran and their result — or say
 plainly that you couldn't. If the change is visible on screen, a screenshot is

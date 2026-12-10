@@ -137,6 +137,7 @@ import {
 } from "./interruption.js";
 import { trustWorkspace } from "./workspace-trust.js";
 import { writeSeededGitExclude } from "./seeded-paths.js";
+import { stampSessionPullRequests } from "./session-marker.js";
 
 export interface RunnerConfig {
   /** The launcher, built for this container's agent dir and workspace. */
@@ -987,6 +988,9 @@ export function createRunner(config: RunnerConfig) {
     // turn. Taken before any setup work, because that work spends the budget
     // too.
     const deadline = Date.now() + runTimeoutMs;
+    // For finding what this turn pushed (./session-marker.ts); a little slack
+    // for a clock that reads a push's reflog second before this one.
+    const startedSec = Math.floor(Date.now() / 1000) - 5;
     let unfinished: PendingBackgroundWork[] = [];
     let stoppedBecause: ContinuationStop | undefined;
     let cutShort = false;
@@ -1140,6 +1144,14 @@ export function createRunner(config: RunnerConfig) {
     // `wip/<lane>`. A run with no repo in its workspace reports none, which is
     // what keeps most cloud runs from recording a branch they never had.
     if (secured.branch) result = { ...result, branch: secured.branch };
+
+    // And make sure the session's pull requests say whose they are, so the
+    // portal hears about their reviews and merges from GitHub even if nothing
+    // of this run ever reaches it — the case a portal redeploy mid-turn makes.
+    // After securing, so a branch the runner itself pushed is included.
+    if (input.sessionMarker) {
+      await stampSessionPullRequests(workspace, input.sessionMarker, startedSec);
+    }
 
     // Export even on failure. A run that errored mid-conversation is one the
     // person may still reply to, and it's the one whose transcript a human most

@@ -66,7 +66,7 @@ export function resolveSessionProfile(
  * a webhook delivers is `repository.full_name`. So one shape is chosen and
  * everything is reduced to it. The case the caller gave is kept, since that is
  * what `list_sessions` and the portal show; matching is case-insensitive in SQL
- * (see `getSessionByRepoBranch`), which is how GitHub treats it.
+ * (see `getSessionByRef`), which is how GitHub treats it.
  *
  * Returns undefined for anything that isn't recognizably one repo, rather than
  * guessing: a session with no repo recorded is a session a webhook won't match,

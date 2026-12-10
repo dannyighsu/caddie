@@ -44,6 +44,13 @@ Two consequences that matter more than they look:
   mystery.
 - Never force-push, never rewrite pushed history, never push to the default
   branch. Open a pull request when the work is ready for review.
+- **Put your `Session marker:` line in the body of every pull request you
+  open**, in any repo, exactly as your run context gives it. It is how the
+  pull request's reviews, CI failures and merge find their way back to this
+  session — including a second pull request in another repo, and including
+  when the turn that opened it never reported back. The runner adds it to
+  your own open pull requests at the end of a turn if you forget, but a PR
+  that carries it from the start is heard from the start.
 
 ## A turn is one shot, so background work has to land inside it
 

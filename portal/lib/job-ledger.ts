@@ -285,9 +285,11 @@ export async function renewLeaseByTrace(
 /**
  * Flip any run stuck 'running' past its lease to failed/orphaned. This is the
  * only detector for crashes and hangs — the process that would otherwise call
- * finishRun is gone. Returns the number reaped.
+ * finishRun is gone. Returns how many were reaped and the conversation keys
+ * of the inbound ones, so whatever the dead handler would have tidied up on
+ * the way out (a code channel's "Working…" status) can be tidied here.
  */
-export async function reapOrphans(): Promise<number> {
+export async function reapOrphans(): Promise<{ reaped: number; externalIds: string[] }> {
   await ensureSchema();
   const res = await getPool().query(
     `UPDATE job_runs
@@ -298,9 +300,13 @@ export async function reapOrphans(): Promise<number> {
            updated_at = now()
      WHERE status = 'running'
        AND lease_expires_at IS NOT NULL
-       AND lease_expires_at < now()`
+       AND lease_expires_at < now()
+     RETURNING envelope->'params'->>'externalId' AS external_id`
   );
-  return res.rowCount ?? 0;
+  const externalIds = res.rows
+    .map((row) => row.external_id as string | null)
+    .filter((id): id is string => !!id);
+  return { reaped: res.rowCount ?? 0, externalIds: [...new Set(externalIds)] };
 }
 
 /** Delete rows past the retention window. Returns the number evicted. */

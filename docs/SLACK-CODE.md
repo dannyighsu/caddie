@@ -147,9 +147,13 @@ Two things follow from where that call happens — mid-turn, from a container:
   of the turn that closed the session. The brokered close posts the summary now
   and registers the archive in `portal/lib/session-close.ts`, which the two
   delivery sites (`slack-handler`, `github-handler`) flush once the answer is
-  in. It is in-process and not durable: a portal restart in between leaves the
-  channel open with its closing report in it, which `list_sessions` surfaces —
-  the opposite failure archives a channel whose session is still talking.
+  in. The register is a column on the conversation (`pending_archive`), so a
+  portal restart in between no longer loses it, and the scheduler's tick
+  archives one nothing delivered after — a turn orphaned by a redeploy, whose
+  handler died with the old process — once it is ten minutes old and the run
+  ledger shows no turn running there. Late is still the failure worth having:
+  the opposite one archives a channel whose session is still talking. See
+  [GITHUB-WEBHOOK.md § When the session closes itself](GITHUB-WEBHOOK.md#when-the-session-closes-itself).
 - **An unmerged PR is allowed and disclosed.** `prState` is a required argument,
   and `open` makes the report say the PR is unmerged and that review feedback
   will no longer reach the channel. Allowed because work that ends at "up for

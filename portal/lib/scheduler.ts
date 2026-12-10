@@ -83,10 +83,26 @@ export function startScheduler(): void {
     // (no code path survives to call finishRun), and eviction keeps the 7-day
     // window. Both are best-effort — a failure here must not stop the poller.
     try {
-      const reaped = await reapOrphans();
+      const { reaped, externalIds } = await reapOrphans();
       if (reaped > 0) console.log(`[Scheduler] Reaped ${reaped} orphaned run(s)`);
+      // A run orphaned by a restart took its handler with it, and the handler
+      // is what puts a code channel back to "ready". See settleOrphanedTurn.
+      if (externalIds.length > 0) {
+        const { settleOrphanedTurn } = await import("./slack-handler");
+        for (const externalId of externalIds) await settleOrphanedTurn(externalId);
+      }
     } catch (err) {
       console.error("[Scheduler] Orphan reap error:", err);
+    }
+    // A session that closed itself in a turn nobody was left to deliver —
+    // orphaned by a restart, or its archive registered just before one — is
+    // archived here once the grace period has passed and no turn is running
+    // in it. The first tick after startup is what catches the restart case.
+    try {
+      const { flushStaleArchives } = await import("./session-close");
+      await flushStaleArchives();
+    } catch (err) {
+      console.error("[Scheduler] Pending archive sweep error:", err);
     }
     if (pollCount % EVICT_EVERY_N_POLLS === 0) {
       try {
