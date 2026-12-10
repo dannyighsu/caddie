@@ -940,6 +940,18 @@ session survive the disk: establish ground truth at the start of a turn, clone
 at the workspace root (so the repo's own `CLAUDE.md` loads), push the branch
 before the turn ends, and say so when a sleep forced a re-clone.
 
+### Previews
+
+A coding session can expose the app it is running at a private URL with the
+`preview` capability (`expose_preview`, `list_previews`, `stop_preview`),
+mounted on the `coding` profile. The runner — not the turn — owns the app's
+process, the executor Worker serves it at `https://<id>.<PREVIEW_HOST_SUFFIX>/`
+behind Cloudflare Access, and a request for a lane that isn't running gets an
+"asleep" page rather than a cold start. Previews live only while the container
+is awake and do not count as activity toward `sleepAfter`, so they never keep a
+container up. The route, the Access setup and the lifecycle are in
+[containers/README.md](../containers/README.md), "Preview URLs" (MAT-179).
+
 ## Relay: how a cloud run answers a person
 
 A cloud run cannot call `reply()` — the egress capabilities declare

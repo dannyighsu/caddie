@@ -305,6 +305,22 @@ are in rather than guessing:
 gh repo view --json isPrivate --jq .isPrivate
 ```
 
+### A running preview
+
+When clicking through the app says more than a screenshot — a flow, a form, a
+change across several pages — expose it with **`expose_preview`** (port + the
+command that starts it in the foreground) and put the URL in the pull request.
+The runner owns that process, so it keeps serving after your turn ends; don't
+start the server from Bash yourself, and make it listen on `0.0.0.0` on
+`$PORT`. `$PREVIEW_URL` is the public address if the app needs its own origin.
+Bring up `dev-env` first if it needs a database.
+
+It lives only while this container is awake. It does not keep the container
+up, and after a sleep the link shows an "asleep" page until you are asked to
+bring it back — which you do by calling `expose_preview` again (same port, same
+URL). Say that next to the link. A screenshot is still the record that
+survives; a preview is the thing to click while the session is live.
+
 ## Opening the pull request
 
 When the work is ready for review:
