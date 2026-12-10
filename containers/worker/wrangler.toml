@@ -102,3 +102,5 @@ bucket_name = "caddie-dev-env-cache"
 #   pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX   # e.g. -preview.example.com (leading dash)
 #   pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN    # e.g. yourteam.cloudflareaccess.com
 #   pnpm dlx wrangler secret put ACCESS_AUD            # the Access app's AUD tag
+# Optional: PREVIEW_KEEP_AWAKE_MINUTES, how long after the session's own last
+# activity preview traffic keeps a lane awake (default 60, 0 = never).

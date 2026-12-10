@@ -366,6 +366,50 @@ export interface PreviewEntry {
   active: boolean;
 }
 
+/**
+ * How long after the session's own last activity preview traffic may still keep
+ * a lane awake, by default. A reviewer clicking through a preview keeps it up;
+ * a tab left open after the session went quiet can't hold an instance (billing,
+ * and one of `max_instances` lanes) for longer than this.
+ */
+export const DEFAULT_PREVIEW_KEEP_AWAKE_MINUTES = 60;
+
+/**
+ * The keep-awake cap in milliseconds, from the Worker's optional
+ * `PREVIEW_KEEP_AWAKE_MINUTES`. Unset or unparseable is the default; `0` turns
+ * keep-awake off (preview traffic never renews the timeout).
+ */
+export function previewKeepAwakeMs(setting: string | undefined): number {
+  const raw = setting?.trim();
+  if (raw === undefined || raw === "" || !/^\d+$/.test(raw)) return DEFAULT_PREVIEW_KEEP_AWAKE_MINUTES * 60_000;
+  return Number(raw) * 60_000;
+}
+
+/**
+ * Whether this preview request should count as activity toward the lane's
+ * `sleepAfter`. Only when all hold:
+ *
+ * - the container is running and the preview active — it renews a timeout,
+ *   it never starts anything (that rule is `previewFetch`'s and stays);
+ * - it is a plain HTTP request, not a WebSocket upgrade: a dev server's HMR
+ *   socket reconnects on its own with nobody looking, so it isn't a person;
+ * - the session itself was active within `keepAwakeMs`. Unknown counts as
+ *   not recent: a lane with no recorded activity has nobody to vouch for it.
+ */
+export function previewKeepsAwake(o: {
+  running: boolean;
+  entry: PreviewEntry | null | undefined;
+  request: Request;
+  lastSessionActivity: number | undefined;
+  now: number;
+  keepAwakeMs: number;
+}): boolean {
+  if (!o.running || !o.entry?.active) return false;
+  if ((o.request.headers.get("upgrade") ?? "").toLowerCase() === "websocket") return false;
+  if (o.keepAwakeMs <= 0 || o.lastSessionActivity === undefined) return false;
+  return o.now - o.lastSessionActivity < o.keepAwakeMs;
+}
+
 /** The two things `previewFetch` needs from `ctx.container`. Nothing that starts one. */
 export interface RunningContainer {
   readonly running: boolean;
@@ -379,11 +423,11 @@ export interface RunningContainer {
  *
  * Deliberately one level below the library's `switchPort` + `containerFetch`,
  * which is the same `getTcpPort(port).fetch()` behind a start-if-stopped and a
- * `renewActivityTimeout()`. Both are the opposite of what a preview wants: the
- * first is the cold start this must never cause, and the second would let an
- * open tab — a dev server's HMR socket pings forever — keep a finished session's
- * container awake indefinitely. Preview traffic therefore does not count toward
- * `sleepAfter`; the session's own turns do, exactly as before.
+ * `renewActivityTimeout()`. The first is the cold start this must never cause.
+ * The second, unconditionally, would let an open tab — a dev server's HMR socket
+ * pings forever — keep a finished session's container awake indefinitely, so
+ * whether a preview request renews the timeout is decided by the caller, with
+ * `previewKeepsAwake`, and only within a cap.
  *
  * A WebSocket upgrade (a dev server's HMR) is passed through as-is: the
  * container's 101 response, socket and all, is what this returns.

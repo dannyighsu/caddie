@@ -16,6 +16,8 @@ import {
   previewFetch,
   previewHostSuffix,
   previewIdFromHost,
+  previewKeepAwakeMs,
+  previewKeepsAwake,
   previewUrl,
   validPreviewPort,
   verifyAccessJwt,
@@ -367,5 +369,55 @@ describe("inside the lane: no cold starts", () => {
     const res = await previewFetch(c.double, { port: 3000, active: true }, marked());
     expect(res.status).toBe(502);
     expect(c.start).not.toHaveBeenCalled();
+  });
+});
+
+describe("preview traffic and the lane's sleep timer", () => {
+  const MIN = 60_000;
+  const base = {
+    running: true,
+    entry: { port: 3000, active: true },
+    request: new Request("https://x/"),
+    lastSessionActivity: NOW - 10 * MIN,
+    now: NOW,
+    keepAwakeMs: 60 * MIN,
+  };
+
+  it("keeps a running lane awake within the cap after the session's own activity", () => {
+    expect(previewKeepsAwake(base)).toBe(true);
+    expect(previewKeepsAwake({ ...base, lastSessionActivity: NOW - 59 * MIN })).toBe(true);
+  });
+
+  it("stops at the cap", () => {
+    expect(previewKeepsAwake({ ...base, lastSessionActivity: NOW - 60 * MIN })).toBe(false);
+    expect(previewKeepsAwake({ ...base, lastSessionActivity: NOW - 6 * 60 * MIN })).toBe(false);
+  });
+
+  it("never counts for a lane with no recorded session activity", () => {
+    expect(previewKeepsAwake({ ...base, lastSessionActivity: undefined })).toBe(false);
+  });
+
+  it("never counts when the lane isn't running or the preview isn't active", () => {
+    expect(previewKeepsAwake({ ...base, running: false })).toBe(false);
+    expect(previewKeepsAwake({ ...base, entry: { port: 3000, active: false } })).toBe(false);
+    expect(previewKeepsAwake({ ...base, entry: undefined })).toBe(false);
+  });
+
+  it("doesn't count a WebSocket upgrade, which a dev server's HMR makes with nobody looking", () => {
+    const upgrade = new Request("https://x/", { headers: { Upgrade: "WebSocket", Connection: "Upgrade" } });
+    expect(previewKeepsAwake({ ...base, request: upgrade })).toBe(false);
+  });
+
+  it("is off when the cap is 0", () => {
+    expect(previewKeepsAwake({ ...base, keepAwakeMs: 0 })).toBe(false);
+  });
+
+  it("reads the cap from PREVIEW_KEEP_AWAKE_MINUTES, defaulting to 60", () => {
+    expect(previewKeepAwakeMs(undefined)).toBe(60 * MIN);
+    expect(previewKeepAwakeMs("")).toBe(60 * MIN);
+    expect(previewKeepAwakeMs("nonsense")).toBe(60 * MIN);
+    expect(previewKeepAwakeMs("-5")).toBe(60 * MIN);
+    expect(previewKeepAwakeMs(" 5 ")).toBe(5 * MIN);
+    expect(previewKeepAwakeMs("0")).toBe(0);
   });
 });

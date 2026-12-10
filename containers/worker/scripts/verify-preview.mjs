@@ -15,6 +15,8 @@
  *                            (previews are then <id>-preview-test.example.com)
  *   ACCESS_CLIENT_ID         an Access service token allowed by the preview
  *   ACCESS_CLIENT_SECRET     application's policy (a Service Auth rule)
+ *   PREVIEW_KEEP_AWAKE_MINUTES  what the Worker has; needed for steps 6–7. Set it
+ *                            low on staging (5): the wait is about cap + 20 min
  *
  * What it proves, in order:
  *   1. Access is in front of the preview hostname (or, if it isn't, that the
@@ -29,8 +31,10 @@
  *      process), with the Access credentials stripped and no runner secrets in
  *      the app's environment.
  *   5. A WebSocket upgrade passes through (HMR).
- *   6. Preview traffic does not keep the container awake: hitting the URL once
- *      a minute, the lane still sleeps on `sleepAfter`, and the URL then shows
+ *   6. Preview traffic keeps the container awake, but only for
+ *      PREVIEW_KEEP_AWAKE_MINUTES after the session's own last activity:
+ *      hitting the URL once a minute, the lane is still up past the normal
+ *      `sleepAfter`, and sleeps once the cap has run out. The URL then shows
  *      the asleep page.
  *   7. Requests to a sleeping lane's preview do not start it.
  *
@@ -48,7 +52,9 @@ const SKIP_SLEEP = args.includes("--skip-sleep");
 const ACCESS_ONLY = args.includes("--access-only");
 const laneArg = args.indexOf("--lane");
 const LANE = laneArg >= 0 ? args[laneArg + 1] : `preview-e2e-${Date.now().toString(36)}`;
-const SLEEP_WAIT_MS = 25 * 60_000;
+const MIN = 60_000;
+/** The Worker's `sleepAfter` (CaddieRunner in src/index.ts). */
+const SLEEP_AFTER_MIN = 15;
 const RUN_TIMEOUT_MS = 20 * 60_000;
 
 const env = (name) => {
@@ -69,6 +75,13 @@ if (!/^-[a-z0-9-]*[a-z0-9]\.[a-z0-9.-]+\.[a-z0-9-]+$/.test(SUFFIX)) {
 }
 // The zone: a made-up host on it that isn't a preview name must not reach the preview path.
 const ZONE = SUFFIX.slice(SUFFIX.indexOf(".") + 1);
+const KEEP_AWAKE_MIN = ACCESS_ONLY || SKIP_SLEEP ? 0 : Number(env("PREVIEW_KEEP_AWAKE_MINUTES"));
+if (!Number.isInteger(KEEP_AWAKE_MIN) || KEEP_AWAKE_MIN < 0) {
+  console.error("PREVIEW_KEEP_AWAKE_MINUTES should be a whole number of minutes, as set on the Worker");
+  process.exit(2);
+}
+if (KEEP_AWAKE_MIN > 15) console.log(`note: PREVIEW_KEEP_AWAKE_MINUTES=${KEEP_AWAKE_MIN} makes steps 6–7 take ~${KEEP_AWAKE_MIN + 20} min; staging normally sets 5`);
+let sessionLastSeen;
 const ACCESS = { "CF-Access-Client-Id": env("ACCESS_CLIENT_ID"), "CF-Access-Client-Secret": env("ACCESS_CLIENT_SECRET") };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -180,7 +193,10 @@ let url;
     while (Date.now() < deadline) {
       const res = await executor(`/run/${runId}`);
       status = res.ok ? await res.json() : null;
-      if (status?.status === "done") break;
+      if (status?.status === "done") {
+        sessionLastSeen = Date.now();
+        break;
+      }
       await sleep(5000);
     }
     const text = status?.result?.rawText ?? "";
@@ -195,6 +211,7 @@ let url;
 }
 
 if (url) {
+  sessionLastSeen ??= Date.now();
   const host = new URL(url).host;
 
   // 4 ───────────────────────────────────────────────────────────────────────
@@ -258,23 +275,44 @@ if (url) {
   if (SKIP_SLEEP) {
     console.log("\n--skip-sleep: not waiting for the lane to sleep (steps 6–7).");
   } else {
-    step("6. Hitting the preview once a minute does not keep the lane awake (up to 25 min)");
-    const deadline = Date.now() + SLEEP_WAIT_MS;
-    const started = Date.now();
+    // The session's own last request to the lane was the run's final poll;
+    // /lane/state is RPC and counts for nothing. Preview traffic may renew the
+    // timer until KEEP_AWAKE_MIN after that, so the lane sleeps about
+    // SLEEP_AFTER_MIN after the cap runs out. With a cap of at least 3 minutes
+    // it must still be up a couple of minutes past a plain sleepAfter, which is
+    // what proves preview traffic renewed it.
+    const awakeCheck = KEEP_AWAKE_MIN >= 3 ? sessionLastSeen + (SLEEP_AFTER_MIN + 2) * MIN : null;
+    const deadline = sessionLastSeen + (KEEP_AWAKE_MIN + SLEEP_AFTER_MIN + 5) * MIN;
+    step(
+      KEEP_AWAKE_MIN
+        ? `6. Preview traffic keeps the lane awake for ${KEEP_AWAKE_MIN} min after the session, then lets it sleep (up to ${Math.round((deadline - Date.now()) / MIN)} min)`
+        : "6. With keep-awake off, preview traffic does not keep the lane awake (up to 25 min)"
+    );
+    const minutes = () => ((Date.now() - sessionLastSeen) / MIN).toFixed(0);
     let asleep = false;
+    let awakeChecked = false;
     while (Date.now() < deadline) {
-      await sleep(60_000);
+      await sleep(MIN);
       const res = await fetch(url, { headers: ACCESS, redirect: "manual" });
       const text = await res.text();
-      const minutes = ((Date.now() - started) / 60_000).toFixed(0);
       if (res.status === 503 && /asleep/i.test(text)) {
         asleep = true;
-        pass(`asleep page after ~${minutes} min of preview traffic`);
+        if (awakeCheck && !awakeChecked) {
+          fail(`asleep ~${minutes()} min after the session, before ${SLEEP_AFTER_MIN + 2} min — preview traffic didn't keep it awake`);
+        } else {
+          pass(`asleep page ~${minutes()} min after the session's last activity`);
+        }
         break;
       }
-      console.log(`  …${minutes} min: ${res.status}`);
+      if (awakeCheck && !awakeChecked && Date.now() >= awakeCheck) {
+        awakeChecked = true;
+        res.status === 200
+          ? pass(`still serving ~${minutes()} min after the session, past the ${SLEEP_AFTER_MIN} min sleepAfter: preview traffic renewed it`)
+          : fail(`~${minutes()} min after the session the preview answered ${res.status}`);
+      }
+      console.log(`  …${minutes()} min: ${res.status}`);
     }
-    if (!asleep) fail("the lane was still serving after 25 minutes of preview traffic — preview traffic is keeping it awake");
+    if (!asleep) fail(`the lane was still serving ${minutes()} min after the session — past the cap, preview traffic is still keeping it awake`);
 
     if (asleep) {
       step("7. Requests to the sleeping lane's preview don't start it");

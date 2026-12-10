@@ -203,7 +203,7 @@ PR), what you verified, and anything you hit that they should decide. Put it in
 plain prose, not a status table.
 
 In a code channel that message is the Slack post people read, often instead of
-the pull request, so two things in it are not optional:
+the pull request, so these things in it are not optional:
 
 - **Link the pull request, as its full URL** (`https://github.com/<owner>/<repo>/pull/<n>`),
   on every turn that opened or updated one — not "the PR", not `#102`, which
@@ -214,6 +214,11 @@ the pull request, so two things in it are not optional:
   it close when this merges (yes or no), what is left, what should become its
   own ticket, and what a human still has to do. Two or three sentences, kept in
   step with the section. Having it only in the PR description is not enough.
+- **When the change is something a person would see or use in a browser, the
+  preview URL**, in full, linking to the page you changed, with how long it
+  lasts. Expose one by default for such a change (`cloud-coding-session`,
+  § Showing a UI change). If you couldn't, say why instead. Having it only in
+  the PR description is not enough here either: the reply is where they click.
 
 ### Mid-turn: `post_update`, rarely
 

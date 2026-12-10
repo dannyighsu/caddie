@@ -18,10 +18,11 @@
  *   3. Waits until something accepts connections on the port, and answers with
  *      the URL — so a URL handed back is one that serves.
  *
- * **Lifecycle.** A preview dies with its container on the normal `sleepAfter`
- * timeout, and nothing here keeps a container awake: preview traffic does not
- * renew the timeout (the Worker proxies it below the library's activity
- * tracking), and the runner holds no extra work open for it. The URL survives
+ * **Lifecycle.** A preview dies with its container on the `sleepAfter`
+ * timeout. Nothing here keeps a container awake: the Worker lets preview
+ * traffic renew the timeout only within `PREVIEW_KEEP_AWAKE_MINUTES` of the
+ * session's own last activity (containers/worker/src/preview.ts,
+ * `previewKeepsAwake`), and the runner holds no extra work open for it. The URL survives
  * the sleep — one id per lane and port — and answers "asleep" until the session
  * is woken and exposes the preview again.
  *
