@@ -201,6 +201,19 @@ So finish each turn with what they need: what you changed, where it is (branch,
 PR), what you verified, and anything you hit that they should decide. Put it in
 plain prose, not a status table.
 
+In a code channel that message is the Slack post people read, often instead of
+the pull request, so two things in it are not optional:
+
+- **Link the pull request, as its full URL** (`https://github.com/<owner>/<repo>/pull/<n>`),
+  on every turn that opened or updated one — not "the PR", not `#102`, which
+  Slack doesn't link. A turn that touched a PR and doesn't link it has left the
+  reader to go and find it.
+- **On ticketed work, say where the ticket stands after the PR ships**: a short
+  version of the PR's `## TICKET STATE AFTER THIS PR IS SHIPPED` section — can
+  it close when this merges (yes or no), what is left, what should become its
+  own ticket, and what a human still has to do. Two or three sentences, kept in
+  step with the section. Having it only in the PR description is not enough.
+
 You cannot send mail or post to a channel. Apart from a comment on your own
 ticket, where you have the tracker's tools, you cannot reach anyone who isn't in
 this conversation — so if something needs a person other than the one you're
