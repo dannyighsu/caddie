@@ -12,6 +12,22 @@ compatibility_date = "2026-11-01"
 # below would cut every cloud run off at the next deploy.
 workers_dev = true
 
+# The route that sends preview hostnames to this Worker. A route, not a custom
+# domain: custom domains can't be wildcards. Previews are first-level names
+# (one label, `<id>-preview`) so the zone's Universal SSL certificate covers
+# them, and the fixed `-preview` label suffix keeps the route — and the Access
+# application — off every other host on the zone. It needs a proxied
+# `*.<zone>` wildcard DNS record and the Access application on
+# `*-preview.<zone>` — containers/README.md, "Preview URLs", has the one-time
+# dashboard steps.
+#
+# It must stay above the first [table] header: TOML attaches a key to the last
+# table opened, so a `routes` written further down becomes a field of that table
+# and wrangler deploys with no route at all (it only warns).
+routes = [
+  { pattern = "*-preview.withmatilda.com/*", zone_name = "withmatilda.com" },
+]
+
 [[durable_objects.bindings]]
 name = "CADDIE_RUNNER"
 class_name = "CaddieRunner"
@@ -86,15 +102,3 @@ bucket_name = "caddie-dev-env-cache"
 #   pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX   # e.g. -preview.example.com (leading dash)
 #   pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN    # e.g. yourteam.cloudflareaccess.com
 #   pnpm dlx wrangler secret put ACCESS_AUD            # the Access app's AUD tag
-#
-# The route that sends preview hostnames to this Worker. A route, not a custom
-# domain: custom domains can't be wildcards. Previews are first-level names
-# (one label, `<id>-preview`) so the zone's Universal SSL certificate covers
-# them, and the fixed `-preview` label suffix keeps the route — and the Access
-# application — off every other host on the zone. It needs a proxied
-# `*.<zone>` wildcard DNS record and the Access application on
-# `*-preview.<zone>` — containers/README.md, "Preview URLs", has the one-time
-# dashboard steps. Uncomment with your zone:
-routes = [
-  { pattern = "*-preview.withmatilda.com/*", zone_name = "withmatilda.com" },
-]
