@@ -55,6 +55,14 @@ export type CapabilityRequirement =
    */
   | "host-browser"
   /**
+   * A display to drive a *headed* browser on. A container has headless
+   * chromium and nothing to show a window on, which is one of the two reasons
+   * a coding session asks the orchestrator for a check (./orchestrator-check.ts).
+   * Declared by `browser-clean`, the clean-profile headed browser such a check
+   * uses, so no profile can mount it on `ephemeral` and fail at first use.
+   */
+  | "headed-display"
+  /**
    * The Caddie control API — the endpoint every egress tool posts to (`reply`,
    * `email_team`, notifications, `purge_content`, `introspect`). It is
    * unauthenticated and bound to loopback plus the tailnet, so it is reachable
@@ -108,6 +116,7 @@ export const REQUIREMENT_DESCRIPTIONS: Record<CapabilityRequirement, string> = {
   "persistent-profile": "a browser profile directory that survives between runs",
   "stable-egress-ip": "a stable outbound IP address",
   "host-browser": "the host machine's own Chrome",
+  "headed-display": "a display to run a headed browser on",
   "control-api": "the Caddie control API, which is reachable from the orchestrator only",
   "brokered-control": "a route to the Caddie control API, direct or brokered",
   "brokered-mcp": "a route to the orchestrator's own MCP servers, forwarded over the run's poll",
