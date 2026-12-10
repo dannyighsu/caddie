@@ -67,6 +67,7 @@ import { getTeamRoster } from "@/lib/team";
 import { openSlackSession, closeSlackSession, listSlackSessions } from "@/lib/sessions";
 import { acceptOrchestratorCheck } from "@/lib/orchestrator-checks";
 import { messageSlackSession } from "@/lib/session-message";
+import { postSessionUpdate, realSessionUpdateDeps } from "@/lib/session-updates";
 
 interface ControlRequest {
   action:
@@ -81,6 +82,7 @@ interface ControlRequest {
     | "list_slack_channels"
     | "open_session"
     | "close_session"
+    | "post_update"
     | "list_sessions"
     | "message_session"
     | "purge"
@@ -345,6 +347,8 @@ async function executeAction(req: ControlRequest, portalOwner: UserId): Promise<
       return executeOpenSession(req, portalOwner);
     case "close_session":
       return executeCloseSession(req);
+    case "post_update":
+      return executePostUpdate(req);
     case "list_sessions":
       return executeListSessions(req);
     case "message_session":
@@ -718,6 +722,24 @@ async function executeCloseSession(req: ControlRequest): Promise<Record<string, 
     ...(req.summary && { summary: req.summary }),
     ...(req.deferArchive && { deferArchive: true }),
   });
+  return result as unknown as Record<string, unknown>;
+}
+
+/**
+ * A coding session's mid-turn update into its own Slack Code channel
+ * (`post_update`). `slackChannel` is the harness's, never the agent's: the
+ * control broker substitutes the run's own session channel on a cloud run, and
+ * a local run's launcher puts the same record into the tool's environment.
+ * lib/session-updates.ts refuses anything that isn't a code-channel session
+ * with a turn running, caps updates per turn, posts top-level as a self-post
+ * (so it never comes back as a turn), and records it in the conversation.
+ */
+async function executePostUpdate(req: ControlRequest): Promise<Record<string, unknown>> {
+  if (!(await isSlackConfigured())) return { success: false, error: "Slack is not configured (Settings → Slack)" };
+  const result = await postSessionUpdate(
+    { channel: req.slackChannel, message: req.message },
+    realSessionUpdateDeps
+  );
   return result as unknown as Record<string, unknown>;
 }
 

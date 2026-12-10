@@ -1057,6 +1057,7 @@ the loopback listener in `containers/runner/server.mjs`, and the poll loop in
 | `react` | yes | marks that same conversation's newest message; strictly less than `reply`, same injected target |
 | `email_team` | yes | reaches the team roster, which the portal resolves |
 | `close_session` | yes | closes the coding session the run **is** — *which* session is supplied by the orchestrator from the run's own record, so a run can end itself and nobody else (MAT-182) |
+| `post_update` | yes | posts a short mid-turn update top-level in the Slack Code channel of the session the run **is**; the channel is supplied from the run's own record, exactly as for `close_session`, and the portal refuses a channel with no turn running. The turn's final text is still its answer (docs/SLACK-CODE.md § Mid-turn updates) |
 | `request_orchestrator_check` | yes | asks for one of a closed set of checks a container can't run (`headed-browser`, `deploy-verify`); the result is delivered to the session the run **is**, supplied from the run's own record. Validated against `harness/orchestrator-checks.json` here *and* at the control API; see § Orchestrator checks |
 | `purge` | no | content deletion |
 | `run`, `schedule`, `trigger` | no | arbitrary agent execution |
@@ -1068,7 +1069,7 @@ agent cannot name what they act on — the conversation, the roster, the session
 repository nobody has read.
 
 Capabilities say which side they are on in their own declaration:
-`reply.json`, `email-team.json`, `close-session.json` and
+`reply.json`, `email-team.json`, `close-session.json`, `session-update.json` and
 `orchestrator-check.json` require `brokered-control` and are therefore placeable on `ephemeral`; `egress`,
 `email`, `purge` and `introspect` keep requiring `control-api` and stay refused
 there. Moving a capability across means widening the allowlist to match, and
@@ -1097,6 +1098,10 @@ derived on this machine from the run's own conversation.
    hostile repository cannot be talked into answering someone new. The session
    a run may close is withheld the same way: `AgentInput.sessionChannel` is
    stripped before the run is dispatched and lives only in the broker's scope.
+   The container is told only that it *is* a session
+   (`CADDIE_SESSION_CHANNEL=brokered`), which is what `post_update` needs to
+   list itself; a local run gets the real channel in that variable from the
+   launcher.
 
 ### Costs, honestly
 

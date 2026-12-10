@@ -112,6 +112,7 @@ describe("authorization, which is the whole security model", () => {
       "react",
       "email_team",
       "close_session",
+      "post_update",
       "request_orchestrator_check",
     ]);
     for (const action of BROKERED_ACTIONS) expect(isBrokeredAction(action)).toBe(true);
@@ -198,6 +199,36 @@ describe("authorization, which is the whole security model", () => {
     if (!("refused" in authorized)) return;
     expect(authorized.refused.status).toBe(409);
     expect((authorized.refused.body as { error: string }).error).toContain("nothing for it to close");
+  });
+
+  it("posts a post_update into the session's own channel, discarding the container's", () => {
+    // The update lands in the channel the run's session is, from the run's own
+    // record, and nowhere else — not a channel the container names, and not
+    // the reply target's.
+    const authorized = authorizeControlCall(
+      call("post_update", {
+        message: "Blocked: the repo needs a token I don't have.",
+        slackChannel: "C-SOMEONE-ELSES",
+        channel: "C-SOMEONE-ELSES",
+        replyTarget: { channel: "slack", slack: { channel: "C-SOMEONE-ELSES" } },
+      }),
+      { ...scope, sessionChannel: "C-MINE" }
+    );
+    expect("request" in authorized).toBe(true);
+    if (!("request" in authorized)) return;
+    expect(authorized.request).toEqual({
+      action: "post_update",
+      message: "Blocked: the repo needs a token I don't have.",
+      slackChannel: "C-MINE",
+    });
+  });
+
+  it("refuses post_update when the run is not a session with a channel", () => {
+    const authorized = authorizeControlCall(call("post_update", { message: "hi" }), scope);
+    expect("refused" in authorized).toBe(true);
+    if (!("refused" in authorized)) return;
+    expect(authorized.refused.status).toBe(409);
+    expect((authorized.refused.body as { error: string }).error).toContain("final message");
   });
 
   it("refuses a reply when the run has no conversation", () => {

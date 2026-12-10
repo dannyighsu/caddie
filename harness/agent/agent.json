@@ -1,11 +1,11 @@
 {
-  "capabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+  "capabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "session-update", "introspect", "local-rag", "purge", "artifacts", "linear"],
   "profiles": {
     "extended": {
       "maxTurns": 300
     },
     "cloud": {
-      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear", "session-update"],
       "addCapabilities": ["web-search"],
       "skills": [],
       "enableChrome": false,
@@ -21,7 +21,7 @@
       "executor": "ephemeral"
     },
     "cloud-preview": {
-      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear", "session-update"],
       "addCapabilities": ["preview"],
       "skills": [],
       "enableChrome": false,
@@ -39,14 +39,14 @@
       "executor": "ephemeral"
     },
     "orchestrator-check": {
-      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear", "session-update"],
       "addCapabilities": ["browser-clean"],
       "enableChrome": false,
       "grant": "user",
       "executor": "persistent"
     },
     "orchestrator-check-logged-in": {
-      "removeCapabilities": ["notion", "egress", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "removeCapabilities": ["notion", "egress", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear", "session-update"],
       "enableChrome": false,
       "grant": "user",
       "executor": "persistent"

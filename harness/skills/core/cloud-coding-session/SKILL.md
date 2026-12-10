@@ -411,10 +411,13 @@ open and close it when that is done. If you are unsure, don't close:
 ## What this container cannot do
 
 - No mail, no calendar, no channel posts, no `reply` tool. Your final message is
-  the reply. There are two exceptions, both about your own work and nobody
+  the reply. There are three exceptions, all about your own work and nobody
   else's: the tracker, when the profile proxies it — read and comment on your
-  own ticket and move its status — and `close_session`, which closes this
-  session (above). Neither can reach another ticket or another session.
+  own ticket and move its status — `close_session`, which closes this session
+  (above), and `post_update`, a rare mid-turn line in this session's own
+  channel (blocked, something unexpected, a decision taken, the PR opened —
+  never a progress log; `CODING.md` § Mid-turn). None can reach another ticket,
+  session or channel.
 - Headless chromium only — no persistent profile, no logged-in browser
   sessions. Enough to screenshot a UI change (see above); not enough to drive
   a site you have to be signed into.

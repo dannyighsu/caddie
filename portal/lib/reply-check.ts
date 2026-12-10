@@ -31,8 +31,11 @@ export const REPLY_NUDGE_PROMPT =
  * one (the control API records it at send time), so a count that didn't grow
  * over a run means nothing was delivered.
  */
-export function countAssistantTurns(messages: ReadonlyArray<{ role: string }>): number {
-  return messages.filter((m) => m.role === "assistant").length;
+export function countAssistantTurns(
+  messages: ReadonlyArray<{ role: string; update?: true }>
+): number {
+  // A mid-turn `post_update` is not an answer, so it can't stand in for one.
+  return messages.filter((m) => m.role === "assistant" && !m.update).length;
 }
 
 /**

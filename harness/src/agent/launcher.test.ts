@@ -1173,6 +1173,28 @@ describe("createLauncher", () => {
     expect(guestCall.prompt).not.toContain("WEATHER_API_TOKEN");
   });
 
+  it("injects the session's channel for post_update from the run's record, over anything the caller passed", async () => {
+    const runtime = mockRuntime();
+    const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });
+    await launcher.launch({
+      identity: ID,
+      prompt: "go",
+      sessionChannel: "C-MINE",
+      additionalEnv: { CADDIE_SESSION_CHANNEL: "C-SOMEONE-ELSES" },
+    });
+    const call = (runtime.execute as any).mock.calls[0][0];
+    expect(call.additionalEnv.CADDIE_SESSION_CHANNEL).toBe("C-MINE");
+
+    const plainRt = mockRuntime();
+    await createLauncher(plainRt, { agentDir: "/agent", capabilitiesDir: "/caps" }).launch({
+      identity: ID,
+      prompt: "go",
+    });
+    expect((plainRt.execute as any).mock.calls[0][0].additionalEnv).not.toHaveProperty(
+      "CADDIE_SESSION_CHANNEL"
+    );
+  });
+
   it("omits the team directory when the roster is empty", async () => {
     const runtime = mockRuntime();
     const launcher = createLauncher(runtime, { agentDir: "/agent", capabilitiesDir: "/caps" });

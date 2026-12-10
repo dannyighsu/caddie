@@ -63,7 +63,7 @@ import {
 /**
  * The control actions a cloud run may ask the orchestrator to perform.
  *
- * Deliberately the four that cannot name their own destination:
+ * Deliberately the ones that cannot name their own destination:
  *
  * - `reply` answers the conversation the run is handling, and the destination
  *   is supplied here, not by the caller.
@@ -76,6 +76,11 @@ import {
  *   `close_session` takes a channel; this one cannot, which is what makes it
  *   grantable to a container — a run can end itself and no one else. See
  *   MAT-182 and `scope.sessionChannel`.
+ * - `post_update` posts a short mid-turn update top-level in the Slack Code
+ *   channel the run's session *is*, and nowhere else: as with `close_session`,
+ *   the channel is supplied here from the run's own record and anything the
+ *   container sends for it is dropped. The turn's answer is still its final
+ *   text, relayed as before; an update never replaces it.
  * - `request_orchestrator_check` asks the orchestrator to run one of a closed
  *   set of checks a container can't (a headed browser, a deploy to verify) and
  *   deliver the result as a later turn of the session the run *is*. Like
@@ -99,6 +104,7 @@ export const BROKERED_ACTIONS = [
   "react",
   "email_team",
   "close_session",
+  "post_update",
   "request_orchestrator_check",
 ] as const;
 
@@ -118,7 +124,7 @@ export function isBrokeredAction(action: string): action is BrokeredAction {
  * legitimate `reply`.
  *
  * `replyTarget` is absent from `reply` and `react` on purpose, and
- * `slackChannel` from `close_session` for the same reason — see
+ * `slackChannel` from `close_session` and `post_update` for the same reason — see
  * `authorizeControlCall`. A `close_session` that could carry a channel would
  * be a container archiving any channel it can name.
  */
@@ -127,6 +133,7 @@ const ALLOWED_FIELDS: Record<BrokeredAction, readonly string[]> = {
   react: ["emoji"],
   email_team: ["to", "subject", "message", "html", "threadContext"],
   close_session: ["summary"],
+  post_update: ["message"],
   request_orchestrator_check: CHECK_REQUEST_FIELDS,
 };
 
@@ -358,6 +365,22 @@ export function authorizeControlCall(
     // archiving on the spot would send it into a closed channel and lose it.
     // See portal/lib/session-close.ts.
     request.deferArchive = true;
+  }
+
+  if (call.action === "post_update") {
+    if (!scope.sessionChannel) {
+      return {
+        refused: refusal(
+          call.callId,
+          409,
+          "This run is not a coding session with a Slack Code channel, so there is " +
+            "nowhere to post an update. Put it in your final message instead."
+        ),
+      };
+    }
+    // The session's own channel, and only it. A channel in the payload was
+    // already dropped by `ALLOWED_FIELDS`; this is what decides.
+    request.slackChannel = scope.sessionChannel;
   }
 
   if (call.action === "request_orchestrator_check") {

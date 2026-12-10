@@ -283,6 +283,18 @@ export const CONTROL_POLL_HOLD_MS = 25_000;
 export const BROKERED_REPLY_TARGET = { brokered: true };
 
 /**
+ * What a brokered code-channel session is told its channel is, in
+ * `CADDIE_SESSION_CHANNEL`.
+ *
+ * The same move as `BROKERED_REPLY_TARGET`: the `post_update` tool lists itself
+ * only for a run that is a code-channel session, so a container has to be told
+ * that it is one — but not which channel, which stays on the orchestrator
+ * (`BrokerScope.sessionChannel`). The tool sends no channel when it sees this,
+ * and the broker would drop one if it did.
+ */
+export const BROKERED_SESSION_CHANNEL = "brokered";
+
+/**
  * The other half of the round trip is on the result, not here: `result.branch`
  * is the branch the run's work ended on, observed from the work tree by the
  * runner (./worktree.ts) rather than reported by the agent. The dispatcher

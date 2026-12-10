@@ -27,12 +27,20 @@ The container runs the **same launcher** as the orchestrator: same agent
 definition, skills, placement check and permission policy. Only the machine
 differs.
 
-The poll is also the **control channel**. A run's `reply` or `email_team` posts
+The poll is also the **control channel**. A run's `reply`, `email_team`,
+`close_session`, `post_update` or `request_orchestrator_check` posts
 to a loopback-only listener inside the container (`127.0.0.1:8081/control`, not
 the port the Worker fronts); the orchestrator's own poll collects the call,
 authorizes it against the run it holds, executes it against the local control
 API and posts the answer back. The control API itself stays unreachable from the
 container, which is the point — see docs/EXECUTORS.md § Brokered control.
+
+`post_update` is how a coding session speaks in its own Slack Code channel
+*during* a turn — rarely: blocked, something unexpected, a decision taken, a PR
+opened; at most five a turn. The container is told only that it is a session
+(`CADDIE_SESSION_CHANNEL=brokered`); the broker supplies the channel from the
+run's record, and the turn's final text is still relayed as its answer. See
+docs/SLACK-CODE.md § Mid-turn updates.
 
 ## Build and deploy
 

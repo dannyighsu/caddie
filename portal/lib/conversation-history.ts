@@ -36,7 +36,7 @@ const MIN_USEFUL_EXCERPT = 500;
 
 /** Who is speaking, as the prompt labels them. */
 export function senderLabel(m: Message): string {
-  if (m.role === "assistant") return "Assistant";
+  if (m.role === "assistant") return m.update ? "Assistant (mid-turn update)" : "Assistant";
   if (!m.sender) return "User";
   if (m.sender.kind === "guest") return "Guest";
   return m.sender.via === "orchestrator"

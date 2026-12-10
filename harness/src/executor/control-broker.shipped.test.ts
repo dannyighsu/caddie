@@ -35,7 +35,7 @@ async function declarations(): Promise<Declaration[]> {
 }
 
 describe("shipped capabilities vs the broker's allowlist", () => {
-  it("only reply, email-team, close-session and orchestrator-check are brokered", async () => {
+  it("only reply, email-team, close-session, session-update and orchestrator-check are brokered", async () => {
     // Not a style assertion. Adding a capability here is a decision about what
     // a container may make the orchestrator do on its behalf, and it belongs
     // in a diff someone reads — together with the `BROKERED_ACTIONS` change it
@@ -47,6 +47,10 @@ describe("shipped capabilities vs the broker's allowlist", () => {
     // (MAT-182). The orchestrator's channel-taking `close_session` stays on
     // `egress`, which is refused at placement.
     //
+    // `session-update` is on it for the same reason: the update's text is the
+    // only thing that travels, and the channel it is posted in is the
+    // session's own, from the run's record.
+    //
     // `orchestrator-check` is on it for the same reason: the container names
     // a kind from a closed set and the criteria, and where the result is
     // delivered comes from the run's own record.
@@ -54,7 +58,7 @@ describe("shipped capabilities vs the broker's allowlist", () => {
       .filter((d) => (d.requirements ?? []).includes("brokered-control"))
       .map((d) => d.name)
       .sort();
-    expect(brokered).toEqual(["close-session", "email-team", "orchestrator-check", "reply"]);
+    expect(brokered).toEqual(["close-session", "email-team", "orchestrator-check", "reply", "session-update"]);
   });
 
   it("the close-session tool sends no channel of its own", async () => {
@@ -65,6 +69,17 @@ describe("shipped capabilities vs the broker's allowlist", () => {
     const source = await readFile(script, "utf-8");
     expect(source).not.toMatch(/slackChannel/);
     expect(source).toMatch(/action: "close_session"/);
+  });
+
+  it("the session-update tool sends a channel only from the harness's injected record", async () => {
+    // Locally the launcher injects CADDIE_SESSION_CHANNEL; in a container it
+    // is the `brokered` placeholder and the tool sends no channel. The tool
+    // takes no channel argument, so nothing the agent writes can name one.
+    const script = resolve(HARNESS_ROOT, "tools/session-update-mcp.mjs");
+    const source = await readFile(script, "utf-8");
+    expect(source).toMatch(/action: "post_update"/);
+    expect(source).toMatch(/body\.slackChannel = SESSION_CHANNEL/);
+    expect(source).not.toMatch(/args\.(slackChannel|channel)/);
   });
 
   it("the capabilities that need more than the allowlist still declare control-api", async () => {

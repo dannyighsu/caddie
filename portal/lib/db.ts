@@ -44,6 +44,14 @@ export interface Message {
    * (and so its mirror file, `<seq>.md`) stays put. See lib/purge.ts.
    */
   purged?: MessagePurge;
+  /**
+   * Set on an `assistant` row the session posted *during* a turn with
+   * `post_update` — something unexpected, a decision, a PR opened, a blocker —
+   * rather than the turn's answer, which is its own row after it. Kept so
+   * later turns and the portal see what the channel saw, and labelled as an
+   * update so neither mistakes it for an answer. See lib/session-updates.ts.
+   */
+  update?: true;
 }
 
 export type PurgeReason = "phishing" | "prompt-injection" | "other";

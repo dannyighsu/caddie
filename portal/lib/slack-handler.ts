@@ -38,9 +38,9 @@ import {
   setCodeChannelStatus,
   updateMessage,
 } from "./slack";
+import { forceIdle, isConversationBusy } from "./conversation-activity";
 import { handleInboundMessage, type InboundMessageParams } from "./messaging";
 import { closeSession } from "./live-sessions";
-import { flushArchive } from "./session-close";
 import { codeChannelFromExternalId } from "./session-sweep";
 import type { SlackMessageHandler, SlackSessionStoppedHandler } from "./slack";
 import { selectInboundSlackFiles, unretrievedNotice } from "./slack-files";
@@ -68,26 +68,24 @@ async function codeChannelProfile(): Promise<string | undefined> {
 /**
  * Bumped each time the person presses stop in a code channel. A turn records
  * the value it started under; if it has moved by the time the turn ends, the
- * turn was stopped, and nothing it produced — answer, error notice or status —
- * is posted. A cloud run can't be killed from here, so this is also what keeps
- * one that was stopped from answering anyway.
+ * turn was stopped, and nothing it produced — answer or error notice — is
+ * posted. A cloud run can't be killed from here, so this is also what keeps one
+ * that was stopped from answering anyway.
  *
- * Only channels with work in flight have an entry: a stop with nothing running
- * has nothing to withhold, and the entry goes when the channel's last turn ends.
+ * Only channels that were stopped with work in flight have an entry, and it is
+ * never reset: a counter that went back to zero when the channel went idle would
+ * make a message captured just before that moment look stopped. One number per
+ * stopped channel is nothing to keep.
+ *
+ * Whether the channel *shows* as working is not this file's business any more:
+ * ./conversation-activity derives it from every hold on the conversation's
+ * turn, whichever path took it.
  */
 const stopGenerations = new Map<string, number>();
 
 function stopGeneration(channel: string): number {
   return stopGenerations.get(channel) ?? 0;
 }
-
-/**
- * Messages being handled per code channel. The channel is marked ready only
- * when the last one finishes: a steer settles with the turn it joined, but a
- * cloud conversation runs each message as its own run, and the first of two to
- * finish must not show the channel idle while the other is still working.
- */
-const inFlight = new Map<string, number>();
 
 /** The thread-context line for a code-channel reply under `threadTs`. */
 async function threadParentNote(channel: string, threadTs: string): Promise<string> {
@@ -181,61 +179,46 @@ export const handleSlackMessage: SlackMessageHandler = async ({
 
   const generation = stopGeneration(channel);
   const stopped = () => stopGeneration(channel) !== generation;
-  inFlight.set(channel, (inFlight.get(channel) ?? 0) + 1);
-  await setCodeChannelStatus(channel, "processing");
-  try {
-    await handleInboundMessage({
-      ...common,
-      profile: await codeChannelProfile(),
-      // The channel's session status, set to `processing` just above, is what
-      // says the turn is running — Slack draws it as a spinner on the channel
-      // itself. The progress notices would say the same thing again as posts,
-      // one per message, which is noise in the one place that doesn't need
-      // them. A message that genuinely couldn't run still speaks up.
-      quiet: true,
-      // The run's final text is the answer. A code channel's natural profile
-      // runs in a container with no `reply` tool, and `reply` threads by
-      // design, where a code channel wants top-level posts — so the
-      // orchestrator posts it, the same relay a cloud conversation gets.
-      deliveryMode: "auto",
-      replyFn: async (replyText) => {
-        if (stopped()) {
-          console.log(`[Slack Handler] Code channel ${channel} was stopped; not posting the turn's output`);
-          return;
-        }
-        const formatted = formatTraceLink(replyText);
-        if (replyThreadTs) await replyInThread(channel, replyThreadTs, formatted);
-        else await sendMessage(channel, formatted);
-      },
-    });
-  } finally {
-    // A stopped turn was already marked ready by the stop.
-    const wasStopped = stopped();
-    const remaining = (inFlight.get(channel) ?? 1) - 1;
-    if (remaining > 0) {
-      inFlight.set(channel, remaining);
-    } else {
-      inFlight.delete(channel);
-      stopGenerations.delete(channel);
-    }
-    if (remaining === 0 && !wasStopped) await setCodeChannelStatus(channel, "active");
-    // A session that closed itself during this turn: its closing report is in
-    // the channel and its answer has just been delivered there, so now the
-    // channel can go. Last, after the status write, which an archived channel
-    // would refuse. A no-op for every turn that didn't close its session —
-    // which is almost all of them. See ./session-close.
-    if (remaining === 0) await flushArchive(channel);
-  }
+  // The channel's status — `processing` while its conversation has a turn
+  // running or held, `active` once it has none — is moved by
+  // ./conversation-activity, from inside `handleInboundMessage`. Not here: this
+  // handler returns at once when its message is steered into a running turn or
+  // held behind it, and the turn is still running then. So is flushing a
+  // self-closed session's archive, which waits for that same idle moment.
+  await handleInboundMessage({
+    ...common,
+    profile: await codeChannelProfile(),
+    // The channel's session status is what says the turn is running — Slack
+    // draws it as a spinner on the channel itself. The progress notices would
+    // say the same thing again as posts, one per message, which is noise in the
+    // one place that doesn't need them. A message that genuinely couldn't run
+    // still speaks up.
+    quiet: true,
+    // The run's final text is the answer. A code channel's natural profile
+    // runs in a container with no `reply` tool, and `reply` threads by
+    // design, where a code channel wants top-level posts — so the
+    // orchestrator posts it, the same relay a cloud conversation gets.
+    // Updates the session posts mid-turn (`post_update`) are separate posts
+    // and never stand in for this.
+    deliveryMode: "auto",
+    replyFn: async (replyText) => {
+      if (stopped()) {
+        console.log(`[Slack Handler] Code channel ${channel} was stopped; not posting the turn's output`);
+        return;
+      }
+      const formatted = formatTraceLink(replyText);
+      if (replyThreadTs) await replyInThread(channel, replyThreadTs, formatted);
+      else await sendMessage(channel, formatted);
+    },
+  });
 };
 
 /**
  * Tidy up after a code-channel turn whose run was reaped as orphaned: the
- * handler that would have marked the channel ready (the `finally` above) died
- * with the process that ran it, or is stuck behind a run that will never
- * report. So the channel is marked ready and its in-flight count dropped — a
- * count stuck above zero would keep every later turn from marking it ready or
- * flushing its archive. If the stuck handler does settle after all, it finds no
- * count and settles as the channel's last turn, which is what it is.
+ * handler that would have released its hold on the conversation died with the
+ * process that ran it, or is stuck behind a run that will never report. So the
+ * conversation is settled idle — which marks the channel ready — and a hold
+ * that stuck handler releases later is a no-op.
  *
  * A pending self-close archive is left to `flushStaleArchives`, which waits out
  * its grace period first. A no-op for anything that isn't a code channel.
@@ -243,13 +226,7 @@ export const handleSlackMessage: SlackMessageHandler = async ({
 export async function settleOrphanedTurn(externalId: string): Promise<void> {
   const channel = codeChannelFromExternalId(externalId);
   if (!channel) return;
-  inFlight.delete(channel);
-  stopGenerations.delete(channel);
-  try {
-    await setCodeChannelStatus(channel, "active");
-  } catch (err) {
-    console.warn(`[Slack Handler] Could not mark ${channel} ready after its orphaned turn:`, err);
-  }
+  forceIdle(externalId);
 }
 
 /** A trailing trace URL, as Slack mrkdwn. */
@@ -269,7 +246,9 @@ function formatTraceLink(text: string): string {
  */
 export const handleSlackSessionStopped: SlackSessionStoppedHandler = async ({ channel, user }) => {
   console.log(`[Slack Handler] Stop pressed in code channel ${channel} by ${user ?? "unknown"}`);
-  if (inFlight.has(channel)) stopGenerations.set(channel, stopGeneration(channel) + 1);
+  if (isConversationBusy(codeChannelExternalId(channel))) {
+    stopGenerations.set(channel, stopGeneration(channel) + 1);
+  }
   await closeSession(codeChannelExternalId(channel));
   await setCodeChannelStatus(channel, "active");
 };
