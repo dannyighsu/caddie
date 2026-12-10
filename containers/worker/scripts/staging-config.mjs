@@ -65,6 +65,7 @@ const out = [];
 let skipping = false;
 let renamed = false;
 let containerNamed = false;
+let inRoutes = false;
 for (const line of lines) {
   if (skipping) {
     if (/^bucket_name\s*=/.test(line)) skipping = false;
@@ -84,7 +85,17 @@ for (const line of lines) {
     containerNamed = true;
     continue;
   }
-  if (/^# routes = \[/.test(line) || /^#   \{ pattern = /.test(line) || /^# \]$/.test(line)) continue;
+  // Production's route, commented or not, never reaches the staging config:
+  // carried over it is either a duplicate `routes` key (TOML refuses it) or,
+  // worse, a staging Worker claiming production's preview hostnames.
+  if (inRoutes) {
+    if (/^#?\s*\]\s*$/.test(line)) inRoutes = false;
+    continue;
+  }
+  if (/^#?\s*routes\s*=\s*\[/.test(line)) {
+    inRoutes = !/\]\s*$/.test(line);
+    continue;
+  }
   out.push(line);
   // A top-level key: it has to come before the first [table], or TOML files it
   // under that table. Right after compatibility_date is before all of them.
@@ -99,6 +110,16 @@ for (const line of lines) {
 }
 const text = `${out.join("\n").trimEnd()}\n`;
 
+const live = text.replace(/^#.*$/gm, "");
+const patterns = [...live.matchAll(/pattern\s*=\s*"([^"]*)"/g)].map((m) => m[1]);
+if (
+  (live.match(/^routes\s*=/gm) ?? []).length !== 1 ||
+  patterns.length !== 1 ||
+  patterns[0] !== `*${suffix}/*`
+) {
+  console.error(`refusing to write a staging config whose routes aren't exactly *${suffix}/*: ${patterns.join(", ") || "none"}`);
+  process.exit(1);
+}
 if (!renamed || !containerNamed || !text.includes(`pattern = "*${suffix}/*"`) || !/^workers_dev = true$/m.test(text) || /\[\[r2_buckets\]\]|caddie-dev-env-cache"/.test(text.replace(/^#.*$/gm, ""))) {
   console.error("wrangler.toml no longer has the shape this script expects; refusing to write a staging config");
   process.exit(1);
