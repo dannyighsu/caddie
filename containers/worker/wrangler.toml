@@ -95,6 +95,6 @@ bucket_name = "caddie-dev-env-cache"
 # `*.<zone>` wildcard DNS record and the Access application on
 # `*-preview.<zone>` — containers/README.md, "Preview URLs", has the one-time
 # dashboard steps. Uncomment with your zone:
-# routes = [
-#   { pattern = "*-preview.withmatilda.com/*", zone_name = "withmatilda.com" },
-# ]
+routes = [
+  { pattern = "*-preview.withmatilda.com/*", zone_name = "withmatilda.com" },
+]
