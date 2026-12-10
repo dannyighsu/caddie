@@ -41,6 +41,7 @@ import {
 import { handleInboundMessage, type InboundMessageParams } from "./messaging";
 import { closeSession } from "./live-sessions";
 import { flushArchive } from "./session-close";
+import { codeChannelFromExternalId } from "./session-sweep";
 import type { SlackMessageHandler, SlackSessionStoppedHandler } from "./slack";
 import { selectInboundSlackFiles, unretrievedNotice } from "./slack-files";
 import { collectThreadSlackFiles, downloadSlackFiles } from "./slack-attachments";
@@ -225,6 +226,30 @@ export const handleSlackMessage: SlackMessageHandler = async ({
     if (remaining === 0) await flushArchive(channel);
   }
 };
+
+/**
+ * Tidy up after a code-channel turn whose run was reaped as orphaned: the
+ * handler that would have marked the channel ready (the `finally` above) died
+ * with the process that ran it, or is stuck behind a run that will never
+ * report. So the channel is marked ready and its in-flight count dropped — a
+ * count stuck above zero would keep every later turn from marking it ready or
+ * flushing its archive. If the stuck handler does settle after all, it finds no
+ * count and settles as the channel's last turn, which is what it is.
+ *
+ * A pending self-close archive is left to `flushStaleArchives`, which waits out
+ * its grace period first. A no-op for anything that isn't a code channel.
+ */
+export async function settleOrphanedTurn(externalId: string): Promise<void> {
+  const channel = codeChannelFromExternalId(externalId);
+  if (!channel) return;
+  inFlight.delete(channel);
+  stopGenerations.delete(channel);
+  try {
+    await setCodeChannelStatus(channel, "active");
+  } catch (err) {
+    console.warn(`[Slack Handler] Could not mark ${channel} ready after its orphaned turn:`, err);
+  }
+}
 
 /** A trailing trace URL, as Slack mrkdwn. */
 function formatTraceLink(text: string): string {
