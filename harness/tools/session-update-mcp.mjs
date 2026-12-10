@@ -52,7 +52,9 @@ const POST_UPDATE_TOOL = {
     "You do not choose where it goes — it is always your session's channel, top-level, supplied by the harness. " +
     "Your final message is still the turn's answer and is delivered exactly as before; an update never replaces it, so don't repeat it there word for word and don't save the answer for an update. " +
     "USE IT RARELY — most turns should post none. It is for something the person would want to know before the turn ends: " +
-    "you are blocked on something only they can unblock; you found something unexpected that changes the task; you took a decision on their behalf they may want to reverse; you opened the pull request (give its URL). " +
+    "you are blocked on something only they can unblock; you found something unexpected that changes the task; you took a decision on their behalf they may want to reverse; you opened the pull request (give its URL); " +
+    "the implementation is written and pushed and you are about to wait on something slow — tests, the pull request's checks, a background subagent. " +
+    "Post that last one once, before you start waiting, saying what you changed, where it is and what you are waiting on; don't hold it until the checks pass. " +
     "It is NOT a progress log or running commentary: never 'starting X', 'now running the tests', 'still working', or a restatement of your plan. " +
     "At most 5 per turn; past that it is refused. One or two plain sentences, at most 2000 characters.",
   inputSchema: {

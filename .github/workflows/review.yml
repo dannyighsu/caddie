@@ -1,0 +1,252 @@
+name: Review
+
+# Claude reviews a pull request each time its head passes the pull request
+# checks: the first push, and every push after it. A dispatch reviews a pull
+# request's head on demand, passing or not.
+#
+# Which checks: `Harness: Test`, `Artifacts: Test` and `Executor Worker: Test`
+# are this repository's `pull_request` workflows, and each is path-filtered, so
+# a pull request runs only the ones whose paths it touches. The gate requires
+# every one of them that ran on the head to have passed, and treats one that
+# didn't run as not required. Whichever finishes last is the run that reviews.
+# A pull request that touches none of their paths runs none of them, so nothing
+# triggers this file for it; dispatch it by number to review one of those.
+#
+# **The review is a comment, never an approval or a request for changes**, so it
+# never blocks a merge.
+#
+# **Known contributors only.** This repository is public, so anyone can open a
+# pull request, and `workflow_run` runs with this repository's secrets. The gate
+# skips:
+#   1. a pull request from a fork, always — a dispatch cannot override this;
+#   2. a pull request whose author lacks write access (`admin`, `maintain` or
+#      `write`, from the collaborator permission API, or `author_association`
+#      OWNER, MEMBER or COLLABORATOR if that call fails). A dispatch by someone
+#      who has write access overrides this check, and only this one.
+#
+# `workflow_run` runs this file as it is on `main`, never the pull request's
+# copy, and nothing here executes the pull request's code: Claude only reads it,
+# with read-only tools and without loading project settings from the checkout.
+
+on:
+  workflow_run:
+    workflows: ["Harness: Test", "Artifacts: Test", "Executor Worker: Test"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Pull request number
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+  id-token: write
+
+concurrency:
+  group: review-${{ github.event.workflow_run.head_branch || inputs.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # The fork check is repeated in the gate against the pull request itself;
+    # this one stops a fork's run before any step starts.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Decide whether to review
+        id: gate
+        uses: actions/github-script@v7
+        timeout-minutes: 2
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const CHECKS = ['Harness: Test', 'Artifacts: Test', 'Executor Worker: Test'];
+            const WRITE = ['admin', 'maintain', 'write'];
+            const KNOWN_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+            const skip = (why) => {
+              core.notice(why);
+              core.setOutput('review', 'false');
+            };
+
+            // `permission` reports a maintainer as `write`; `role_name` names
+            // the role itself.
+            const hasWriteAccess = async (username) => {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username });
+              return WRITE.includes(data.permission) || WRITE.includes(data.role_name);
+            };
+
+            const dispatched = context.eventName === 'workflow_dispatch';
+            let pr;
+            if (dispatched) {
+              pr = (await github.rest.pulls.get({ owner, repo, pull_number: Number(context.payload.inputs.number) })).data;
+              if (pr.state !== 'open') return skip(`#${pr.number} is not open.`);
+            } else {
+              const sha = context.payload.workflow_run.head_sha;
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: sha });
+              pr = prs.find((p) => p.state === 'open' && p.head.sha === sha);
+              if (!pr) return skip(`${sha} is not the head of an open pull request.`);
+
+              // A check that didn't run on this head (its paths weren't
+              // touched) isn't required; one that ran must have passed.
+              const { data: runs } = await github.rest.actions.listWorkflowRunsForRepo({
+                owner, repo, head_sha: sha, event: 'pull_request', per_page: 100,
+              });
+              for (const name of CHECKS) {
+                const latest = runs.workflow_runs
+                  .filter((r) => r.name === name)
+                  .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+                if (!latest) continue;
+                if (latest.status !== 'completed' || latest.conclusion !== 'success') {
+                  return skip(`${name} has not passed on ${sha}.`);
+                }
+              }
+            }
+
+            // 1. Forks, always. A fork's branch is code from outside the
+            // repository, and this job holds its secrets. No override.
+            if (pr.head.repo?.full_name !== `${owner}/${repo}`) return skip(`#${pr.number} is from a fork.`);
+
+            // 2. The author must have write access. A dispatch by someone with
+            // write access overrides this check, and only this one.
+            let override = false;
+            if (dispatched) {
+              try {
+                override = await hasWriteAccess(context.actor);
+              } catch (error) {
+                core.warning(`Could not read ${context.actor}'s permission: ${error.message}`);
+              }
+            }
+            if (override) {
+              core.notice(`Dispatched by ${context.actor}, who has write access: reviewing regardless of the author.`);
+            } else {
+              const author = pr.user.login;
+              let known;
+              try {
+                known = await hasWriteAccess(author);
+              } catch (error) {
+                core.warning(`Could not read ${author}'s permission (${error.message}); using author_association.`);
+                known = KNOWN_ASSOCIATIONS.includes(pr.author_association);
+              }
+              if (!known) return skip(`#${pr.number}'s author, ${author}, does not have write access.`);
+            }
+
+            // Each review ends with a marker naming the commit it read: how a
+            // later push is reviewed for what it changed.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: pr.number, per_page: 100 });
+            const reviewed = reviews
+              .map((r) => r.body?.match(/<!-- claude-review ([0-9a-f]{40})\b/)?.[1])
+              .filter(Boolean);
+            if (!dispatched && reviewed.includes(pr.head.sha)) {
+              return skip(`${pr.head.sha} has already been reviewed.`);
+            }
+
+            core.setOutput('review', 'true');
+            core.setOutput('number', String(pr.number));
+            core.setOutput('sha', pr.head.sha);
+            core.setOutput('base-sha', pr.base.sha);
+            core.setOutput('previous-sha', reviewed.at(-1) ?? '');
+
+      # Checked out to be read, never built, installed or run.
+      - name: Checkout
+        if: steps.gate.outputs.review == 'true'
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          ref: ${{ steps.gate.outputs.sha }}
+          # The base and the previously reviewed commit, for `git diff`.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Review with Claude
+        id: claude
+        if: steps.gate.outputs.review == 'true'
+        uses: anthropics/claude-code-action@v1
+        timeout-minutes: 35
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # `--setting-sources user` keeps a `.claude/settings.json` in the
+          # pull request (and any hook it declares) from loading.
+          claude_args: '--model claude-opus-5-5 --setting-sources user --allowedTools "Read,Glob,Grep,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git cat-file:*),Bash(gh pr view:*)"'
+          prompt: |
+            Review pull request #${{ steps.gate.outputs.number }} in ${{ github.repository }}. Its head,
+            ${{ steps.gate.outputs.sha }}, is checked out. Every pull request workflow that ran on it has passed.
+
+            Base commit: ${{ steps.gate.outputs.base-sha }}
+            Commit the last review read: ${{ steps.gate.outputs.previous-sha }}
+
+            1. Read the pull request and its discussion: `gh pr view ${{ steps.gate.outputs.number }} --comments`.
+               Read AGENTS.md at the repository root (CLAUDE.md only includes it), every AGENTS.md or CLAUDE.md
+               on the path to what changed, and the documents under docs/ that those point to for the areas the
+               change touches.
+
+            2. Decide what to read.
+               - No previous commit, or `git cat-file -e <it>` fails because the branch was rewritten: the whole
+                 change, `git diff <base>...HEAD`.
+               - Otherwise: what changed since, `git diff <previous>..HEAD`, read in the context of the whole change.
+                 Do not repeat a finding an earlier review raised, unless these commits were meant to address it
+                 and did not.
+
+            3. Review for what the checks cannot catch: correctness bugs, broken invariants, secrets or
+               install-specific data committed to this public repository, a persisted-state rename without the
+               hard cutover AGENTS.md requires, and breaches of AGENTS.md and the documents it points to.
+               Report a finding only when you can name the input or state that goes wrong. No praise, no summary
+               of the change, no style preferences.
+
+            4. Write the review, and nothing else, to `${{ runner.temp }}/review.json`:
+               {
+                 "body": "Markdown. The findings that belong to no one line, or a single line saying there are none.",
+                 "comments": [{ "path": "repo-relative path", "line": 123, "body": "Markdown: the defect and the failure it causes." }]
+               }
+               A comment's `line` is a line of the new file inside a hunk of the pull request's diff; a finding
+               anywhere else goes in `body`. Do not post anything to GitHub yourself, and do not build, install
+               or run anything from the repository.
+
+      # Posted here rather than by Claude, so its GitHub access stays read-only
+      # and every review carries the marker the gate reads.
+      - name: Post the review
+        if: steps.gate.outputs.review == 'true'
+        uses: actions/github-script@v7
+        timeout-minutes: 2
+        env:
+          REVIEW_FILE: ${{ runner.temp }}/review.json
+          NUMBER: ${{ steps.gate.outputs.number }}
+          SHA: ${{ steps.gate.outputs.sha }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { owner, repo } = context.repo;
+            const { NUMBER, SHA, REVIEW_FILE } = process.env;
+
+            const review = JSON.parse(fs.readFileSync(REVIEW_FILE, 'utf8'));
+            const marker = `<!-- claude-review ${SHA} -->`;
+            const comments = (review.comments ?? []).map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: c.body }));
+            const post = (body, comments) =>
+              github.rest.pulls.createReview({
+                owner, repo, pull_number: Number(NUMBER), commit_id: SHA, event: 'COMMENT', body, comments,
+              });
+
+            try {
+              await post(`${review.body}\n\n${marker}`, comments);
+            } catch (error) {
+              // One comment on a line outside the diff refuses the whole
+              // review, so the comments go into its body instead.
+              if (error.status !== 422 || comments.length === 0) throw error;
+              const folded = comments.map((c) => `**\`${c.path}:${c.line}\`** — ${c.body}`).join('\n\n');
+              await post(`${review.body}\n\n${folded}\n\n${marker}`, []);
+            }
+
+      - name: Upload execution log
+        if: always() && steps.claude.outputs.execution_file != ''
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: claude-review-${{ github.run_id }}
+          path: ${{ steps.claude.outputs.execution_file }}
+          retention-days: 14
