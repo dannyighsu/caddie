@@ -1,0 +1,13 @@
+{
+  "name": "orchestrator-check",
+  "description": "Ask the orchestrator to run a check this container can't — a real headed browser, or deploying a branch's preview infrastructure to verify it — and have the result delivered later as a turn of THIS coding session. Fire-and-forget: the call returns an id at once and the run never waits for the result. A closed set of kinds (see harness/orchestrator-checks.json and harness/src/executor/orchestrator-check.ts); the session the result is delivered to is supplied by the harness from the run's own record, never by the caller. deploy-verify, a logged-in browser profile, and any check that runs a repo command need a team member's approval in Slack first.",
+  "requirements": [
+    "brokered-control"
+  ],
+  "server": {
+    "command": "node",
+    "args": [
+      "${HARNESS_ROOT}/tools/orchestrator-check-mcp.mjs"
+    ]
+  }
+}

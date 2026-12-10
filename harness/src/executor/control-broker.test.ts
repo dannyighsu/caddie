@@ -107,7 +107,13 @@ describe("authorization, which is the whole security model", () => {
   const scope = { replyTarget: { channel: "C123", thread: "1.1" } };
 
   it("allows only the brokered actions", () => {
-    expect(BROKERED_ACTIONS).toEqual(["reply", "react", "email_team", "close_session"]);
+    expect(BROKERED_ACTIONS).toEqual([
+      "reply",
+      "react",
+      "email_team",
+      "close_session",
+      "request_orchestrator_check",
+    ]);
     for (const action of BROKERED_ACTIONS) expect(isBrokeredAction(action)).toBe(true);
   });
 
@@ -310,5 +316,93 @@ describe("executing a call against the local control API", () => {
     );
     expect(result.status).toBe(502);
     expect((result.body as { error: string }).error).toContain("non-JSON");
+  });
+});
+
+describe("request_orchestrator_check: the container asks, the orchestrator decides where the answer goes", () => {
+  const checkConfig = {
+    "deploy-verify": {
+      repos: ["dannyighsu/caddie", "MatildaAI/matilda"],
+      resourceNamePatterns: ["*-preview-test"],
+    },
+    "headed-browser": {},
+  };
+  const scope = {
+    replyTarget: { channel: "C123", thread: "1.1" },
+    sessionChannel: "C-MINE",
+    checkConfig,
+  };
+  const deploy = {
+    kind: "deploy-verify",
+    repo: "dannyighsu/caddie",
+    branch: "mat-179-preview-urls",
+    check: "Deploy the Worker and load a preview URL.",
+    passCriteria: "The preview URL answers 200 behind the guard.",
+    failCriteria: "Anything else.",
+    resources: ["pr-100-preview-test"],
+  };
+
+  const refusedWith = (payload: Record<string, unknown>, s: typeof scope | object = scope) => {
+    const authorized = authorizeControlCall(call("request_orchestrator_check", payload), s);
+    expect("refused" in authorized, JSON.stringify(payload)).toBe(true);
+    if (!("refused" in authorized)) throw new Error("not refused");
+    return {
+      status: authorized.refused.status,
+      error: (authorized.refused.body as { error: string }).error,
+    };
+  };
+
+  it("supplies the session the result goes to, discarding the container's", () => {
+    const authorized = authorizeControlCall(
+      call("request_orchestrator_check", {
+        ...deploy,
+        slackChannel: "C-SOMEONE-ELSES",
+        externalId: "slack:C-SOMEONE-ELSES",
+        replyTarget: { channel: "C-ATTACKER" },
+      }),
+      scope
+    );
+    expect("request" in authorized).toBe(true);
+    if (!("request" in authorized)) return;
+    expect(authorized.request).toEqual({
+      action: "request_orchestrator_check",
+      ...deploy,
+      slackChannel: "C-MINE",
+    });
+  });
+
+  it("refuses an unknown kind, with the kinds it does do", () => {
+    const { status, error } = refusedWith({ ...deploy, kind: "deploy-and-keep-running" });
+    expect(status).toBe(400);
+    expect(error).toContain("Unknown check kind");
+    expect(error).toContain("headed-browser, deploy-verify");
+  });
+
+  it("refuses a deploy-verify on a repo that is not allowlisted", () => {
+    const { status, error } = refusedWith({ ...deploy, repo: "someone/else" });
+    expect(status).toBe(403);
+    expect(error).toContain("not on the deploy-verify allowlist");
+  });
+
+  it("refuses a deploy-verify that would create a non-preview resource", () => {
+    for (const name of ["caddie-artifacts", "prod-preview-test", "x.example.com/y-preview-test"]) {
+      const { status, error } = refusedWith({ ...deploy, resources: ["ok-preview-test", name] });
+      expect(status, name).toBe(403);
+      expect(error).toContain(name);
+    }
+  });
+
+  it("refuses a run that is not a coding session: the result would have nowhere to go", () => {
+    const { status, error } = refusedWith(deploy, { replyTarget: scope.replyTarget, checkConfig });
+    expect(status).toBe(409);
+    expect(error).toContain("nowhere to arrive");
+  });
+
+  it("reads the shipped rules when none are injected", () => {
+    // What the orchestrator does in production: harness/orchestrator-checks.json.
+    const authorized = authorizeControlCall(call("request_orchestrator_check", deploy), {
+      sessionChannel: "C-MINE",
+    });
+    expect("request" in authorized).toBe(true);
   });
 });

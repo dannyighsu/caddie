@@ -1,0 +1,13 @@
+{
+  "_doc": "What a cloud coding session may ask the orchestrator to check for it (the `request_orchestrator_check` brokered action). The KINDS are fixed in code (harness/src/executor/orchestrator-check.ts) — a new kind is a code change, not a config change. This file only parameterizes the kinds that exist, and it is governing config: widening it is a decision about what branch code may do on the orchestrator machine with the install's real credentials, so make it in a diff someone reads. See docs/EXECUTORS.md § Orchestrator checks.",
+
+  "deploy-verify": {
+    "_doc": "Deploy a branch's infrastructure, verify it, tear it down. Always needs a team member's approval in Slack before it runs. `repos` is the allowlist, compared case-insensitively as owner/name. `resourceNamePatterns` is what every resource the check creates must be named like ('*' matches letters, digits and dashes only): preview/test names, never a production one.",
+    "repos": ["dannyighsu/caddie", "MatildaAI/matilda"],
+    "resourceNamePatterns": ["*-preview-test"]
+  },
+
+  "headed-browser": {
+    "_doc": "A real headed browser on the orchestrator, in a clean profile of its own by default. The logged-in profile is only used when the request asks for it, and then only after approval. A check that names a `command` runs branch code on this machine, so it needs approval too. No repo allowlist: a page can be looked at for any repo's session. Nothing to configure yet; the section exists so the shipped test can hold the kinds here and in code in step."
+  }
+}

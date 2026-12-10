@@ -160,7 +160,12 @@ from, which is never the one in your workspace. If a push *is* refused, read the
 message: it names the repo it thinks you are pushing. Report that rather than
 retrying it in a loop, and never reach for `--force`.
 
-Then report: the branch, what you changed, what you ran, what's left.
+Then report: the branch, what you changed, what you ran, what's left — and,
+when the turn opened or updated a pull request, **its full URL**, plus on
+ticketed work a short version of the ticket-state section (below). Your final
+message is the Slack post in the session's code channel; a reader there should
+not have to go looking for the PR or open it to learn whether the ticket can
+close. `CODING.md` § How your answer reaches the person.
 
 A turn that ends without a push has thrown its work away, and the next turn will
 not know. If there is genuinely nothing to commit, say that rather than
@@ -333,7 +338,10 @@ when this merges (plainly yes or no), what is left if anything, what should
 become its own ticket, and anything a human still has to do — a deploy, a
 migration, a credential. You read the whole ticket and wrote the whole diff;
 whoever decides to close it has neither. `CODING.md` § Every pull request says
-where the ticket stands has the full list. Keep it true as review changes the PR.
+where the ticket stands has the full list. Keep it true as review changes the PR. And
+**say it in your final message too** — the same answer in two or three
+sentences, next to the PR's full URL — because the Slack post in the code
+channel is what most people read.
 
 **Then move the ticket**, if the work has one and you have the tracker's tools
 (`mcp__mcp-proxy__<capability>__…`): In Progress belongs at the moment you
@@ -397,5 +405,10 @@ open and close it when that is done. If you are unsure, don't close:
 - No Docker. A suite that needs a real container engine skips or fails here;
   name it in the pull request as unverified rather than leaving the reader to
   assume CI's green covers your run.
+- For those two — a check that needs a real headed browser, or infrastructure
+  that has to be deployed to be verified — `request_orchestrator_check` asks
+  the orchestrator to run it, after you have tried yourself. Fire-and-forget:
+  finish the turn, and the result arrives as a later one. `CODING.md` § Checks
+  only the orchestrator can run.
 - A command refused by policy is a thing to report, not to route around: say
   which command and what you were doing.

@@ -51,7 +51,8 @@ import {
   createMessageClaims,
   threadContextLine,
 } from "./slack-inbound";
-import { decideInteraction, type SlackInteractionPayload } from "./slack-interactions";
+import { decideInteraction, closeForm, type SlackInteractionPayload } from "./slack-interactions";
+import { decideOrchestratorCheck, parseCheckDecision } from "./orchestrator-checks";
 import { readIntegration } from "./integration-store";
 import { SLACK } from "./slack-settings";
 
@@ -285,6 +286,15 @@ const claimForm = createMessageClaims();
  * run can take minutes. A failed close is logged and the answer still delivered.
  */
 export async function handleSlackInteraction(payload: SlackInteractionPayload): Promise<void> {
+  // An approve/deny click on an orchestrator check's form is a decision the
+  // portal acts on, not something said to the session: it must not start a
+  // turn in the code channel it was posted in. See ./orchestrator-checks.
+  const checkDecision = parseCheckDecision(payload);
+  if (checkDecision) {
+    await handleCheckDecision(payload, checkDecision);
+    return;
+  }
+
   const decision = decideInteraction(payload);
   if (decision.action === "skip") {
     console.log(`[Slack Handler] Skipping interaction: ${decision.reason}`);
@@ -305,4 +315,41 @@ export async function handleSlackInteraction(payload: SlackInteractionPayload): 
 
   const codeChannel = await isCodeChannel(channel);
   await handleSlackMessage({ text, channel, ts, threadTs, user, codeChannel });
+}
+
+/**
+ * A click on an orchestrator check's approve/deny form. The team-member check
+ * comes first and leaves the form open when it fails, so a guest's click can't
+ * use up the form; the store then settles the decision once, whoever clicks.
+ */
+async function handleCheckDecision(
+  payload: SlackInteractionPayload,
+  decision: NonNullable<ReturnType<typeof parseCheckDecision>>
+): Promise<void> {
+  const result = await decideOrchestratorCheck(decision);
+  console.log(
+    `[Slack Handler] Orchestrator check ${decision.id}: ${decision.approve ? "approve" : "deny"} ` +
+      `by ${decision.user} → ${result.outcome}`
+  );
+  const { channel, ts } = decision;
+  if (result.outcome === "not-a-team-member") {
+    await replyInThread(channel, ts, `<@${decision.user}>, only a team member can approve or deny this check.`).catch(
+      (err) => console.error(`[Slack Handler] Couldn't answer a non-member's click in ${channel}:`, err)
+    );
+    return;
+  }
+  if (result.outcome !== "approved" && result.outcome !== "denied") return;
+  const verdict =
+    result.outcome === "approved"
+      ? `Approved by <@${decision.user}> — running on the orchestrator. The result will arrive here as the session's next turn.`
+      : `Denied by <@${decision.user}>. The session is told; nothing ran.`;
+  const blocks = [
+    ...closeForm(payload.message?.blocks ?? [], decision.user).slice(0, -1),
+    { type: "context", elements: [{ type: "mrkdwn", text: verdict }] },
+  ];
+  try {
+    await updateMessage(channel, ts, payload.message?.text ?? "Orchestrator check", blocks);
+  } catch (err) {
+    console.error(`[Slack Handler] Failed to close check form in ${channel} (${ts}):`, err);
+  }
 }

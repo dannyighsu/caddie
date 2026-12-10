@@ -53,6 +53,12 @@
 
 import { randomUUID } from "crypto";
 import type { ControlCall, ControlResult } from "./protocol.js";
+import {
+  CHECK_REQUEST_FIELDS,
+  loadOrchestratorCheckConfig,
+  validateCheckRequest,
+  type OrchestratorCheckConfig,
+} from "./orchestrator-check.js";
 
 /**
  * The control actions a cloud run may ask the orchestrator to perform.
@@ -70,6 +76,14 @@ import type { ControlCall, ControlResult } from "./protocol.js";
  *   `close_session` takes a channel; this one cannot, which is what makes it
  *   grantable to a container — a run can end itself and no one else. See
  *   MAT-182 and `scope.sessionChannel`.
+ * - `request_orchestrator_check` asks the orchestrator to run one of a closed
+ *   set of checks a container can't (a headed browser, a deploy to verify) and
+ *   deliver the result as a later turn of the session the run *is*. Like
+ *   `close_session`, the session is supplied here from the run's own record;
+ *   the container names a kind and criteria, never where the answer goes. The
+ *   request is validated here against ./orchestrator-check.ts — unknown kind,
+ *   repo off the allowlist, non-preview resource name — before it reaches the
+ *   control API, which validates it again.
  *
  * Everything else stays refused at placement (`control-api` in
  * ./types.ts), which is a stronger statement than refusing it here: the
@@ -80,7 +94,13 @@ import type { ControlCall, ControlResult } from "./protocol.js";
  * this list is a decision about what a container may make the orchestrator do,
  * so make it on purpose.
  */
-export const BROKERED_ACTIONS = ["reply", "react", "email_team", "close_session"] as const;
+export const BROKERED_ACTIONS = [
+  "reply",
+  "react",
+  "email_team",
+  "close_session",
+  "request_orchestrator_check",
+] as const;
 
 export type BrokeredAction = (typeof BROKERED_ACTIONS)[number];
 
@@ -107,6 +127,7 @@ const ALLOWED_FIELDS: Record<BrokeredAction, readonly string[]> = {
   react: ["emoji"],
   email_team: ["to", "subject", "message", "html", "threadContext"],
   close_session: ["summary"],
+  request_orchestrator_check: CHECK_REQUEST_FIELDS,
 };
 
 /* ------------------------------------------------------------------ *
@@ -247,6 +268,11 @@ export interface BrokerScope {
    * session at all. `close_session` is then refused rather than guessed at.
    */
   sessionChannel?: string;
+  /**
+   * The orchestrator-check rules, for `request_orchestrator_check`. Read from
+   * `harness/orchestrator-checks.json` when absent; injectable for tests.
+   */
+  checkConfig?: OrchestratorCheckConfig;
 }
 
 /** A call rejected before it reached the control API, and why. */
@@ -332,6 +358,47 @@ export function authorizeControlCall(
     // archiving on the spot would send it into a closed channel and lose it.
     // See portal/lib/session-close.ts.
     request.deferArchive = true;
+  }
+
+  if (call.action === "request_orchestrator_check") {
+    if (!scope.sessionChannel) {
+      return {
+        refused: refusal(
+          call.callId,
+          409,
+          "This run is not a coding session with a Slack Code channel, so a check's result " +
+            "would have nowhere to arrive. Orchestrator checks are for cloud coding sessions."
+        ),
+      };
+    }
+    let config: OrchestratorCheckConfig;
+    try {
+      config = scope.checkConfig ?? loadOrchestratorCheckConfig();
+    } catch (err) {
+      // Fail closed: the rules are the guardrail.
+      return {
+        refused: refusal(
+          call.callId,
+          503,
+          `The orchestrator's check rules could not be read, so no check is accepted: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        ),
+      };
+    }
+    const validated = validateCheckRequest(payload, config);
+    if (!validated.ok) {
+      return { refused: refusal(call.callId, validated.status, validated.error) };
+    }
+    // The canonical request replaces whatever was forwarded field by field, and
+    // the session the result is delivered to is the orchestrator's to say.
+    return {
+      request: {
+        action: call.action,
+        ...validated.request,
+        slackChannel: scope.sessionChannel,
+      },
+    };
   }
 
   return { request };

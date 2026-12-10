@@ -104,6 +104,16 @@ export function startScheduler(): void {
     } catch (err) {
       console.error("[Scheduler] Pending archive sweep error:", err);
     }
+    // An orchestrator check's result is owed to its session until it has been
+    // delivered — including one a restart cut off mid-run or mid-delivery.
+    // See lib/orchestrator-checks.ts.
+    try {
+      const { sweepOrchestratorChecks } = await import("./orchestrator-checks");
+      const swept = await sweepOrchestratorChecks();
+      if (swept > 0) console.log(`[Scheduler] Delivered ${swept} owed orchestrator check result(s)`);
+    } catch (err) {
+      console.error("[Scheduler] Orchestrator check sweep error:", err);
+    }
     if (pollCount % EVICT_EVERY_N_POLLS === 0) {
       try {
         const evicted = await evictOldRuns();
