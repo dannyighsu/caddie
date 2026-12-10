@@ -22,7 +22,7 @@
     },
     "coding": {
       "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear"],
-      "addCapabilities": ["web-search", "close-session"],
+      "addCapabilities": ["web-search", "close-session", "preview"],
       "skills": ["cloud-coding-session"],
       "systemPrompt": "CODING.md",
       "proxyCapabilities": ["linear"],

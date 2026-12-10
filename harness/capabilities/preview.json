@@ -1,0 +1,11 @@
+{
+  "name": "preview",
+  "description": "Expose the app a cloud coding session is running in its container at a private preview URL (behind Cloudflare Access) — `expose_preview`, `list_previews`, `stop_preview`. The runner, not the turn, owns the app's process, so the preview outlives the turn that made it; it dies with the container on the normal idle timeout and does not keep it awake. Talks only to the runner's loopback listener, which registers the port with the executor Worker. For coding sessions on the ephemeral executor; elsewhere the tools refuse. See containers/README.md, \"Preview URLs\" (MAT-179).",
+  "requirements": [],
+  "server": {
+    "command": "node",
+    "args": [
+      "${HARNESS_ROOT}/tools/preview-mcp.mjs"
+    ]
+  }
+}

@@ -209,6 +209,24 @@ export {
   type ProxyClientFactory,
 } from "./executor/mcp-proxy.js";
 
+// Previews: the runner owns a coding session's app process and registers its
+// port with the executor Worker, which serves it at a private URL. MAT-179.
+export {
+  createPreviewManager,
+  previewEnv,
+  validPreviewPort as validPreviewPortForRunner,
+  tcpListening,
+  PREVIEW_CONTROL_URL,
+  RESERVED_PREVIEW_PORTS,
+  DEFAULT_READY_TIMEOUT_MS as DEFAULT_PREVIEW_READY_TIMEOUT_MS,
+  type ExposePreviewRequest,
+  type ExposeResult,
+  type PreviewInfo,
+  type PreviewManager,
+  type PreviewManagerConfig,
+  type PreviewRegistration,
+} from "./executor/preview.js";
+
 // Permission policy (single source of truth: harness/permissions.json)
 export {
   loadPermissions,
