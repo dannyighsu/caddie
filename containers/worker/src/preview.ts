@@ -5,11 +5,21 @@
  * ask for it to be exposed (`expose_preview`, harness/tools/preview-mcp.mjs).
  * The runner owns the app's process; this Worker owns the URL:
  *
- *   https://<preview id>.<PREVIEW_HOST_SUFFIX>/...
+ *   https://<preview id><PREVIEW_HOST_SUFFIX>/...
+ *   e.g. https://<preview id>-preview.example.com/   (suffix `-preview.example.com`)
  *
- * The id is 128 random bits, one per (lane, port), and it is the only thing in
- * the hostname — the lane name never appears, so a URL says nothing about whose
- * session it is and cannot be guessed from one.
+ * The id is 128 random bits, one per (lane, port), and it is the only variable
+ * thing in the hostname — the lane name never appears, so a URL says nothing
+ * about whose session it is and cannot be guessed from one.
+ *
+ * The preview is a *first-level* name on the zone: one label, the id plus a
+ * fixed label suffix (`-preview`). A second-level name (`<id>.preview.<zone>`)
+ * would need an Advanced Certificate, because Universal SSL covers only
+ * `<zone>` and `*.<zone>`. A bare `<id>.<zone>` won't do either: the Worker
+ * route and the Access application would then match every other proxied host
+ * on the zone too (`www`, `staging`, ...). The fixed label suffix is what lets
+ * the route (`*-preview.<zone>/*`) and the Access application
+ * (`*-preview.<zone>`) match previews and nothing else.
  *
  * Kept free of `cloudflare:` imports on purpose, so the parts that decide who
  * gets in and whether a container may be touched run under plain vitest
@@ -44,8 +54,13 @@
  */
 export const PREVIEW_ID_HEADER = "x-caddie-preview-id";
 
-/** 16 random bytes in lowercase RFC 4648 base32, unpadded: 26 characters. */
+/**
+ * 16 random bytes in lowercase RFC 4648 base32, unpadded: 26 characters.
+ * No `-` and no `.`, so an id can't itself end in a label suffix like
+ * `-preview` or span two labels, and `<id><suffix>` parses back one way only.
+ */
 export const PREVIEW_ID_PATTERN = /^[a-z2-7]{26}$/;
+const PREVIEW_ID_LENGTH = 26;
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 
@@ -86,23 +101,54 @@ export function validPreviewPort(port: unknown): port is number {
 }
 
 /**
+ * `PREVIEW_HOST_SUFFIX`, checked and normalized: everything in a preview's
+ * hostname after the id, starting with the label suffix — `-preview.<zone>` in
+ * production, `-preview-test.<zone>` for the staging check. Lowercased, one
+ * trailing dot dropped.
+ *
+ * Anything else is `undefined`, which means previews are off. In particular a
+ * suffix in the old shape (`preview.example.com`, `.preview.example.com`) is
+ * refused rather than glued onto an id as `<id>preview.example.com`: the label
+ * suffix must start with `-`, must keep `<id><label suffix>` within DNS's 63
+ * characters, and be followed by at least a two-label zone.
+ */
+export function previewHostSuffix(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const suffix = raw.trim().toLowerCase().replace(/\.$/, "");
+  const match = /^(-[a-z0-9-]*[a-z0-9])\.((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/.exec(suffix);
+  if (!match) return undefined;
+  if (PREVIEW_ID_LENGTH + match[1].length > 63) return undefined;
+  return suffix;
+}
+
+/**
  * Whether a request is for a preview hostname, and which.
  *
- *   undefined  not a preview hostname — the executor's own route
- *   null       under the preview suffix, but not a well-formed id
+ *   undefined  not a preview hostname — the executor's own route. Includes
+ *              every other host on the same zone (`www.<zone>`,
+ *              `staging.<zone>`, the apex, `a.b.<zone>`) and any name with
+ *              more than one label in front of the zone, so none of them ever
+ *              sees Access's login or the "no such preview" page.
+ *   null       one label ending in the label suffix, but not a well-formed id
  *   string     the preview id
  */
 export function previewIdFromHost(host: string | null, suffix: string | undefined): string | null | undefined {
-  if (!suffix || !host) return undefined;
+  const tail = previewHostSuffix(suffix);
+  if (!tail || !host) return undefined;
   const name = host.toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
-  const tail = `.${suffix.toLowerCase().replace(/^\.+|\.$/g, "")}`;
   if (!name.endsWith(tail)) return undefined;
   const label = name.slice(0, -tail.length);
+  // One DNS label, or it isn't a first-level preview name at all.
+  if (!label || label.includes(".")) return undefined;
   return PREVIEW_ID_PATTERN.test(label) ? label : null;
 }
 
+/** A preview's URL. Throws on a suffix `previewHostSuffix` refuses; check that first. */
 export function previewUrl(id: string, suffix: string): string {
-  return `https://${id}.${suffix.replace(/^\.+|\.$/g, "")}/`;
+  const tail = previewHostSuffix(suffix);
+  if (!tail) throw new Error(`not a usable PREVIEW_HOST_SUFFIX: ${JSON.stringify(suffix)}`);
+  if (!PREVIEW_ID_PATTERN.test(id)) throw new Error(`not a preview id: ${JSON.stringify(id)}`);
+  return `https://${id}${tail}/`;
 }
 
 // ---------------------------------------------------------------------------

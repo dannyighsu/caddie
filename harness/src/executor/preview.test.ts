@@ -31,7 +31,7 @@ const foreign: Server[] = [];
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "preview-test-"));
-  register = vi.fn(async (port: number) => ({ id: "abc", url: `https://abc.preview.test/?p=${port}` }));
+  register = vi.fn(async (port: number) => ({ id: "abc", url: `https://abc-preview.example.test/?p=${port}` }));
   withdraw = vi.fn(async () => {});
   manager = createPreviewManager({
     workspace: dir,
@@ -70,12 +70,12 @@ describe("createPreviewManager", () => {
   it("registers, starts the app as its own child, and answers once the port serves", async () => {
     const port = await freePort();
     const result = await manager.expose({ port, command: APP });
-    expect(result).toMatchObject({ ok: true, ready: true, port, url: `https://abc.preview.test/?p=${port}`, cwd: dir });
+    expect(result).toMatchObject({ ok: true, ready: true, port, url: `https://abc-preview.example.test/?p=${port}`, cwd: dir });
     expect(register).toHaveBeenCalledWith(port);
 
     const env = JSON.parse(await (await fetch(`http://127.0.0.1:${port}/`)).text());
     expect(env.PORT).toBe(String(port));
-    expect(env.PREVIEW_URL).toBe(`https://abc.preview.test/?p=${port}`);
+    expect(env.PREVIEW_URL).toBe(`https://abc-preview.example.test/?p=${port}`);
     expect(env.KEEP_ME).toBe("yes");
     expect(env.EXECUTOR_TOKEN).toBeUndefined();
     expect(env.GH_TOKEN).toBeUndefined();

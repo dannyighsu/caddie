@@ -14,7 +14,9 @@ import {
   handlePreviewRequest,
   newPreviewId,
   previewFetch,
+  previewHostSuffix,
   previewIdFromHost,
+  previewUrl,
   validPreviewPort,
   verifyAccessJwt,
   type CertsFetcher,
@@ -25,7 +27,8 @@ import {
 const TEAM = "caddie-test.cloudflareaccess.com";
 const AUD = "aud-tag-for-previews";
 const NOW = Date.UTC(2026, 11, 10, 1, 0, 0);
-const SUFFIX = "preview.example.com";
+const ZONE = "example.com";
+const SUFFIX = `-preview.${ZONE}`;
 
 let signingKey: CryptoKey;
 let otherKey: CryptoKey;
@@ -94,7 +97,7 @@ const KNOWN_ID = newPreviewId();
 function previewRequest(jwt?: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   if (jwt) headers.set("cf-access-jwt-assertion", jwt);
-  return new Request(`https://${KNOWN_ID}.${SUFFIX}/dashboard`, { ...init, headers });
+  return new Request(`https://${KNOWN_ID}${SUFFIX}/dashboard`, { ...init, headers });
 }
 
 describe("preview ids and hostnames", () => {
@@ -104,16 +107,85 @@ describe("preview ids and hostnames", () => {
     for (const id of ids) expect(id).toMatch(/^[a-z2-7]{26}$/);
   });
 
-  it("recognises only the configured suffix", () => {
-    expect(previewIdFromHost(`${KNOWN_ID}.${SUFFIX}`, SUFFIX)).toBe(KNOWN_ID);
-    expect(previewIdFromHost(`${KNOWN_ID.toUpperCase()}.${SUFFIX}:443`, SUFFIX)).toBe(KNOWN_ID);
-    expect(previewIdFromHost(`not-an-id.${SUFFIX}`, SUFFIX)).toBeNull();
-    expect(previewIdFromHost(`a.${KNOWN_ID}.${SUFFIX}`, SUFFIX)).toBeNull();
-    expect(previewIdFromHost("caddie-runner.acct.workers.dev", SUFFIX)).toBeUndefined();
-    expect(previewIdFromHost(`${KNOWN_ID}.evilpreview.example.com`, SUFFIX)).toBeUndefined();
-    // Previews off: nothing is a preview hostname.
-    expect(previewIdFromHost(`${KNOWN_ID}.${SUFFIX}`, undefined)).toBeUndefined();
-    expect(previewIdFromHost(`${KNOWN_ID}.${SUFFIX}`, "")).toBeUndefined();
+  it("recognises a first-level <id>-preview.<zone> name", () => {
+    expect(previewIdFromHost(`${KNOWN_ID}${SUFFIX}`, SUFFIX)).toBe(KNOWN_ID);
+    // Case, a port, a trailing dot (fully qualified), or all three.
+    expect(previewIdFromHost(`${KNOWN_ID.toUpperCase()}-PREVIEW.EXAMPLE.COM`, SUFFIX)).toBe(KNOWN_ID);
+    expect(previewIdFromHost(`${KNOWN_ID}${SUFFIX}:443`, SUFFIX)).toBe(KNOWN_ID);
+    expect(previewIdFromHost(`${KNOWN_ID}${SUFFIX}.`, SUFFIX)).toBe(KNOWN_ID);
+    expect(previewIdFromHost(`${KNOWN_ID}${SUFFIX}.:8443`, SUFFIX)).toBe(KNOWN_ID);
+    // The setting may itself carry a trailing dot or capitals.
+    expect(previewIdFromHost(`${KNOWN_ID}${SUFFIX}`, "-Preview.Example.com.")).toBe(KNOWN_ID);
+  });
+
+  it("a label ending in the suffix that isn't an id is a preview host with no preview", () => {
+    expect(previewIdFromHost(`not-an-id${SUFFIX}`, SUFFIX)).toBeNull();
+    expect(previewIdFromHost(`${KNOWN_ID}x${SUFFIX}`, SUFFIX)).toBeNull();
+    expect(previewIdFromHost(`${KNOWN_ID}-preview${SUFFIX}`, SUFFIX)).toBeNull();
+  });
+
+  it("every other host on the zone falls through to the executor route", () => {
+    for (const host of [
+      ZONE,
+      `www.${ZONE}`,
+      `staging.${ZONE}`,
+      `staging.${ZONE}:443`,
+      `sftp.${ZONE}.`,
+      `foo.bar.${ZONE}`,
+      `preview.${ZONE}`,
+      `${KNOWN_ID}.${ZONE}`,
+      `${KNOWN_ID}.preview.${ZONE}`,
+      // More than one label in front of the zone is never a first-level preview name.
+      `a.${KNOWN_ID}${SUFFIX}`,
+      `${KNOWN_ID}.x${SUFFIX}`,
+      // Only the label suffix, no id.
+      SUFFIX.slice(1),
+      // Another zone that merely ends the same way.
+      `${KNOWN_ID}-preview.notexample.com`,
+      `${KNOWN_ID}-preview.example.com.evil.com`,
+      "caddie-runner.acct.workers.dev",
+    ]) {
+      expect(previewIdFromHost(host, SUFFIX), host).toBeUndefined();
+    }
+  });
+
+  it("production and staging suffixes on one zone don't claim each other's hosts", () => {
+    const staging = `-preview-test.${ZONE}`;
+    expect(previewIdFromHost(`${KNOWN_ID}-preview-test.${ZONE}`, staging)).toBe(KNOWN_ID);
+    expect(previewIdFromHost(`${KNOWN_ID}-preview-test.${ZONE}`, SUFFIX)).toBeUndefined();
+    expect(previewIdFromHost(`${KNOWN_ID}${SUFFIX}`, staging)).toBeUndefined();
+  });
+
+  it("previews are off unless the suffix is of the form -<label>.<zone>", () => {
+    for (const suffix of [
+      undefined,
+      "",
+      // The old second-level shape: would otherwise glue the id on as `<id>preview.example.com`.
+      "preview.example.com",
+      ".preview.example.com",
+      // No zone, a one-label zone, or a label suffix that ends badly.
+      "-preview",
+      "-preview.com",
+      "-.example.com",
+      "-preview-.example.com",
+      "-pre view.example.com",
+      // `<id><label suffix>` would be longer than a DNS label's 63 characters.
+      `-${"x".repeat(37)}.example.com`,
+    ]) {
+      expect(previewHostSuffix(suffix), String(suffix)).toBeUndefined();
+      expect(previewIdFromHost(`${KNOWN_ID}${suffix ?? ""}`, suffix), String(suffix)).toBeUndefined();
+    }
+    expect(previewHostSuffix(`-${"x".repeat(36)}.example.com`)).toBe(`-${"x".repeat(36)}.example.com`);
+    expect(previewHostSuffix(" -Preview.Example.COM. ")).toBe("-preview.example.com");
+  });
+
+  it("builds the URL it parses", () => {
+    const url = previewUrl(KNOWN_ID, SUFFIX);
+    expect(url).toBe(`https://${KNOWN_ID}-preview.example.com/`);
+    expect(previewIdFromHost(new URL(url).host, SUFFIX)).toBe(KNOWN_ID);
+    expect(previewUrl(KNOWN_ID, "-preview-test.example.com.")).toBe(`https://${KNOWN_ID}-preview-test.example.com/`);
+    expect(() => previewUrl(KNOWN_ID, "preview.example.com")).toThrow();
+    expect(() => previewUrl("not-an-id", SUFFIX)).toThrow();
   });
 
   it("never exposes the runner's own ports", () => {
@@ -250,7 +322,7 @@ function container(running: boolean) {
 }
 
 const marked = () =>
-  new Request(`https://${KNOWN_ID}.${SUFFIX}/x?y=1`, { headers: { [PREVIEW_ID_HEADER]: KNOWN_ID } });
+  new Request(`https://${KNOWN_ID}${SUFFIX}/x?y=1`, { headers: { [PREVIEW_ID_HEADER]: KNOWN_ID } });
 
 describe("inside the lane: no cold starts", () => {
   it("answers the asleep page when the container isn't running, and touches nothing", async () => {
@@ -285,7 +357,7 @@ describe("inside the lane: no cold starts", () => {
     const res = await previewFetch(c.double, { port: 3000, active: true }, marked());
     expect(res.status).toBe(200);
     expect(c.getTcpPort).toHaveBeenCalledWith(3000);
-    expect(await res.text()).toBe(`app saw http://${KNOWN_ID}.${SUFFIX}/x?y=1 (no marker)`);
+    expect(await res.text()).toBe(`app saw http://${KNOWN_ID}${SUFFIX}/x?y=1 (no marker)`);
     expect(c.start).not.toHaveBeenCalled();
   });
 
