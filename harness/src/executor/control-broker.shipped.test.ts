@@ -15,7 +15,7 @@ import { describe, expect, it } from "vitest";
 import { readdir, readFile } from "fs/promises";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
-import { BROKERED_ACTIONS, isBrokeredAction } from "./control-broker.js";
+import { authorizeControlCall, BROKERED_ACTIONS, isBrokeredAction } from "./control-broker.js";
 import { CHECK_KINDS, CHECK_REQUEST_FIELDS, loadOrchestratorCheckConfig } from "./orchestrator-check.js";
 
 const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -169,5 +169,41 @@ describe("shipped capabilities vs the broker's allowlist", () => {
       expect([...mounted].sort(), name).toEqual([browser]);
     }
     expect(agent.profiles.coding.addCapabilities).toContain("orchestrator-check");
+  });
+
+  it("a session can't message another session: message_session is the orchestrator's alone", async () => {
+    // `message_session` names its target — any open session — so it is the
+    // kind of action a container must never be able to post. It lives on
+    // `egress`, which needs the control API, so placement refuses it on
+    // `ephemeral`; and the broker refuses it outright.
+    expect(isBrokeredAction("message_session")).toBe(false);
+    const refused = authorizeControlCall(
+      { callId: "c1", action: "message_session", payload: { conversationId: "x", message: "hi" } },
+      { sessionChannel: "C-self" }
+    );
+    expect("refused" in refused).toBe(true);
+
+    const egress = JSON.parse(await readFile(resolve(CAPABILITIES_DIR, "egress.json"), "utf-8"));
+    expect(egress.requirements).toContain("control-api");
+    const tool = await readFile(resolve(HARNESS_ROOT, "tools/egress-mcp.mjs"), "utf-8");
+    expect(tool).toContain('action: "message_session"');
+
+    // Every profile that keeps `egress` runs on this machine; every
+    // container-placed profile — the coding sessions among them — drops it.
+    const agent = JSON.parse(await readFile(resolve(HARNESS_ROOT, "agent/agent.json"), "utf-8"));
+    const base: string[] = agent.capabilities;
+    for (const [name, profile] of Object.entries<{
+      removeCapabilities?: string[];
+      addCapabilities?: string[];
+      executor?: string;
+    }>(agent.profiles)) {
+      const mounted =
+        (base.includes("egress") && !(profile.removeCapabilities ?? []).includes("egress")) ||
+        (profile.addCapabilities ?? []).includes("egress");
+      if ((profile.executor ?? agent.executor ?? "persistent") === "ephemeral") {
+        expect(mounted, name).toBe(false);
+      }
+    }
+    expect(agent.profiles.coding.removeCapabilities).toContain("egress");
   });
 });

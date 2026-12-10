@@ -156,7 +156,7 @@ const tools = [
         ticket: {
           type: "string",
           description:
-            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one LIVE channel: a session opened for a ticket whose channel is still open joins that channel, and one opened after that channel was closed gets the ticket's next channel ('MAT-161 (part 2)') — a new session with its own branch, not the old one resumed. So reopening work on a ticket is fine; just say which ticket. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. " +
+            "The ticket the work belongs to, e.g. 'MAT-161'. It names the session's code channel and makes one ticket mean one LIVE channel: a session opened for a ticket whose channel still holds a live session is REFUSED, naming that session (use message_session to add to it, or open without the ticket if it is separate work), and one opened after that channel was closed gets the ticket's next channel ('MAT-161 (part 2)') — a new session with its own branch, not the old one resumed. So reopening work on a ticket is fine; just say which ticket. Every session gets a channel either way, so there is nothing to gain by inventing one — NEVER fabricate a ticket id here; a made-up key points at an issue that doesn't exist. Omit it for ad-hoc work and the channel is named for the task. " +
             "PASS IT EXPLICITLY whenever the brief cites other tickets as background: only the `title` and the brief's FIRST LINE are scanned for a ticket, so a key appearing further down the body is treated as a citation of related work and ignored — which is what you want, and which means a ticket mentioned only in the body will NOT be picked up.",
         },
         repo: {
@@ -228,7 +228,7 @@ const tools = [
     name: "message_session",
     description:
       "Send a message into a CODING SESSION that is already open, as that session's next turn — to add a related task to it, correct it, or redirect it. " +
-      "THIS IS THE ONLY WAY TO TALK TO AN OPEN SESSION. post_to_slack into its channel shows up there but the session never hears it (its own posts are not turns), and open_session again for the same ticket re-registers the session instead of messaging it — never do that. " +
+      "THIS IS THE ONLY WAY TO TALK TO AN OPEN SESSION. post_to_slack into its channel shows up there but the session never hears it (its own posts are not turns), and open_session again for the same ticket is refused while its session is open. " +
       "Name the session by `conversationId` or by its code `channel`, both as list_sessions and open_session report them. Closed or archived sessions, and anything that is not a session, are refused with the reason. " +
       "The message is posted visibly into the session's channel (or thread), headed 'From <your name>:', so the person there sees what you said, and it runs as a turn on your behalf at the same team trust as a team member's own message in that channel. " +
       "If the session is mid-turn the message is folded into that turn or runs right after it; it never starts a second run. " +

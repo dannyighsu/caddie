@@ -74,8 +74,8 @@ It does **not** apply to:
    new one: `message_session` (by its `conversationId` or code `channel`) queues
    it as that session's next turn and posts it visibly in its channel. Don't
    `post_to_slack` into the channel — the session never hears your own posts —
-   and never `open_session` again for the same ticket, which re-registers the
-   open session instead of talking to it. Write the follow-up as standalone as
+   and don't `open_session` again for the same ticket: while its session is
+   open that is refused, and the refusal names the session to message. Write the follow-up as standalone as
    the brief. Once the session has closed, `message_session` refuses it and new
    work on the ticket is a fresh `open_session`.
 4. **Tell the person** what you handed over and where it went, plus anything you

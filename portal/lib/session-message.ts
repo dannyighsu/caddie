@@ -8,9 +8,9 @@
  * ./slack-inbound drops the bot's messages and ./self-posts drops anything the
  * harness posted, which is correct and stays. So `post_to_slack` into a code
  * channel showed up there and the session never heard it, and calling
- * `open_session` again for the same ticket re-registers the conversation "as
- * the authority" (`finishCodeChannelSession` in ./sessions), which is a reset
- * of a live session's record, not a message to it. On 2026-12-10 a related
+ * `open_session` again for the same ticket re-registered the conversation "as
+ * the authority" — a reset of a live session's record, not a message to it —
+ * and is now refused instead (`gateExistingCodeChannel` in ./session-entry). On 2026-12-10 a related
  * task for an open session had to be pasted into its channel by hand.
  *
  * What this does, in order:
