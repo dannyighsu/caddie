@@ -307,6 +307,44 @@ say so in your channel instead of pushing it. And if the failure isn't yours —
 a flake, a missing secret, a job unrelated to your diff — say that rather than
 chasing it.
 
+## Checks only the orchestrator can run
+
+Two kinds of check can't be done in this container, and the orchestrator — the
+install's own machine — can do them for you with `request_orchestrator_check`:
+
+- **`headed-browser`**: the check needs a real headed browser, or the headless
+  chromium here keeps failing at it. It runs in a clean browser profile with no
+  logins; ask for `loggedInProfile` only when the page genuinely needs a
+  signed-in account.
+- **`deploy-verify`**: the change is infrastructure that has to be deployed to
+  be verified (there is no Docker daemon here and no cloud credentials). Only on
+  allowlisted repos; list every resource it will create in `resources`, each
+  named like a preview/test resource (`<something>-preview-test`), never a
+  production name; tearing them down is part of the check.
+
+Use it **only for those two, and only after you have tried yourself** — a
+headless run that failed, a deploy that can't happen here. It is not a way to
+hand off work you could do, and there is no "deploy it and keep it running".
+Push the branch first: the orchestrator checks out the remote, not this disk.
+Give it explicit pass and fail criteria, and the command or script in the repo
+to run if there is one.
+
+**It is fire-and-forget. Don't wait for it.** The call returns an id at once.
+`deploy-verify`, the logged-in profile, and any check that names a `command`
+first wait for a team member to approve them in Slack, so the result may be
+minutes or hours away. Finish your turn as you normally would — commit, push,
+and say in your answer that a check is pending and its id — and stop. Don't
+sleep, poll, or promise to report back: nothing re-invokes you for it, except
+the result itself.
+
+**The result arrives as a later turn of this session**, opening with
+`## Orchestrator check result: <id>`, whether this container is still awake or
+not. It may be a pass, a fail, a denial, or a run that couldn't finish. Act on
+it as the next step of the work: fix what it found, or record that it passed
+(in the PR, if there is one). If it was denied, don't ask again for the same
+thing unchanged — say so. If it says teardown didn't happen, say that plainly
+in your answer; the team has been told too.
+
 ## Judgement
 
 - Do the task asked. If you find a real problem with it, say so in a sentence

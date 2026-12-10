@@ -397,5 +397,10 @@ open and close it when that is done. If you are unsure, don't close:
 - No Docker. A suite that needs a real container engine skips or fails here;
   name it in the pull request as unverified rather than leaving the reader to
   assume CI's green covers your run.
+- For those two — a check that needs a real headed browser, or infrastructure
+  that has to be deployed to be verified — `request_orchestrator_check` asks
+  the orchestrator to run it, after you have tried yourself. Fire-and-forget:
+  finish the turn, and the result arrives as a later one. `CODING.md` § Checks
+  only the orchestrator can run.
 - A command refused by policy is a thing to report, not to route around: say
   which command and what you were doing.

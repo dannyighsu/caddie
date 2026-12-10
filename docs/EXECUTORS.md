@@ -1008,18 +1008,19 @@ the loopback listener in `containers/runner/server.mjs`, and the poll loop in
 | `react` | yes | marks that same conversation's newest message; strictly less than `reply`, same injected target |
 | `email_team` | yes | reaches the team roster, which the portal resolves |
 | `close_session` | yes | closes the coding session the run **is** — *which* session is supplied by the orchestrator from the run's own record, so a run can end itself and nobody else (MAT-182) |
+| `request_orchestrator_check` | yes | asks for one of a closed set of checks a container can't run (`headed-browser`, `deploy-verify`); the result is delivered to the session the run **is**, supplied from the run's own record. Validated against `harness/orchestrator-checks.json` here *and* at the control API; see § Orchestrator checks |
 | `purge` | no | content deletion |
 | `run`, `schedule`, `trigger` | no | arbitrary agent execution |
 | `introspect` | no | one run reading another run's transcript, and no use case yet |
 
 `BROKERED_ACTIONS` is the list. What the ones on it have in common is that the
 agent cannot name what they act on — the conversation, the roster, the session
-— which is what makes them safe to expose to a container that may be running a
+(and, for a check, the session its result is delivered to) — which is what makes them safe to expose to a container that may be running a
 repository nobody has read.
 
 Capabilities say which side they are on in their own declaration:
-`reply.json`, `email-team.json` and `close-session.json` require
-`brokered-control` and are therefore placeable on `ephemeral`; `egress`,
+`reply.json`, `email-team.json`, `close-session.json` and
+`orchestrator-check.json` require `brokered-control` and are therefore placeable on `ephemeral`; `egress`,
 `email`, `purge` and `introspect` keep requiring `control-api` and stay refused
 there. Moving a capability across means widening the allowlist to match, and
 `control-broker.shipped.test.ts` fails if the two drift apart.
@@ -1056,7 +1057,9 @@ derived on this machine from the run's own conversation.
 - **It is RPC, not fire-and-forget.** `email_team` returns which members it
   reached, so every call carries a `callId` and the answer travels back into
   the container. A call the run ends without an answer to is failed rather than
-  left hanging.
+  left hanging. `request_orchestrator_check` is fire-and-forget *on top of* the
+  RPC: the call's answer is only the acknowledgement and an id, and the result
+  arrives later as a turn (§ Orchestrator checks).
 - **The broker is not a loopback for everything.** It is a short allowlist of
   actions, and widening it is a decision about what a container may make this
   machine do.
@@ -1070,6 +1073,102 @@ derived on this machine from the run's own conversation.
 and `email-team`, and nothing else. It is placeable *because* the broker exists
 — the same profile would have been refused at placement before. See
 `containers/README.md` § Smoke test.
+
+## Orchestrator checks: what a container may ask this machine to do
+
+A container can't drive a real **headed browser**, and can't **deploy
+infrastructure** to verify it — no Docker daemon, no cloud credentials. MAT-179
+ran into the second: the session wrote `verify-preview.mjs` and a five-step
+runbook for a human, then stopped. Those are the same two things AGENTS.md
+names as the only work that genuinely needs the orchestrator, so a session can
+now ask the orchestrator to do them for it.
+
+```
+ container                         orchestrator (broker → control API → portal)
+ ─────────                         ────────────
+ request_orchestrator_check ──►  validated (orchestrator-check.ts), session
+   { kind, repo, branch,          supplied from BrokerScope.sessionChannel,
+     check, passCriteria,         recorded in orchestrator_checks
+     failCriteria, command?,
+     resources?, loggedInProfile? }
+   ◄── { id, status }  ── the container's call ends here; nothing waits
+
+                                  needs approval? ──► approve/deny form in the
+                                                      session's code channel
+                                  approved / needs none ──► a persistent run of
+                                      the install's agent, `orchestrator-check`
+                                      profile and skill; its final text is the result
+                                  denied ──► the denial is the result
+                                  result ──► handleInboundMessage on the session's
+                                      own conversation = its next turn
+```
+
+**Fire-and-forget.** The brokered call answers with an id as soon as the request
+is recorded. Everything after is on the orchestrator's clock; the session is
+told not to wait, and finishes its turn.
+
+**The orchestrator supplies the destination.** Exactly as for `close_session`:
+the tool sends no channel, `ALLOWED_FIELDS` would drop one, and the broker sets
+`slackChannel` from `BrokerScope.sessionChannel`. A run that isn't a
+code-channel session is refused, because the result would have nowhere to land.
+
+**Delivered the way a message in the channel is.** The result is a
+`handleInboundMessage` on the session's conversation, the same delivery a PR
+review or a CI failure takes (`portal/lib/github-handler.ts`). So it steers a
+turn in flight, runs as the next turn on an idle lane, resumes the transcript
+on a container that slept, and is held and run next when the lane can't take it
+(MAT-177). **It is never dropped:** every state is a row in `orchestrator_checks`,
+and the scheduler's tick sweeps it — a finished result not yet delivered is
+delivered, and a check left `running` by a process that no longer exists is
+finished as interrupted (teardown unknown) and *that* is delivered. At-least-once
+across a restart: a duplicate turn is the cost, a dropped one is the bug.
+
+**A closed set of kinds.** `CHECK_KINDS` in
+`harness/src/executor/orchestrator-check.ts` is `headed-browser` and
+`deploy-verify`; anything else is refused with the list. Checks only — there is
+no "deploy it and keep it running". A new kind is a code change, not a config
+edit. Every request must carry the branch, what to check, and explicit pass and
+fail criteria; text fields are capped, and the branch must be a plain name.
+
+### The guardrails
+
+| | `headed-browser` | `deploy-verify` |
+|---|---|---|
+| Repos | any | the allowlist in `harness/orchestrator-checks.json` (reviewable config, case-insensitive) |
+| What it may create | nothing | only the resources it lists in `resources`, each matching a preview/test pattern (`*-preview-test`; `*` is `[a-z0-9-]+`) and never containing a production word (`prod`, `production`, `live`, `main`, `master`) |
+| Human approval | only for `loggedInProfile`, or a `command` (branch code on this machine) | always |
+| Browser | `browser-clean` — a headed Playwright with an in-memory profile — unless `loggedInProfile` was asked for and approved | none |
+| Teardown | — | part of the check; the result must say `Teardown: done`, and if it doesn't the session *and* the channel are warned with the resource names |
+
+The check runs on one of two **profiles**, `orchestrator-check` and
+`orchestrator-check-logged-in`: persistent, and stripped to a browser and the
+shell — no mail, no `egress`, no `reply`, no `purge`, no Linear. The run is
+driven by text a container wrote, so what it can reach is narrowed by the
+profile rather than by asking it nicely; the prompt also fences the request as
+data. `control-broker.shipped.test.ts` asserts both profiles mount exactly one
+browser and nothing else. `browser-clean` declares the `headed-display`
+requirement, so no profile can mount it on a container.
+
+**Approval** is a Block Kit form posted into the session's own code channel —
+the place the person following the session is already watching. Only a click
+that resolves to a team member counts (a guest's click is answered and leaves
+the form open), only on the message the check posted, and only the first:
+Postgres settles the decision atomically. The approver's identity is the
+identity the check runs as.
+
+### Changing it
+
+| What | Where |
+|---|---|
+| The repos deploy-verify may run for, the resource-name patterns | `harness/orchestrator-checks.json` |
+| The kinds, the fields, the validation | `harness/src/executor/orchestrator-check.ts` (shared by the broker and the portal) |
+| Approval, the run, delivery, the sweep | `portal/lib/orchestrator-checks.ts` |
+| What the check run does | `harness/skills/core/orchestrator-check/SKILL.md` and the two profiles in `agent.json` |
+| What sessions are told | `harness/agent/CODING.md` § Checks only the orchestrator can run |
+
+`control-broker.shipped.test.ts` fails if the tool's kinds and fields drift from
+the code, if the config names a kind the code doesn't have, or if a check
+profile gains a capability.
 
 ## Proxied MCP servers: how a container uses a credential it never gets
 
