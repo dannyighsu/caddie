@@ -338,9 +338,11 @@ cp -r harness/agent/.claude ../caddie-preview-test/harness/agent/ 2>/dev/null ||
 cd ../caddie-preview-test/containers/worker && pnpm install --ignore-workspace
 
 # 2. A staging config next to the real one (the image path is relative to it).
-#    Never commit it.
-sed -e 's/^name = "caddie-runner"/name = "caddie-runner-preview-test"/' wrangler.toml > wrangler.staging.toml
-#    …then uncomment `routes` in it: *.preview-test.<zone>/*, zone_name = "<zone>"
+#    The script names the Worker and its container application
+#    caddie-runner-preview-test, sets the preview route, and DROPS the R2
+#    binding: that bucket is production's, and nothing in the check may write
+#    to it. The output is git-ignored.
+node scripts/staging-config.mjs preview-test.<zone> <zone>
 
 # 3. Deploy it, then its secrets
 pnpm dlx wrangler deploy -c wrangler.staging.toml
@@ -349,6 +351,13 @@ pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX -c wrangler.staging.toml   # pr
 pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN  -c wrangler.staging.toml
 pnpm dlx wrangler secret put ACCESS_AUD          -c wrangler.staging.toml
 ```
+
+Deploying needs only the Workers and Containers permissions the production
+deploy already uses. The hostname, certificate and Access steps below need a
+zone on the account and Zero Trust access. To have the orchestrator do them
+instead of a person, its Cloudflare token needs: Zone DNS Edit, SSL and
+Certificates Edit and Workers Routes Edit on that zone, plus Access Apps and
+Policies Edit and Access Service Tokens Edit on the account.
 
 In the dashboard, do the one-time steps above for `*.preview-test.<zone>`
 (certificate, DNS, Access application). Then add a **service token** (Zero Trust
@@ -387,7 +396,9 @@ scripts/verify-preview.mjs --access-only`. Step 1 should then report the
 Worker's own 403, and step 2 fails the same way, which is expected in that
 mode. Put the policies back afterwards.
 
-Tear down: `pnpm dlx wrangler delete -c wrangler.staging.toml`, then remove the
+Tear down: `pnpm dlx wrangler delete -c wrangler.staging.toml` (check the
+`caddie-runner-preview-test` container application went with it; `wrangler
+containers delete` if not), then remove the
 DNS record, Access application, service token and the worktree.
 
 ## What a cloud run can't do yet

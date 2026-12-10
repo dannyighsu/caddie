@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+/**
+ * Writes wrangler.staging.toml for the preview end-to-end check
+ * (containers/README.md, "Verifying previews end to end"):
+ *
+ *   node scripts/staging-config.mjs <preview host suffix> <zone> [name]
+ *   node scripts/staging-config.mjs mat179-preview-test.example.com example.com
+ *
+ * From wrangler.toml, with exactly these differences, so nothing the staging
+ * Worker does can reach a production resource:
+ *
+ *   - the Worker is `<name>` (default caddie-runner-preview-test), so its
+ *     Durable Object namespaces are its own;
+ *   - the container application is named `<name>` too, not the derived
+ *     `<worker>-caddierunner`;
+ *   - the `[[r2_buckets]]` binding is dropped. It is production's dev-env
+ *     snapshot bucket, and the staging Worker (and the agent run it hosts)
+ *     must not be able to write to it. Without it `dev-env` builds in full,
+ *     which the check never needs anyway;
+ *   - the preview route is set to `*.<suffix>/*` on `<zone>`.
+ *
+ * Written next to wrangler.toml because the image path is relative to the
+ * config file. Never commit the output.
+ */
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const [suffix, zone, name = "caddie-runner-preview-test"] = process.argv.slice(2);
+if (!suffix || !zone || !suffix.endsWith(`.${zone}`)) {
+  console.error("usage: staging-config.mjs <preview host suffix> <zone> [name]   (the suffix must be under the zone)");
+  process.exit(2);
+}
+if (!/-preview-test$/.test(name)) {
+  console.error(`refusing the name ${name}: staging resources are named *-preview-test`);
+  process.exit(2);
+}
+
+const dir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const lines = readFileSync(resolve(dir, "wrangler.toml"), "utf-8").split("\n");
+const out = [];
+let skipping = false;
+let renamed = false;
+let containerNamed = false;
+for (const line of lines) {
+  if (skipping) {
+    if (/^bucket_name\s*=/.test(line)) skipping = false;
+    continue;
+  }
+  if (line === "[[r2_buckets]]") {
+    skipping = true;
+    continue;
+  }
+  if (/^name = "caddie-runner"$/.test(line)) {
+    out.push(`name = "${name}"`);
+    renamed = true;
+    continue;
+  }
+  if (line === "[[containers]]") {
+    out.push(line, `name = "${name}"`);
+    containerNamed = true;
+    continue;
+  }
+  if (/^# routes = \[/.test(line) || /^#   \{ pattern = /.test(line) || /^# \]$/.test(line)) continue;
+  out.push(line);
+  // A top-level key: it has to come before the first [table], or TOML files it
+  // under that table. Right after compatibility_date is before all of them.
+  if (/^compatibility_date\s*=/.test(line)) {
+    out.push(`routes = [`, `  { pattern = "*.${suffix}/*", zone_name = "${zone}" },`, `]`);
+  }
+}
+const text = `${out.join("\n").trimEnd()}\n`;
+
+if (!renamed || !containerNamed || !text.includes(`pattern = "*.${suffix}/*"`) || /\[\[r2_buckets\]\]|caddie-dev-env-cache"/.test(text.replace(/^#.*$/gm, ""))) {
+  console.error("wrangler.toml no longer has the shape this script expects; refusing to write a staging config");
+  process.exit(1);
+}
+writeFileSync(resolve(dir, "wrangler.staging.toml"), text);
+console.log(`wrote wrangler.staging.toml: Worker and container app "${name}", route *.${suffix}/* on ${zone}, no R2 binding`);
