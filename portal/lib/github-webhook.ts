@@ -38,6 +38,12 @@
  *     how another PR's merge arrives too) or when its own head moves. So these
  *     become a mergeability *check*, and only a conflict it finds becomes a
  *     turn (see `checkMergeConflicts` in ./github-handler).
+ *
+ * And one thing every `pull_request` event is read for, whatever its action:
+ * a **session marker** in the body (`sessionPrMarker`), which is how the
+ * webhook learns which session a branch belongs to. Such an event carries a
+ * `claim` alongside whatever else it is; an `edited` one with nothing else to
+ * say is a `claim` on its own.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -193,6 +199,67 @@ export function isSessionReply(body: unknown): boolean {
 }
 
 /**
+ * What a coding session puts in the body of every pull request it opens, so
+ * the webhook can learn which session the pull request's `(repo, branch)`
+ * belongs to — **from GitHub, not from the run that pushed it.**
+ *
+ * That independence is the point. The pair used to be learned only when a
+ * turn finished and the portal read the branch off its result, so a turn
+ * orphaned by a redeploy never recorded one, and a session's second pull
+ * request in another repo was never recorded at all (2026-12-09: MAT-188,
+ * MAT-136, MAT-187). GitHub delivers `pull_request` events whatever state the
+ * portal's own runs are in, and the body carries the marker on every one of
+ * them — opened, synchronize, edited, closed.
+ *
+ * The id is the conversation's, which is also its container lane. It is
+ * handed to the session in its run context (`Session marker:`), and the
+ * runner adds it to the session's own open pull requests at the end of every
+ * turn in case the agent didn't — see harness/src/executor/session-marker.ts.
+ * Distinct from `SESSION_REPLY_MARKER`, which marks comments rather than bodies
+ * and names no session.
+ */
+export function sessionPrMarker(conversationId: string): string {
+  return `<!-- caddie-session:${conversationId} -->`;
+}
+
+const SESSION_PR_MARKER_RE =
+  /<!--\s*caddie-session:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*-->/i;
+
+/**
+ * The session a pull request body names, or undefined. A quoted line (`> …`)
+ * doesn't count, as with `isSessionReply`; two different markers name no one,
+ * because guessing between sessions is the one thing routing never does.
+ */
+export function sessionFromPrBody(body: unknown): string | undefined {
+  if (typeof body !== "string" || !body.includes("caddie-session:")) return undefined;
+  const found = new Set<string>();
+  for (const line of body.split("\n")) {
+    if (line.trimStart().startsWith(">")) continue;
+    const match = SESSION_PR_MARKER_RE.exec(line);
+    if (match) found.add(match[1].toLowerCase());
+  }
+  return found.size === 1 ? [...found][0] : undefined;
+}
+
+/**
+ * A pull request whose body names a session: the evidence that its head
+ * `(repo, branch)` is that session's work. Recorded by `recordSessionClaim` in
+ * ./github-handler, which also checks the pull request's author.
+ */
+export interface SessionClaim {
+  /** The conversation id the marker names. */
+  conversationId: string;
+  /** The head repo — where the session pushed. */
+  repo: string;
+  branch: string;
+  /** The repo the pull request is on, and its number, for the log. */
+  prRepo: string;
+  prNumber: number;
+  /** The pull request's author, lowercased. */
+  author?: string;
+}
+
+/**
  * First-delivery-wins over `X-GitHub-Delivery`, so a retry of a delivery we
  * were slow to answer doesn't start a second turn.
  *
@@ -233,6 +300,8 @@ export interface GitHubPullRequest {
   number?: number;
   title?: string;
   html_url?: string;
+  body?: string | null;
+  user?: GitHubUser;
   draft?: boolean;
   head?: { ref?: string; sha?: string };
   base?: { ref?: string };
@@ -367,8 +436,9 @@ export type MergeabilityCheck =
 export type Classification =
   | { kind: "review"; review: ReviewEvent }
   | { kind: "ci"; run: WorkflowRunEvent }
-  | { kind: "closed"; pr: PullRequestClosedEvent }
-  | { kind: "check"; check: MergeabilityCheck }
+  | { kind: "closed"; pr: PullRequestClosedEvent; claim?: SessionClaim }
+  | { kind: "check"; check: MergeabilityCheck; claim?: SessionClaim }
+  | { kind: "claim"; claim: SessionClaim }
   | { kind: "ignored"; reason: string };
 
 /** The `pull_request` actions after which a PR may newly have conflicts. */
@@ -593,16 +663,35 @@ export function classifyEvent(
       const number = pr?.number;
       if (!repo) return ignored("no repository in the payload");
       if (typeof number !== "number") return ignored("no pull request number");
+      const head = pr?.head as { ref?: string; repo?: { full_name?: string } | null } | undefined;
+      const headRepo = text(head?.repo?.full_name) ?? repo;
+
+      // Any pull_request event whose body names a session says whose this
+      // branch is. Learned first, so the routing below can already find it.
+      const claimedBy = sessionFromPrBody(pr?.body);
+      const claimBranch = text(head?.ref);
+      const author = login(pr?.user as GitHubUser | undefined);
+      const claim: SessionClaim | undefined =
+        claimedBy && claimBranch
+          ? {
+              conversationId: claimedBy,
+              repo: headRepo,
+              branch: claimBranch,
+              prRepo: repo,
+              prNumber: number,
+              ...(author && { author }),
+            }
+          : undefined;
 
       if (action === "closed") {
-        const head = pr?.head as { ref?: string; repo?: { full_name?: string } | null } | undefined;
         const branch = text(head?.ref);
         if (!branch) return ignored(`no head branch on ${repo}#${number}`);
         const actor = login((pr?.merged_by ?? p.sender) as GitHubUser | undefined);
         return {
           kind: "closed",
+          ...(claim && { claim }),
           pr: {
-            repo: text(head?.repo?.full_name) ?? repo,
+            repo: headRepo,
             branch,
             prNumber: number,
             merged: pr?.merged === true,
@@ -624,11 +713,14 @@ export function classifyEvent(
       if (action && (MERGEABILITY_ACTIONS.includes(action) || retargeted)) {
         return {
           kind: "check",
+          ...(claim && { claim }),
           // The base repo, not the head: mergeability is read from the PR,
           // which lives where it was opened.
           check: { repo, prNumber: number, cause: `pull_request ${retargeted ? "retargeted" : action}` },
         };
       }
+      // An `edited` body is how the runner's end-of-turn marker arrives.
+      if (claim) return { kind: "claim", claim };
       return ignored(`pull_request action "${action}"`);
     }
 

@@ -216,7 +216,7 @@ test("a repo the allowlist admits by name costs no GitHub lookup", async () => {
 // --- Session lookup across renames ---
 
 function renameDeps(rows: { id: string; external_id: string; repo: string }[]) {
-  const updated: [string, string][] = [];
+  const updated: [string, string, string][] = [];
   const resolved: string[] = [];
   return {
     updated,
@@ -229,8 +229,8 @@ function renameDeps(rows: { id: string; external_id: string; repo: string }[]) {
         resolved.push(repo);
         return ({ "dannyighsu/ignis": REPO } as Record<string, string>)[repo.toLowerCase()];
       },
-      updateRepo: async (id: string, repo: string) => {
-        updated.push([id, repo]);
+      updateRepo: async (id: string, oldRepo: string, repo: string) => {
+        updated.push([id, oldRepo, repo]);
       },
     },
   };
@@ -245,7 +245,9 @@ test("an exact (repo, branch) match needs no rename lookup", async () => {
 test("a session recorded under a repo's old name is found, and re-pointed at the new one", async () => {
   const { deps, updated } = renameDeps([{ id: "s", external_id: "slack:C1", repo: "dannyighsu/ignis" }]);
   assert.equal((await findSessionAcrossRenames(REPO, "b", deps))?.id, "s");
-  assert.deepEqual(updated, [["s", REPO]]);
+  // Only that pair's old name is re-pointed; the session's pairs in other
+  // repos are left as they are.
+  assert.deepEqual(updated, [["s", "dannyighsu/ignis", REPO]]);
 });
 
 test("a session on the same branch of an unrelated repo is not taken", async () => {

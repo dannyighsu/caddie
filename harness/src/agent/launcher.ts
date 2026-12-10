@@ -832,6 +832,18 @@ export function createLauncher(defaultRuntime: AgentRuntime, config: LauncherCon
       );
     }
 
+    // The marker that tells GitHub's webhooks which session a pull request
+    // is, so its review, CI, conflict and merge reach this session however the
+    // turn that opened it ended. See `AgentInput.sessionMarker`.
+    if (input.sessionMarker) {
+      contextLines.push(
+        `Session marker: ${input.sessionMarker} — put this line, exactly, in ` +
+          `the body of every pull request you open, in any repo. It is how ` +
+          `the pull request's reviews, CI and merge find their way back to ` +
+          `this session.`
+      );
+    }
+
     // Universal config: preferences. Part of the agent's own standing context,
     // so a sub-agent run (one that replaced the system prompt) doesn't get it.
     if (isPersonaRun) {

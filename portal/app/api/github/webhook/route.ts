@@ -14,6 +14,9 @@
  * pull request's own updates trigger a mergeability check instead
  * (`checkMergeConflicts`).
  *
+ * Any pull request event whose body carries a session's marker also records
+ * that its branch is the session's (`recordSessionClaim`), first.
+ *
  * Register it as an **organization** webhook, which covers every repo in the
  * org including ones added later, with the webhook secret from Settings → GitHub
  * and these events: "Pull request reviews", "Pull request review comments",
@@ -39,6 +42,7 @@ import {
   handleGitHubReview,
   handlePullRequestClosed,
   handleWorkflowRun,
+  recordSessionClaim,
 } from "@/lib/github-handler";
 import { currentRepoName, pullRequestBranch } from "@/lib/github";
 import { GITHUB } from "@/lib/github-settings";
@@ -86,7 +90,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ status: "duplicate" }, { status: 200 });
   }
 
-  const handled = (() => {
+  // A pull request naming its session in its body is recorded before anything
+  // routes on it, so this same delivery — the merge of a PR whose opening was
+  // missed, say — already finds its session. See `recordSessionClaim`.
+  const claim = "claim" in classified ? classified.claim : undefined;
+  const handled = (claim ? recordSessionClaim(claim) : Promise.resolve(false)).then(() => {
     switch (classified.kind) {
       case "ci":
         return handleWorkflowRun(classified.run);
@@ -96,8 +104,10 @@ export async function POST(request: NextRequest) {
         return checkMergeConflicts(classified.check);
       case "review":
         return handleGitHubReview(classified.review, { lookupBranch: pullRequestBranch });
+      case "claim":
+        return;
     }
-  })();
+  });
   handled.catch((err) => {
     console.error("[GitHub] Handler error:", err);
   });

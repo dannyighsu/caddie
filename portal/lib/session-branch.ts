@@ -15,12 +15,24 @@
  * testing, and they are otherwise two lines buried in the middle of a function
  * that also talks to Slack, Postgres and the launcher. ./messaging and
  * ./portal-run are the parts that do the talking.
+ *
+ * The branch here is the one the *next turn is handed*. Which GitHub events
+ * reach the session is a different record — every `(repo, branch)` pair it
+ * holds, in `session_refs` — and a finished turn is only one of the two ways a
+ * pair is learned (`refAfterRun`); the other is the session's marker on a pull
+ * request, which doesn't need the turn to finish. See ./github-handler.
  */
 
 /** As much of a conversation as these rules need. */
 export interface BranchRecord {
   /** The branch last recorded for this conversation, or null if none is. */
   branch: string | null;
+}
+
+/** As much of a conversation as `refAfterRun` needs. */
+export interface RefRecord {
+  /** The repo the session was opened on, or null if its brief named none. */
+  repo: string | null;
 }
 
 /** As much of a run's result as these rules need. */
@@ -66,4 +78,34 @@ export function branchAfterRun(
   if (!result.branch) return null;
   if (result.branch === conversation.branch) return null;
   return result.branch;
+}
+
+/**
+ * Branches that are never one session's work, whatever a work tree says.
+ *
+ * A turn that only read code ends clean on the default branch and reports it.
+ * Handing that to the next turn is harmless; routing on it is not — every
+ * failing CI run on `main` would become a turn of whichever session last sat
+ * there. The runner's own rescue never leaves work on these (it moves it to
+ * `wip/<lane>`), so nothing a session wrote is lost by refusing them here.
+ */
+const SHARED_BRANCHES = new Set(["main", "master", "develop", "trunk", "HEAD"]);
+
+/**
+ * The `(repo, branch)` pair a finished run proves is this session's, or null.
+ *
+ * The repo is the one the session opened on: the runner reports the branch of
+ * the checkout at the workspace root, which is that repo's clone. Work in any
+ * other repo is learned from its pull request's marker instead, which names
+ * the repo itself. Recorded on every turn that reports a branch, not only when
+ * the branch changed — recording an existing pair is a no-op, and it is what
+ * re-claims a pair another session had taken.
+ */
+export function refAfterRun(
+  conversation: RefRecord,
+  result: BranchResult
+): { repo: string; branch: string } | null {
+  if (!conversation.repo || !result.branch) return null;
+  if (SHARED_BRANCHES.has(result.branch)) return null;
+  return { repo: conversation.repo, branch: result.branch };
 }
