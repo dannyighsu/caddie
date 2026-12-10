@@ -101,6 +101,8 @@ export {
 export {
   loadSecretPolicy,
   loadAgentSecrets,
+  harnessOwnedNames,
+  HARNESS_OWNED_FLOOR,
   provisionRunEnv,
   secretScope,
   hostOnlyRefs,
@@ -228,6 +230,8 @@ export {
   PREVIEW_CONTROL_URL,
   RESERVED_PREVIEW_PORTS,
   DEFAULT_READY_TIMEOUT_MS as DEFAULT_PREVIEW_READY_TIMEOUT_MS,
+  DEV_ENV_SECRETS_FILE,
+  type PreviewSecrets,
   type ExposePreviewRequest,
   type ExposeResult,
   type PreviewInfo,

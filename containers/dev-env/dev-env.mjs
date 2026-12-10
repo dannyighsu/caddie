@@ -5,7 +5,7 @@
  *   dev-env up       start what the manifest asks for, write its env, run setup once
  *   dev-env setup    run the manifest's setup steps again (after a migration, say)
  *   dev-env status   which services are up
- *   dev-env env      print the variables every Bash command now sees
+ *   dev-env env      print the variables every Bash command now sees (secret names, not values)
  *
  * A cloud coding run has no Docker: Cloudflare Containers give it no socket and
  * no privileged mode, so `docker compose up` — how a repo starts its database on
@@ -34,9 +34,32 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-const STATE = "/var/lib/dev-env";
+/** Overridable so the tests can run `dev-env` without touching /var/lib. */
+const STATE = process.env.DEV_ENV_STATE || "/var/lib/dev-env";
 const LOGS = "/var/log/dev-env";
 const ENV_FILE = join(STATE, "env.sh");
+/**
+ * The names — never the values — of the secrets the manifest listed, which of
+ * them this run has, and which it doesn't. The runner reads it when it starts a
+ * preview (harness/src/executor/preview.ts) and copies those names' values from
+ * its own environment, so no value is ever written to disk here.
+ */
+const SECRETS_FILE = join(STATE, "secrets.json");
+/** Where the committed export policy is, for the names a manifest may never list. */
+const HARNESS_ROOT = process.env.HARNESS_ROOT || "/caddie/harness";
+/**
+ * Names the runner owns that aren't in `secrets.json`: its own bearer token,
+ * the control broker's address, and git's other spelling of the token. Kept in
+ * step with `HARNESS_OWNED_FLOOR` in harness/src/executor/secrets.ts.
+ */
+const HARNESS_OWNED_FLOOR = [
+  "EXECUTOR_TOKEN",
+  "CADDIE_CONTROL_URL",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+];
 const MANIFEST = ".caddie/dev-env.json";
 const IMAGE_POSTGRES = "/etc/dev-env/postgres-image";
 /** Where kept snapshots live — the Worker's R2-backed cache. Unset: no cache. */
@@ -87,7 +110,7 @@ function loadManifest(root) {
     fail(`${MANIFEST} is not valid JSON: ${err.message}`);
   }
   if (!isObject(manifest)) fail(`${MANIFEST} must be an object`);
-  only(manifest, ["$comment", "services", "env", "setup"], MANIFEST);
+  only(manifest, ["$comment", "services", "env", "secrets", "setup"], MANIFEST);
 
   const services = manifest.services ?? {};
   if (!isObject(services)) fail(`${MANIFEST}: services must be an object`);
@@ -104,6 +127,8 @@ function loadManifest(root) {
     if (typeof value !== "string") fail(`${MANIFEST}: env.${key} must be a string`);
   }
 
+  const secrets = checkSecrets(manifest.secrets ?? [], env);
+
   const setup = (manifest.setup ?? []).map((step, i) => {
     const where = `${MANIFEST} setup[${i}]`;
     if (typeof step === "string") step = { run: step };
@@ -118,7 +143,59 @@ function loadManifest(root) {
   });
 
   const hash = createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 16);
-  return { root, services, env, setup, hash };
+  return { root, services, env, secrets, setup, hash };
+}
+
+/**
+ * The names of the harness's own credentials and variables, which a manifest
+ * may never ask to have passed to an app: the committed `harness/secrets.json`
+ * `exportable` and `harnessProvided`, plus the runner's own. Only the committed
+ * file — an install's `secrets.local.json` is exactly where the secrets a repo
+ * *should* name are added. Unreadable is a refusal, not an empty list: this is
+ * the check standing between a repo's manifest and the install's model token.
+ */
+function harnessOwnedNames() {
+  const path = join(HARNESS_ROOT, "secrets.json");
+  let policy;
+  try {
+    policy = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (err) {
+    fail(
+      `${MANIFEST} lists secrets, but the harness's own names can't be read from ${path} ` +
+        `(${err.message}) — so nothing can be checked against them and nothing was started.`
+    );
+  }
+  return new Set([
+    ...HARNESS_OWNED_FLOOR,
+    ...Object.keys(isObject(policy?.exportable) ? policy.exportable : {}),
+    ...(Array.isArray(policy?.harnessProvided) ? policy.harnessProvided : []),
+  ]);
+}
+
+/**
+ * `secrets`: names of values the run already has in its environment — what
+ * the install exports to cloud runs (harness/secrets.local.json) — that the
+ * repo wants its app to have too. Names only: the repo never holds a value.
+ */
+function checkSecrets(secrets, env) {
+  if (!Array.isArray(secrets) || secrets.some((name) => typeof name !== "string")) {
+    fail(`${MANIFEST}: secrets must be a list of variable names`);
+  }
+  if (secrets.length === 0) return [];
+  const owned = harnessOwnedNames();
+  for (const name of secrets) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) fail(`${MANIFEST}: secrets: "${name}" is not a variable name`);
+    if (Object.hasOwn(env, name)) fail(`${MANIFEST}: ${name} is in both env and secrets — a value comes from one or the other`);
+    if (owned.has(name)) {
+      fail(
+        `${MANIFEST}: secrets lists ${name}, which belongs to the harness (harness/secrets.json). ` +
+          `A harness credential never reaches the repo's app, whatever the manifest says. ` +
+          `Remove it; if the app needs a credential of its own, the install exports one under ` +
+          `another name in harness/secrets.local.json.`
+      );
+    }
+  }
+  return [...new Set(secrets)];
 }
 
 /**
@@ -345,15 +422,47 @@ function shellQuote(value) {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function writeEnv(env) {
+function writeEnv(manifest) {
   mkdirSync(STATE, { recursive: true });
   const lines = [
     "# Written by `dev-env up` from the repo's .caddie/dev-env.json. Sourced by",
     "# every bash in this container through BASH_ENV.",
-    ...Object.entries(env).map(([k, v]) => `export ${k}=${shellQuote(v)}`),
+    ...Object.entries(manifest.env).map(([k, v]) => `export ${k}=${shellQuote(v)}`),
     "",
   ];
   writeFileSync(ENV_FILE, lines.join("\n"));
+  return writeSecrets(manifest.secrets);
+}
+
+/**
+ * Settle the manifest's `secrets` against this process's environment — what
+ * the run was given by the install's export policy — and record the outcome.
+ *
+ * Only names go to disk. The values are already where they need to be: in the
+ * environment every Bash command and setup step inherits from the agent, and
+ * in the runner's, which copies the passed names into a preview it starts. So
+ * there is no file of values to protect, to leak through a snapshot, or to
+ * outlive the run that was entitled to it.
+ *
+ * A listed name the run doesn't have is a warning, not a refusal: the repo is
+ * shared by installs that export different things, and one without staging
+ * keys still wants its tests.
+ */
+function writeSecrets(listed) {
+  const passed = listed.filter((name) => typeof process.env[name] === "string" && process.env[name] !== "");
+  const unavailable = listed.filter((name) => !passed.includes(name));
+  writeFileSync(SECRETS_FILE, `${JSON.stringify({ listed, passed, unavailable }, null, 2)}\n`);
+  return { passed, unavailable };
+}
+
+function reportSecrets({ passed, unavailable }) {
+  if (passed.length) log(`secrets: passing ${passed.join(", ")} to setup and previews (values not shown)`);
+  for (const name of unavailable) {
+    log(
+      `warning: secret ${name} is unavailable — the manifest lists it but this run wasn't given it. ` +
+        `The install exports it by naming it in harness/secrets.local.json; until then whatever needs it won't work.`
+    );
+  }
 }
 
 /** Seconds since `start`, for the timing lines `up` and `setup` print. */
@@ -627,8 +736,9 @@ async function up({ forceSetup, cache }) {
     console.log(`[dev-env] ${name}: ${outcome} in ${since(start)}`);
   }
 
-  writeEnv(manifest.env);
+  const secrets = writeEnv(manifest);
   console.log(`[dev-env] env: ${Object.keys(manifest.env).length} variables in ${ENV_FILE}`);
+  reportSecrets(secrets);
 
   const stamp = join(STATE, `setup-${manifest.hash}`);
   if (forceSetup || !existsSync(stamp)) {
@@ -644,6 +754,19 @@ async function status() {
     console.log(`${name}: ${(await service.status()) ? "up" : "down"}`);
   }
   console.log(`env: ${existsSync(ENV_FILE) ? ENV_FILE : "not written"}`);
+  const secrets = readSecretsRecord();
+  if (secrets) {
+    console.log(`secrets passed: ${secrets.passed.join(", ") || "none"}`);
+    if (secrets.unavailable.length) console.log(`secrets unavailable: ${secrets.unavailable.join(", ")}`);
+  }
+}
+
+function readSecretsRecord() {
+  try {
+    return JSON.parse(readFileSync(SECRETS_FILE, "utf-8"));
+  } catch {
+    return null;
+  }
 }
 
 const USAGE = `usage: dev-env <up | setup | status | env> [--no-cache]
@@ -668,14 +791,21 @@ async function main(argv) {
       return up({ forceSetup: false, cache });
     case "setup": {
       const manifest = loadManifest(repoRoot());
-      writeEnv(manifest.env);
+      reportSecrets(writeEnv(manifest));
       return runSetup(manifest, { cache });
     }
     case "status":
       return status();
     case "env":
       if (!existsSync(ENV_FILE)) fail("no dev environment yet — run `dev-env up`");
-      return process.stdout.write(readFileSync(ENV_FILE, "utf-8"));
+      process.stdout.write(readFileSync(ENV_FILE, "utf-8"));
+      {
+        const secrets = readSecretsRecord();
+        if (secrets?.passed.length) {
+          console.log(`# From the run's environment, values not shown: ${secrets.passed.join(" ")}`);
+        }
+      }
+      return;
     default:
       console.log(USAGE);
       process.exitCode = command ? 2 : 0;

@@ -273,9 +273,12 @@ browser ──► Cloudflare Access (wildcard app) ──► Worker, preview hos
   are marked withdrawn, so a fresh instance of the lane never serves whatever
   happens to be on that port until the session exposes it again.
 - **What the app sees:** the runner's environment minus credentials (the
-  executor token, the model credential, `GH_TOKEN` and anything named like a
-  token, key, secret or password), plus the dev environment's variables through
-  `BASH_ENV`, `PORT`, `HOST=0.0.0.0`, and `PREVIEW_URL` (for `APP_URL`). The
+  executor token, the model credential, `GH_TOKEN`, every secret provisioned to
+  the run, and anything named like a token, key, secret or password), plus the
+  dev environment's variables through `BASH_ENV`, `PORT`, `HOST=0.0.0.0`, and
+  `PREVIEW_URL` (for `APP_URL`). The one way back in for a run secret is the
+  repo's `.caddie/dev-env.json` `secrets` list, and a harness-owned name is
+  refused even there ([docs/DEV-ENV.md](../docs/DEV-ENV.md#secrets)). The
   app has to listen on 0.0.0.0: the Worker reaches it on the container's
   interface, not loopback.
 

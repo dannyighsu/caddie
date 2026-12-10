@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "harness/**"
+      - "containers/dev-env/**"
       - "pnpm-lock.yaml"
 
 jobs:

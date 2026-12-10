@@ -194,6 +194,39 @@ vault-pull` sets an install's export policy up on a new machine along with the
 secrets it governs. A machine that has the secrets but not this file exports
 none of them — and does it silently, which is the failure worth routing around.
 
+#### Handing an exported secret to the app under work
+
+Exporting a secret puts it in the run's environment — the agent's shell — and
+no further. A repo's app, started as a preview, gets none of the run's secrets
+unless the repo's `.caddie/dev-env.json` lists the name under `secrets`. So an
+app reaching a real service takes both halves: the install exports the name,
+here, and the repo names it, there. Neither alone does anything, and a repo
+that lists a name an install doesn't export gets a warning, not a failure.
+
+For staging Bedrock keys that a chat-behaviour preview needs, the install adds
+to `harness/secrets.local.json`:
+
+```json
+{
+  "exportable": {
+    "BEDROCK_ACCESS_KEY_ID": "Staging Bedrock keys, so a coding session's preview can exercise the app's model calls.",
+    "BEDROCK_SECRET_ACCESS_KEY": "Staging Bedrock keys, so a coding session's preview can exercise the app's model calls.",
+    "BEDROCK_REGION": "Region for the staging Bedrock keys."
+  }
+}
+```
+
+with the values in `harness/agent/.env` (`AGENT_BEDROCK_…` in the vault), and
+the repo's manifest says:
+
+```json
+{ "secrets": ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "BEDROCK_REGION"] }
+```
+
+The names in the committed `secrets.json` — the model credential and
+`GH_TOKEN` among them — are the harness's own, and a manifest that lists one is
+refused. The rest is [DEV-ENV.md § Secrets](DEV-ENV.md#secrets).
+
 What this does **not** add is a way for an install to *remove* a committed
 export. There is no need yet: the two names in `secrets.json` are the ones
 every cloud run requires, and an install that withholds its model credential
@@ -951,7 +984,10 @@ behind Cloudflare Access, and a request for a lane that isn't running gets an
 "asleep" page rather than a cold start. Previews live only while the container
 is awake and do not count as activity toward `sleepAfter`, so they never keep a
 container up. The route, the Access setup and the lifecycle are in
-[containers/README.md](../containers/README.md), "Preview URLs" (MAT-179).
+[containers/README.md](../containers/README.md), "Preview URLs" (MAT-179). The
+app gets none of the run's secrets except those the repo's dev-env manifest
+lists under `secrets`, and never a harness-owned one
+([DEV-ENV.md § Secrets](DEV-ENV.md#secrets)).
 
 ## Relay: how a cloud run answers a person
 
