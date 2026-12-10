@@ -218,18 +218,31 @@ showing it finished.
 ## Showing a UI change
 
 A reviewer reading a diff of markup and styles cannot see what the screen now
-looks like. When your change alters something visible, **put a picture of it in
-the pull request.** The container has a headless chromium for exactly this.
+looks like. When your change alters something a person would see or use in a
+browser, do two things **by default, without being asked**:
 
-Not for every change: a refactor, a migration, a backend fix, a test — nothing
-to show, so don't manufacture one. The test is whether a person reviewing this
-would otherwise have to check the branch out and run it to see what you did.
+1. **Expose a running preview** of the branch and give its URL to the person —
+   in the pull request *and* in your reply (§ A running preview). It is how they
+   try the change without checking anything out.
+2. **Put a picture of it in the pull request** (§ Taking the shot). The preview
+   dies with this container; the screenshot is the record that survives.
+
+"Visible" is broad: layout, styling, copy, a new page or form, a flow, and
+behaviour a person reaches through the UI — a chat answer, a validation
+message, what a button now does. Not for every change: a refactor with no
+visible effect, a migration, a backend-only fix, a library, a CLI, a test —
+nothing to show, so don't manufacture one. The test is whether a person
+reviewing this would otherwise have to check the branch out and run it to see
+what you did. When unsure, expose it: an unused preview costs nothing.
 
 ### Taking the shot
 
-Bring the app up the way the repo says — `dev-env up` first if there's a
-manifest, then its own dev-server command — and wait for it to answer before
-you shoot, rather than sleeping a guess:
+If you are also exposing a preview — and for a visible change you are — expose
+it **first** and shoot against `http://127.0.0.1:<port>/`: the preview's
+server is already the app, and a dev server you start from Bash on the same port
+makes `expose_preview` refuse. Otherwise bring the app up the way the repo says
+— `dev-env up` first if there's a manifest, then its own dev-server command —
+and wait for it to answer before you shoot, rather than sleeping a guess:
 
 ```bash
 pnpm dev >/tmp/dev.log 2>&1 &
@@ -312,19 +325,59 @@ gh repo view --json isPrivate --jq .isPrivate
 
 ### A running preview
 
-When clicking through the app says more than a screenshot — a flow, a form, a
-change across several pages — expose it with **`expose_preview`** (port + the
-command that starts it in the foreground) and put the URL in the pull request.
-The runner owns that process, so it keeps serving after your turn ends; don't
-start the server from Bash yourself, and make it listen on `0.0.0.0` on
-`$PORT`. `$PREVIEW_URL` is the public address if the app needs its own origin.
-Bring up `dev-env` first if it needs a database.
+`expose_preview` runs the app in this container and puts it at a private URL —
+`https://<id>-preview.<zone>/`, behind the team's Cloudflare Access login — that
+the person opens in their own browser. For a visible change it is the default,
+not an extra.
 
-It lives only while this container is awake. It does not keep the container
-up, and after a sleep the link shows an "asleep" page until you are asked to
-bring it back — which you do by calling `expose_preview` again (same port, same
-URL). Say that next to the link. A screenshot is still the record that
-survives; a preview is the thing to click while the session is live.
+**Bring it up:**
+
+1. **Find how the repo runs its app**: its README, `package.json` scripts, a
+   `Procfile`, the e2e config. Use the repo's own dev-server command; don't
+   invent one.
+2. **`dev-env up` first** if the repo has `.caddie/dev-env.json` — that is the
+   database and services. Its result's `secrets` lists the secrets the app will
+   get. A secret the manifest doesn't list never reaches a preview, even when
+   your own shell has it, so an app that calls a real service (a model API, a
+   payments sandbox) needs the name in the manifest *and* exported by the
+   install. If that's missing, say which feature it breaks rather than working
+   around it.
+3. **`expose_preview(port, command)`** with the foreground start command. It
+   must listen on `0.0.0.0` on `$PORT` (pass `--host 0.0.0.0`, `--hostname
+   0.0.0.0` or the framework's equivalent), and if the app needs to know its
+   own origin, point `APP_URL` or the like at `$PREVIEW_URL`. Don't start the
+   server from Bash: the runner owns this process so it outlives your turn.
+4. **Check it serves what you changed**, against `http://127.0.0.1:<port>/`
+   and the routes you touched. You can't open the public URL yourself, because
+   Access is in front of it. A page that only shows an error is not a preview.
+
+**Give it to the person.** The full URL goes in the pull request **and in your
+reply**. Link straight to what changed (`https://<id>-preview.<zone>/settings/billing`,
+not only the root), and add what they need to get in:
+
+- they sign in to Access with their team email the first time;
+- if the app has its own login, the seeded test account to use (from the
+  repo's seeds or e2e fixtures), never a real person's;
+- how long it lasts. In the reply, something like: *"Preview:
+  <url> — live while this session is active and for up to an hour after my
+  last turn. If it says it's asleep, reply here and I'll bring it back."*
+
+**Keeping it current.** A dev server with hot reload picks up your next commit
+on its own. A built or production-mode server doesn't: call `expose_preview`
+again on the same port after changing the code. It restarts the app and keeps
+the URL.
+
+**Lifetime.** It lives only while this container is awake. Someone using it
+keeps the container up for at most an hour after your last turn. After that,
+or 15 minutes after nobody has used it, the container sleeps and the link shows
+an "asleep" page. When you're asked to bring it back, run `dev-env up` again if
+needed and call `expose_preview` on the same port. The URL doesn't change, so
+links already in the pull request work again.
+
+**When it can't run here** — it needs a service or credential this container
+doesn't have, or the repo has no way to run its UI locally — say so in the
+reply and the pull request: what you tried and what's missing. Then fall back
+to screenshots. Don't present a broken preview as a working one.
 
 ## Opening the pull request
 

@@ -15,8 +15,9 @@
  * Bash belongs to the turn, and a preview has to outlive the turn that made it.
  *
  * The URL sits behind Cloudflare Access, is stable for this session's lane and
- * port, and serves only while the container is awake. Preview traffic does not
- * keep the container awake. MAT-179; containers/README.md, "Preview URLs".
+ * port, and serves only while the container is awake. Someone using the preview
+ * keeps the container awake for up to an hour after the session's own last turn,
+ * no longer. MAT-179; containers/README.md, "Preview URLs".
  *
  * Env:
  *   CADDIE_CONTROL_URL — the runner's loopback control endpoint. Set only on
@@ -43,9 +44,9 @@ const tools = [
       "The app MUST listen on 0.0.0.0, not just localhost, or the URL can't reach it — pass `--host 0.0.0.0` (or the framework's equivalent) if it doesn't honour HOST. " +
       "Credentials in the runner's environment (tokens, keys, the run's secrets) are withheld from the app, except secrets the repo's .caddie/dev-env.json lists under `secrets` — run `dev-env up` first and the result's `secrets` names what was passed. Harness tokens (GH_TOKEN, the model credential) never pass. " +
       "Returns the URL once the port accepts connections. Calling it again for the same port restarts the app and keeps the same URL. " +
-      "LIFETIME: the preview lives only while this container is awake and dies with it on the normal idle timeout — it does NOT keep the container awake, and that is intended. " +
+      "LIFETIME: the preview lives only while this container is awake. Someone using it keeps the container awake for up to an hour after your last turn; after that (or 15 minutes after nobody has used it) the container sleeps and the preview goes with it. " +
       "The URL stays the same for this session and port; after a sleep it shows an 'asleep' page until you are asked to bring it back up, which you do by calling this again. " +
-      "Say that when you share the link (e.g. in the PR description).",
+      "Say that when you share the link — in the PR description and in your reply.",
     inputSchema: {
       type: "object",
       properties: {

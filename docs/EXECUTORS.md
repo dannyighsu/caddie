@@ -990,8 +990,10 @@ previews and no other host on the zone. DNS has no partial wildcards, so the
 zone carries a proxied `*.<zone>` record, which makes any made-up name on the
 zone resolve to Cloudflare and answer 522; hosts with their own records are
 unaffected. Previews live only while the container
-is awake and do not count as activity toward `sleepAfter`, so they never keep a
-container up. The route, the Access setup and the lifecycle are in
+is awake. Preview traffic counts as activity toward `sleepAfter` only for
+`PREVIEW_KEEP_AWAKE_MINUTES` (default 60) after the session's own last
+activity, so a reviewer can use one for up to an hour after the last turn and
+an abandoned tab can't hold a lane forever. The route, the Access setup and the lifecycle are in
 [containers/README.md](../containers/README.md), "Preview URLs" (MAT-179). The
 app gets none of the run's secrets except those the repo's dev-env manifest
 lists under `secrets`, and never a harness-owned one

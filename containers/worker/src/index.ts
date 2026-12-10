@@ -29,6 +29,9 @@
  * (`<id><PREVIEW_HOST_SUFFIX>`, e.g. `<id>-preview.example.com`) carries a coding session's running app to a
  * reviewer's browser. It skips the bearer check, requires a Cloudflare Access
  * token instead, and never starts a container — see ./preview.ts and MAT-179.
+ * Its traffic keeps a running container awake only for
+ * `PREVIEW_KEEP_AWAKE_MINUTES` (default 60) after the session's own last
+ * activity, so an open tab can't hold a lane forever.
  */
 
 import { DurableObject } from "cloudflare:workers";
@@ -42,6 +45,8 @@ import {
   previewFetch,
   previewHostSuffix,
   previewIdFromHost,
+  previewKeepAwakeMs,
+  previewKeepsAwake,
   previewUrl,
   validPreviewPort,
   type PreviewEntry,
@@ -106,18 +111,56 @@ export class CaddieRunner extends Container<Env> {
     };
   }
 
+  /** When the session itself last reached this lane; mirrors `SESSION_ACTIVITY_KEY`. */
+  private lastSessionActivity: number | undefined;
+
   /**
    * Preview traffic is answered by `previewFetch`, which reaches the running
    * instance's port directly and has no path that starts one. Everything else
-   * is the library's `fetch`, which does start one — that is how a run begins.
+   * is the library's `fetch`, which does start one — that is how a run begins —
+   * and is the session's own activity, which is what lets preview traffic keep
+   * the lane awake for `PREVIEW_KEEP_AWAKE_MINUTES` after it.
    */
   override async fetch(request: Request): Promise<Response> {
     const id = request.headers.get(PREVIEW_ID_HEADER);
-    if (id === null) return super.fetch(request);
+    if (id === null) {
+      await this.noteSessionActivity();
+      return super.fetch(request);
+    }
     const entry = PREVIEW_ID_PATTERN.test(id)
       ? await this.ctx.storage.get<PreviewEntry>(previewKey(id))
       : undefined;
+    const keepAwake = previewKeepsAwake({
+      running: this.ctx.container?.running ?? false,
+      entry,
+      request,
+      lastSessionActivity: await this.sessionActivity(),
+      now: Date.now(),
+      keepAwakeMs: previewKeepAwakeMs(this.env.PREVIEW_KEEP_AWAKE_MINUTES),
+    });
+    if (keepAwake) this.renewActivityTimeout();
     return previewFetch(this.ctx.container, entry, request);
+  }
+
+  /**
+   * Records that the session (the orchestrator's run traffic) reached this
+   * lane. Kept in storage as well as memory so the cap survives the object
+   * being evicted while its container runs; written at most once a minute,
+   * since a run's polls arrive every few seconds and the cap is in minutes.
+   */
+  private async noteSessionActivity(): Promise<void> {
+    const now = Date.now();
+    const previous = this.lastSessionActivity;
+    this.lastSessionActivity = now;
+    if (previous !== undefined && now - previous < 60_000) return;
+    await this.ctx.storage.put(SESSION_ACTIVITY_KEY, now).catch((err: unknown) => {
+      console.log(`[CaddieRunner] couldn't record session activity: ${err}`);
+    });
+  }
+
+  private async sessionActivity(): Promise<number | undefined> {
+    this.lastSessionActivity ??= await this.ctx.storage.get<number>(SESSION_ACTIVITY_KEY);
+    return this.lastSessionActivity;
   }
 
   /**
@@ -217,6 +260,9 @@ export class CaddieRunner extends Container<Env> {
 
 /** Durable Object storage key for the record `onStop` leaves. */
 const LAST_STOP_KEY = "lastStop";
+
+/** Durable Object storage key for when the session itself last reached the lane. */
+const SESSION_ACTIVITY_KEY = "lastSessionActivity";
 
 /** A lane's own record of its previews: `preview:<id>` -> `PreviewEntry`. */
 const PREVIEW_KEY_PREFIX = "preview:";
@@ -373,6 +419,13 @@ interface Env {
   ACCESS_TEAM_DOMAIN?: string;
   /** The Audience (AUD) tag of the Access application on the preview hostname. */
   ACCESS_AUD?: string;
+  /**
+   * Minutes after the session's own last activity during which preview traffic
+   * still keeps the lane awake. Optional: unset is 60, `0` means preview
+   * traffic never does. Staging sets it low so the end-to-end check can see
+   * both sides of the cap (containers/README.md).
+   */
+  PREVIEW_KEEP_AWAKE_MINUTES?: string;
   /**
    * Where `dev-env` keeps its snapshots. Optional: without it every snapshot
    * request is a 503 and setup simply runs in full. See `[[r2_buckets]]` in

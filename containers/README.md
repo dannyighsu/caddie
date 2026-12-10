@@ -292,17 +292,21 @@ browser ──► Cloudflare Access (wildcard app) ──► Worker, preview hos
   runner's child in its own process group — not the turn's — so it keeps
   serving after the turn ends. Calling it again on the same port restarts the
   app; `stop_preview` stops it. Logs are in `/tmp/caddie-previews/`.
-- **It dies with the container.** Previews are never a reason to keep a
-  container awake. When the lane sleeps on its normal `sleepAfter`, the process
-  goes with it and the URL answers "This preview is asleep — ask the session to
-  bring it back up".
-- **Preview traffic does not count toward `sleepAfter`.** Decided, not an
-  accident: the proxy goes to the port below the library's
-  `renewActivityTimeout()`. If it counted, an open browser tab — and a dev
-  server's HMR socket pings forever — would keep a finished session's
-  container, and one of `max_instances` lanes, awake indefinitely. The
-  session's own turns keep the container awake exactly as before, and a
-  reviewer who wants the preview back asks the session, which is a turn.
+- **It dies with the container.** When the lane sleeps on its `sleepAfter`,
+  the process goes with it and the URL answers "This preview is asleep — ask
+  the session to bring it back up".
+- **Preview traffic keeps the container awake, within a cap.** A preview
+  request to a running lane renews `sleepAfter` only while the session's own
+  last activity (the orchestrator's run traffic) is less than
+  `PREVIEW_KEEP_AWAKE_MINUTES` ago — 60 by default, `0` to turn it off. So a
+  reviewer clicking through a preview keeps it up for up to an hour after the
+  session's last turn, and the lane then sleeps 15 minutes after the cap. An
+  uncapped renewal would let an open tab keep a finished session's container,
+  and one of `max_instances` lanes, awake indefinitely. WebSocket upgrades
+  never count: a dev server's HMR socket reconnects with nobody looking. The
+  rule is `previewKeepsAwake` in `worker/src/preview.ts`. It renews a running
+  container's timer and never starts one; a reviewer who wants a sleeping
+  preview back asks the session, which is a turn.
 - **The URL is stable** for the lane and port: one id per (lane, port), kept
   in the lane's Durable Object storage, so a link in a PR description works
   again once the session re-exposes it. When an instance stops, its previews
@@ -403,6 +407,7 @@ pnpm dlx wrangler secret put EXECUTOR_TOKEN      -c wrangler.staging.toml   # a 
 pnpm dlx wrangler secret put PREVIEW_HOST_SUFFIX -c wrangler.staging.toml   # -preview-test.<zone>
 pnpm dlx wrangler secret put ACCESS_TEAM_DOMAIN  -c wrangler.staging.toml
 pnpm dlx wrangler secret put ACCESS_AUD          -c wrangler.staging.toml
+pnpm dlx wrangler secret put PREVIEW_KEEP_AWAKE_MINUTES -c wrangler.staging.toml   # 5, so step 6 sees both sides of the cap
 ```
 
 Staging previews are `<id>-preview-test.<zone>`: first-level like
@@ -429,6 +434,7 @@ WORKER_URL=https://caddie-runner-preview-test.<sub>.workers.dev \
 EXECUTOR_TOKEN=<the staging token> CLAUDE_CODE_OAUTH_TOKEN=<…> \
 PREVIEW_HOST_SUFFIX=-preview-test.<zone> \
 ACCESS_CLIENT_ID=<…> ACCESS_CLIENT_SECRET=<…> \
+PREVIEW_KEEP_AWAKE_MINUTES=5 \
 node scripts/verify-preview.mjs
 ```
 
@@ -444,8 +450,10 @@ checks, printing PASS/FAIL for each:
 - Access credentials are stripped, and no runner secrets are in the app's
   environment.
 - A WebSocket upgrade passes through.
-- Hitting the URL once a minute does **not** stop the lane sleeping (about 15
-  minutes, so the whole run takes 20–25).
+- Hitting the URL once a minute keeps the lane up past its 15-minute
+  `sleepAfter`, and stops keeping it up once `PREVIEW_KEEP_AWAKE_MINUTES` has
+  run out since the session's last activity. With the staging value of 5 the
+  whole run takes 25–30 minutes.
 - Once the lane sleeps, the URL shows the asleep page, and five more requests
   leave the lane asleep. `GET /lane/state` reads this from the Durable Object
   without starting anything.
