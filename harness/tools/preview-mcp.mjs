@@ -41,7 +41,7 @@ const tools = [
       "The RUNNER starts and owns the process, so it keeps serving after your turn ends — do not start the server from Bash yourself (a backgrounded Bash process belongs to your turn, and anything already on the port makes this refuse). " +
       "Bring up the dev environment first (`dev-env up`) if the app needs its database. The command runs with `bash -lc` in the repo, with PORT set to the port, PREVIEW_URL set to the public URL (use it for APP_URL or similar), HOST=0.0.0.0, and the dev environment's variables. " +
       "The app MUST listen on 0.0.0.0, not just localhost, or the URL can't reach it — pass `--host 0.0.0.0` (or the framework's equivalent) if it doesn't honour HOST. " +
-      "Credentials in the runner's environment (tokens, keys) are withheld from the app; pass anything it genuinely needs in `env`. " +
+      "Credentials in the runner's environment (tokens, keys, the run's secrets) are withheld from the app, except secrets the repo's .caddie/dev-env.json lists under `secrets` — run `dev-env up` first and the result's `secrets` names what was passed. Harness tokens (GH_TOKEN, the model credential) never pass. " +
       "Returns the URL once the port accepts connections. Calling it again for the same port restarts the app and keeps the same URL. " +
       "LIFETIME: the preview lives only while this container is awake and dies with it on the normal idle timeout — it does NOT keep the container awake, and that is intended. " +
       "The URL stays the same for this session and port; after a sleep it shows an 'asleep' page until you are asked to bring it back up, which you do by calling this again. " +

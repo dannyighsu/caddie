@@ -27,7 +27,13 @@
  *
  * **What the app is given.** The runner's environment minus credentials: the
  * executor token, the model credential and the run's secrets stay out of a
- * process that serves the branch to browsers. The dev environment's variables
+ * process that serves the branch to browsers. The exception is the secrets the
+ * repo's `.caddie/dev-env.json` lists under `secrets` and the run was actually
+ * given: `dev-env up` records their names (never values) in
+ * `/var/lib/dev-env/secrets.json`, and this copies those names' values from
+ * the runner's own environment. A harness-owned name (`harnessOwnedNames` in
+ * ./secrets.ts) is refused there even if the record names it — `dev-env`
+ * refuses it first, and this is the second lock. The dev environment's variables
  * still arrive, because the command runs in bash and `BASH_ENV` sources them
  * (containers/dev-env/bash-env.sh). `PORT` is the preview's port and
  * `PREVIEW_URL` its public address, for an app that needs to know its own
@@ -41,6 +47,7 @@ import { createWriteStream } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { resolve } from "node:path";
+import { HARNESS_OWNED_FLOOR } from "./secrets.js";
 
 /** What the Worker answers a registration with. */
 export interface PreviewRegistration {
@@ -62,6 +69,8 @@ export interface ExposePreviewRequest {
 
 export interface PreviewInfo {
   port: number;
+  /** Secrets passed through because the repo's dev-env manifest listed them. Names only. */
+  secrets: string[];
   url: string;
   command: string;
   cwd: string;
@@ -90,6 +99,17 @@ export interface PreviewManagerConfig {
   pollMs?: number;
   /** How long a stopped app gets between SIGTERM and SIGKILL. */
   killGraceMs?: number;
+  /**
+   * Names of the run's provisioned secrets — the agent's materialized `.env`.
+   * Withheld from the app unless the dev-env manifest listed them, whatever
+   * they are named. Unset, only the name patterns and the harness's own names
+   * are withheld.
+   */
+  runSecretNames?: () => Promise<Iterable<string>>;
+  /** Where `dev-env up` records which secrets the manifest listed. */
+  devEnvSecretsFile?: string;
+  /** Names that never pass, listed or not. Defaults to `HARNESS_OWNED_FLOOR`. */
+  harnessOwned?: ReadonlySet<string>;
 }
 
 /** The plain-HTTP host the Worker intercepts. Never leaves Cloudflare. */
@@ -101,19 +121,42 @@ export const RESERVED_PREVIEW_PORTS: ReadonlySet<number> = new Set([8080, 8081])
 export const DEFAULT_READY_TIMEOUT_MS = 180_000;
 const MAX_READY_TIMEOUT_MS = 600_000;
 
+/** What `dev-env up` writes: the manifest's `secrets`, by name. */
+export const DEV_ENV_SECRETS_FILE = "/var/lib/dev-env/secrets.json";
+
 /** Runner-environment names that never reach a previewed app. */
-const WITHHELD_EXACT = new Set(["EXECUTOR_TOKEN", "CADDIE_CONTROL_URL", "GH_TOKEN", "GITHUB_TOKEN"]);
+const WITHHELD_EXACT = new Set(HARNESS_OWNED_FLOOR);
 const WITHHELD_PATTERN = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIALS?)$/i;
+
+/** Which of the runner's secrets a preview may have. */
+export interface PreviewSecrets {
+  /** The run's provisioned secrets: withheld unless listed. */
+  runSecretNames?: Iterable<string>;
+  /** What the repo's dev-env manifest listed: passed when the runner has a value. */
+  listed?: readonly string[];
+  /** Never passed, listed or not. */
+  harnessOwned?: ReadonlySet<string>;
+}
 
 export function previewEnv(
   base: NodeJS.ProcessEnv,
   extra: Record<string, string> | undefined,
   port: number,
-  url: string
+  url: string,
+  secrets: PreviewSecrets = {}
 ): Record<string, string> {
+  const runSecrets = new Set(secrets.runSecretNames ?? []);
+  const owned = secrets.harnessOwned ?? WITHHELD_EXACT;
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(base)) {
-    if (value === undefined || WITHHELD_EXACT.has(name) || WITHHELD_PATTERN.test(name)) continue;
+    if (value === undefined || WITHHELD_EXACT.has(name) || WITHHELD_PATTERN.test(name) || runSecrets.has(name)) continue;
+    env[name] = value;
+  }
+  // Then back in, by name, what the repo asked for and the run has — never a
+  // name the harness owns, whatever wrote the list.
+  for (const name of secrets.listed ?? []) {
+    const value = base[name];
+    if (value === undefined || value === "" || owned.has(name) || WITHHELD_EXACT.has(name)) continue;
     env[name] = value;
   }
   // The session's own `env` wins over the runner's, and the two the preview
@@ -197,7 +240,29 @@ export function createPreviewManager(config: PreviewManagerConfig) {
   const logDir = config.logDir ?? "/tmp/caddie-previews";
   const pollMs = config.pollMs ?? 500;
   const killGraceMs = config.killGraceMs ?? 5000;
+  const devEnvSecretsFile = config.devEnvSecretsFile ?? DEV_ENV_SECRETS_FILE;
+  const harnessOwned = config.harnessOwned ?? new Set(HARNESS_OWNED_FLOOR);
   const running = new Map<number, Running>();
+
+  /**
+   * The names `dev-env up` recorded from the manifest's `secrets`. No record —
+   * no dev environment, or one that lists none — is no secrets.
+   */
+  async function listedSecrets(): Promise<{ listed: string[] } | { error: string }> {
+    let text: string;
+    try {
+      text = await readFile(devEnvSecretsFile, "utf-8");
+    } catch {
+      return { listed: [] };
+    }
+    try {
+      const record = JSON.parse(text) as { listed?: unknown };
+      const listed = Array.isArray(record.listed) ? record.listed.filter((n): n is string => typeof n === "string") : [];
+      return { listed };
+    } catch (err) {
+      return { error: `${devEnvSecretsFile} is not valid JSON (${err instanceof Error ? err.message : String(err)}) — run \`dev-env up\` again` };
+    }
+  }
 
   async function kill(entry: Running): Promise<void> {
     entry.superseded = true;
@@ -233,6 +298,20 @@ export function createPreviewManager(config: PreviewManagerConfig) {
     if (cwd !== config.workspace && !cwd.startsWith(`${config.workspace}/`)) {
       return { ok: false, status: 400, error: `cwd must be inside the workspace (${config.workspace})` };
     }
+    const secrets = await listedSecrets();
+    if ("error" in secrets) return { ok: false, status: 422, error: secrets.error };
+    const refused = secrets.listed.filter((name) => harnessOwned.has(name) || WITHHELD_EXACT.has(name));
+    if (refused.length) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          `the dev environment lists ${refused.join(", ")} under secrets, and ${refused.length === 1 ? "that is" : "those are"} ` +
+          "the harness's own — never passed to an app. Remove " + (refused.length === 1 ? "it" : "them") +
+          " from .caddie/dev-env.json and run `dev-env up` again.",
+      };
+    }
+    const runSecretNames = config.runSecretNames ? [...(await config.runSecretNames())] : [];
     const readyTimeoutMs = Math.min(Math.max(request.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS, 1000), MAX_READY_TIMEOUT_MS);
 
     // Replacing our own preview on this port is the normal way to restart it.
@@ -269,9 +348,16 @@ export function createPreviewManager(config: PreviewManagerConfig) {
     const log = resolve(logDir, `preview-${port}.log`);
     const out = createWriteStream(log, { flags: "a" });
     out.write(`\n--- ${new Date().toISOString()} $ ${command}\n`);
+    const base = config.env ?? process.env;
+    const env = previewEnv(base, request.env, port, registration.url, {
+      runSecretNames,
+      listed: secrets.listed,
+      harnessOwned,
+    });
+    const passed = secrets.listed.filter((name) => env[name] !== undefined && env[name] === base[name]);
     const child = spawn("bash", ["-lc", command], {
       cwd,
-      env: previewEnv(config.env ?? process.env, request.env, port, registration.url),
+      env,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -282,7 +368,7 @@ export function createPreviewManager(config: PreviewManagerConfig) {
       child.once("error", () => done(null));
     });
 
-    const info: PreviewInfo = { port, url: registration.url, command, cwd, pid: child.pid, log };
+    const info: PreviewInfo = { port, url: registration.url, secrets: passed, command, cwd, pid: child.pid, log };
     const entry: Running = { info, child, exited, superseded: false };
     running.set(port, entry);
     void exited.then(async (code) => {

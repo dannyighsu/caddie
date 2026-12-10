@@ -66,6 +66,8 @@ import {
   createRunner,
   createRuntime,
   createPreviewManager,
+  harnessOwnedNames,
+  loadAgentSecrets,
   installGracefulShutdown,
   CONTROL_POLL_HOLD_MS,
 } from "../../harness/dist/index.js";
@@ -130,7 +132,17 @@ const shutdown = installGracefulShutdown({ runner });
 // The processes behind preview URLs. Children of this process rather than of a
 // turn, so a preview outlives the turn that exposed it; they die with the
 // container, which is the intended lifetime.
-const previews = createPreviewManager({ workspace: WORKSPACE });
+//
+// The app gets none of the run's secrets except those the repo's dev-env
+// manifest lists under `secrets` — and never one of the harness's own, which
+// are the committed harness/secrets.json names. The run's secrets are whatever
+// the dispatcher materialized into the agent's `.env` this run. See
+// harness/src/executor/preview.ts and docs/DEV-ENV.md § Secrets.
+const previews = createPreviewManager({
+  workspace: WORKSPACE,
+  runSecretNames: async () => Object.keys(await loadAgentSecrets(agentDir)),
+  harnessOwned: await harnessOwnedNames(HARNESS_ROOT),
+});
 
 function authorized(req) {
   const header = req.headers.authorization ?? "";

@@ -210,6 +210,45 @@ export async function loadSecretPolicy(harnessRoot: string): Promise<SecretPolic
   };
 }
 
+/**
+ * Names the runner owns that `secrets.json` doesn't list: its own bearer
+ * token, the control broker's address, and git's other spelling of the token —
+ * plus the model credentials and git token, so the floor holds even when the
+ * policy file can't be read. Kept in step with the same list in
+ * containers/dev-env/dev-env.mjs, which can't import this.
+ */
+export const HARNESS_OWNED_FLOOR: readonly string[] = [
+  "EXECUTOR_TOKEN",
+  "CADDIE_CONTROL_URL",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+];
+
+/**
+ * The harness's own names, which a repo's `.caddie/dev-env.json` `secrets` may
+ * never pass to the app it previews: the **committed** policy's `exportable`
+ * and `harnessProvided`, plus `HARNESS_OWNED_FLOOR`. Not the overlay —
+ * `secrets.local.json` is where an install adds the secrets a repo *should*
+ * name (staging keys for the app under work), so reading it here would refuse
+ * exactly the names the feature exists for. See docs/DEV-ENV.md § Secrets.
+ */
+export async function harnessOwnedNames(harnessRoot: string): Promise<Set<string>> {
+  const names = new Set(HARNESS_OWNED_FLOOR);
+  const base = await readPolicyFile(resolve(harnessRoot, SECRET_POLICY_FILE));
+  if (!base.found) {
+    console.warn(
+      `[Secrets] Couldn't read ${SECRET_POLICY_FILE} (${base.why}) — ` +
+        `refusing only the built-in harness names in a repo's dev-env secrets.`
+    );
+    return names;
+  }
+  for (const name of Object.keys(base.obj.exportable ?? {})) names.add(name);
+  for (const name of base.obj.harnessProvided ?? []) if (typeof name === "string") names.add(name);
+  return names;
+}
+
 /** Where one named value is allowed to be. Unlisted names are host-only. */
 export function secretScope(name: string, policy: SecretPolicy): SecretScope {
   if (name in policy.exportable) return "exportable";

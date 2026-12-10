@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:net";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPreviewManager, previewEnv, tcpListening, type PreviewManager } from "./preview.js";
@@ -40,6 +40,8 @@ beforeEach(async () => {
     withdraw,
     pollMs: 50,
     killGraceMs: 1000,
+    // Not the container's own record, which a run of these tests may sit beside.
+    devEnvSecretsFile: join(dir, "no-dev-env-secrets.json"),
     env: { PATH: process.env.PATH, EXECUTOR_TOKEN: "secret", GH_TOKEN: "gh", OPENAI_API_KEY: "k", PORT: "8080", KEEP_ME: "yes" },
   });
 });
@@ -63,6 +65,109 @@ describe("previewEnv", () => {
 
   it("lets the session choose HOST", () => {
     expect(previewEnv({}, { HOST: "::" }, 3000, "u").HOST).toBe("::");
+  });
+
+  it("withholds every run secret except those the dev-env manifest listed", () => {
+    const env = previewEnv(
+      { BEDROCK_ACCESS_KEY_ID: "id", BEDROCK_SECRET_ACCESS_KEY: "sk", VENDOR_CLI_SESSION: "v", PATH: "/bin" },
+      undefined,
+      3000,
+      "u",
+      {
+        runSecretNames: ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "VENDOR_CLI_SESSION"],
+        listed: ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "BEDROCK_REGION"],
+      }
+    );
+    expect(env.BEDROCK_ACCESS_KEY_ID).toBe("id");
+    expect(env.BEDROCK_SECRET_ACCESS_KEY).toBe("sk");
+    // Listed but not given to this run: absent, not empty.
+    expect("BEDROCK_REGION" in env).toBe(false);
+    // Given to the run but not listed: withheld even though nothing in its name says secret.
+    expect("VENDOR_CLI_SESSION" in env).toBe(false);
+    expect(env.PATH).toBe("/bin");
+  });
+
+  it("never passes a harness-owned name, even when listed", () => {
+    const env = previewEnv(
+      { CLAUDE_CODE_OAUTH_TOKEN: "t", GH_TOKEN: "g", ANTHROPIC_BASE_URL: "b" },
+      undefined,
+      3000,
+      "u",
+      {
+        runSecretNames: ["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "ANTHROPIC_BASE_URL"],
+        listed: ["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "ANTHROPIC_BASE_URL"],
+        harnessOwned: new Set(["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "ANTHROPIC_BASE_URL"]),
+      }
+    );
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
+    expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
+  });
+});
+
+describe("createPreviewManager with dev-env secrets", () => {
+  async function managerWith(listed: string[] | null, extra: Partial<Parameters<typeof createPreviewManager>[0]> = {}) {
+    const record = join(dir, "dev-env-secrets.json");
+    if (listed) await writeFile(record, JSON.stringify({ listed, passed: listed, unavailable: [] }));
+    return createPreviewManager({
+      workspace: dir,
+      logDir: join(dir, "logs"),
+      register,
+      withdraw,
+      pollMs: 50,
+      killGraceMs: 1000,
+      devEnvSecretsFile: record,
+      runSecretNames: async () => ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "UNLISTED_STAGING_KEY", "GH_TOKEN"],
+      harnessOwned: new Set(["GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "PATH"]),
+      env: {
+        PATH: process.env.PATH,
+        BEDROCK_ACCESS_KEY_ID: "AKIA-preview",
+        BEDROCK_SECRET_ACCESS_KEY: "sk-preview",
+        UNLISTED_STAGING_KEY: "nope",
+        GH_TOKEN: "gh",
+        EXECUTOR_TOKEN: "exec",
+      },
+      ...extra,
+    });
+  }
+
+  it("gives the app the listed secrets the run has, and nothing else of the run's", async () => {
+    const m = await managerWith(["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "BEDROCK_REGION"]);
+    const port = await freePort();
+    try {
+      const result = await m.expose({ port, command: APP });
+      expect(result).toMatchObject({ ok: true, ready: true, secrets: ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY"] });
+      const env = JSON.parse(await (await fetch(`http://127.0.0.1:${port}/`)).text());
+      expect(env.BEDROCK_ACCESS_KEY_ID).toBe("AKIA-preview");
+      expect(env.BEDROCK_SECRET_ACCESS_KEY).toBe("sk-preview");
+      expect(env.BEDROCK_REGION).toBeUndefined();
+      expect(env.UNLISTED_STAGING_KEY).toBeUndefined();
+      expect(env.GH_TOKEN).toBeUndefined();
+      expect(env.EXECUTOR_TOKEN).toBeUndefined();
+    } finally {
+      await m.stop(port);
+    }
+  });
+
+  it("passes no run secret when there is no dev-env record", async () => {
+    const m = await managerWith(null);
+    const port = await freePort();
+    try {
+      expect(await m.expose({ port, command: APP })).toMatchObject({ ok: true, secrets: [] });
+      const env = JSON.parse(await (await fetch(`http://127.0.0.1:${port}/`)).text());
+      expect(env.BEDROCK_ACCESS_KEY_ID).toBeUndefined();
+      expect(env.BEDROCK_SECRET_ACCESS_KEY).toBeUndefined();
+    } finally {
+      await m.stop(port);
+    }
+  });
+
+  it("refuses to start when the record names a harness-owned secret, before registering", async () => {
+    const m = await managerWith(["BEDROCK_ACCESS_KEY_ID", "GH_TOKEN"]);
+    const result = await m.expose({ port: await freePort(), command: APP });
+    expect(result).toMatchObject({ ok: false, status: 400 });
+    expect(!result.ok && result.error).toContain("GH_TOKEN");
+    expect(register).not.toHaveBeenCalled();
   });
 });
 

@@ -45,6 +45,7 @@ for a database.
     "TEST_DATABASE_URL": "postgres://postgres:postgres@localhost:5432/app_test",
     "REQUIRE_DB": "1"
   },
+  "secrets": ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "BEDROCK_REGION"],
   "setup": [
     { "name": "Install", "run": "pnpm install --frozen-lockfile" },
     { "name": "Seed", "cwd": "app", "run": "pnpm db:test fresh" }
@@ -58,6 +59,7 @@ for a database.
 | `services.redis` | No persistence. Port 6379. |
 | `services.minio` | S3-compatible. The listed buckets are created. Port 9000. |
 | `env` | Written to `/var/lib/dev-env/env.sh`. `BASH_ENV` and `/etc/profile.d` source it into every shell, so the agent's Bash tool calls see it without being told to. |
+| `secrets` | Optional. Names — never values — of secrets the install exports to cloud runs that the repo's app needs too. Passed to setup steps and to a preview; see [Secrets](#secrets). |
 | `setup` | Run in order from the repo root, or from `cwd` inside it, with `env` applied. They run once per container: `up` skips them when they have already run for this manifest, and `dev-env setup` runs them again. |
 | `setup[].cache` | Optional. Lets a kept snapshot stand in for the step: see [Kept snapshots](#kept-snapshots). |
 
@@ -81,6 +83,44 @@ guess:
 **Set the repo's "require" variables in `env`.** A suite gated on a service
 should fail when the service is missing, not skip. That makes a broken dev
 environment loud instead of a quietly smaller test run.
+
+## Secrets
+
+`env` holds literal strings, because the manifest is committed and anything in
+it is public to whoever reads the repo. An app that has to talk to a real
+service — a model, for a chat-behaviour change — needs a credential, and that
+lives with the install, not the repo. `secrets` is how the repo names one:
+
+```json
+{ "secrets": ["BEDROCK_ACCESS_KEY_ID", "BEDROCK_SECRET_ACCESS_KEY", "BEDROCK_REGION"] }
+```
+
+The value comes from the run's own environment, which is what the install's
+export policy gave it ([EXECUTORS.md § Secrets](EXECUTORS.md#secrets)). Both
+halves have to agree: the install exports the name, and the repo lists it.
+
+| The name is… | What happens |
+|---|---|
+| listed, and the run has it | Setup steps see it, and so does a preview `expose_preview` starts. `up` prints the name, never the value. |
+| listed, but the run wasn't given it | `up` warns that it is unavailable and carries on. The repo is shared by installs that export different things, and one without staging keys still wants its tests. |
+| not listed | A preview doesn't get it, exported or not. (The agent's own shell, and so the setup steps it runs, already has every secret the run was given — that is the run's environment, not the app's.) |
+| one of the harness's own | `up` refuses the manifest and starts nothing. These are the committed `harness/secrets.json` names (`exportable` and `harnessProvided`) plus the runner's own (`EXECUTOR_TOKEN`, `CADDIE_CONTROL_URL`, `GITHUB_TOKEN`) — so `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` never reach an app that serves an unreviewed branch to browsers, whatever a manifest says. The runner refuses a preview on the same grounds, as a second lock. An install's `secrets.local.json` names are *not* harness-owned: that is where a repo's secrets come from. |
+| also a key in `env` | Refused: a value comes from one or the other. |
+
+**No value is written to disk.** `up` records the names, in
+`/var/lib/dev-env/secrets.json` (`listed`, `passed`, `unavailable`), and
+nothing else. The values are already where they are needed: in the
+environment the agent's Bash commands and setup steps inherit, and in the
+runner's, from which it copies the listed names into a preview's process when
+it starts one. So there is no file of values for `BASH_ENV` to source, for a
+kept snapshot to sweep up, or for `dev-env env` to print — it shows the names
+and says the values aren't shown. A snapshot key never includes one either: the
+key is built from the step's command, the service builds and committed files
+(below), and a secret is none of those.
+
+This was chosen over writing the values into `env.sh`, or into a root-only
+file beside it: in this image everything runs as root, so a mode bit protects
+nothing, and a file of values is one more copy to outlive the run.
 
 ## Kept snapshots
 
@@ -200,9 +240,11 @@ testing against the old build.
   root, which ignores file mode bits. A test that expects a permission error
   (matilda's "workspace the disk refuses" case in `chat-turn.test.ts`) fails
   here and passes in CI.
-- **Run the app against real secrets.** The image carries none, and a run's
-  environment comes from `harness/secrets.json`. The dev environment is for
-  tests and local services, not a staging deploy.
+- **Run the app against real secrets — only the secrets the install exports and
+  the repo names.** The image carries none; a run's environment comes from the
+  install's export policy, and an app sees only what the manifest's `secrets`
+  lists of that ([Secrets](#secrets)). The dev environment is for tests, local
+  services and previews, not a staging deploy.
 - **Survive a sleep.** Services, data and the setup stamp live on the
   container's disk and die with it, like the checkout. The agent re-clones and
   runs `up` again, which is why setup has to be repeatable. A step with a
