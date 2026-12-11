@@ -40,6 +40,7 @@ describe("CaddieRunner outbound handlers", () => {
     expect(Object.keys(registry.get("CaddieRunner") ?? {}).sort()).toEqual([
       "dev-env-cache.internal",
       "lane-state.internal",
+      "pr-shots.internal",
       "preview.internal",
     ]);
   });

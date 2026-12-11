@@ -57,6 +57,9 @@ pnpm dlx wrangler r2 bucket create caddie-dev-env-cache     # once; dev-env's sn
 pnpm dlx wrangler r2 bucket lifecycle add caddie-dev-env-cache expire-snapshots snapshots/ --expire-days 14
 pnpm dlx wrangler r2 bucket create caddie-lane-state        # once; each lane's saved disk
 pnpm dlx wrangler r2 bucket lifecycle add caddie-lane-state expire-lane-state lanes/ --expire-days 3
+pnpm dlx wrangler r2 bucket create caddie-pr-shots          # once; PR screenshots
+pnpm dlx wrangler r2 bucket domain add caddie-pr-shots --domain pr-shots.<zone> --zone-id <zone id>
+pnpm dlx wrangler secret put PR_SHOTS_PUBLIC_URL            # https://pr-shots.<zone>
 pnpm dlx wrangler deploy                        # wrangler builds the image itself
 ```
 
@@ -222,6 +225,36 @@ Worker keys the archive by the container that is asking. In the logs
 archive and upload times, and each restore's download time. That is the data
 for deciding whether the full workspace is worth its upload, or whether a
 smaller save (`/var/lib/dev-env` plus `node_modules`) would do.
+
+## PR screenshots
+
+A session that changes something visible puts screenshots in its pull request,
+and `gh` cannot upload images. They used to be committed to the task branch
+with a note to drop them before merge, which got missed, and the PNGs landed in
+the repos they showed. Now the session uploads them to the third bucket in the
+deploy steps above and embeds the URL it gets back
+(`harness/skills/core/cloud-coding-session/SKILL.md`, "Getting it onto the pull
+request").
+
+The container uploads with a plain `PUT http://pr-shots.internal/<name>.png`
+(a fixed host the skill names directly: the session's environment is
+filtered, so an image `ENV` would not reach it). The Worker checks that the file really is
+an image of the type its name says, picks a random 128-bit prefix for the key,
+and answers with `{url}` on the bucket's public domain. Reads never touch the
+Worker; Cloudflare serves the bucket's custom domain directly.
+
+**Images there are public by URL.** GitHub fetches markdown images anonymously
+through its camo proxy, so a picture that renders inline in a private repo's
+pull request is one anybody holding its link can open. The random prefix keeps
+links from being guessed and the public domain does not list the bucket, but
+a screenshot of a private app is only as private as its URL. Without the
+binding or `PR_SHOTS_PUBLIC_URL`, uploads answer 503 and sessions fall back to
+describing the change and linking the preview.
+
+Nothing expires by default, because an expired image breaks a pull request
+someone may still read. To prune, delete by age with a lifecycle rule
+(`wrangler r2 bucket lifecycle add caddie-pr-shots …`) and accept that older
+PRs lose their pictures.
 
 ## The dev environment
 
