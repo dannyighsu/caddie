@@ -153,6 +153,16 @@ describe("ops-task guardrails", () => {
     }
   });
 
+  it("refuses a PR URL on a different repo from the task's", () => {
+    const r = refusal({ ...ops, pr: "https://github.com/someone/else/pull/1" });
+    expect(r.status).toBe(400);
+    expect(r.error).toContain("someone/else");
+    // Case-insensitive, as GitHub is.
+    expect(
+      validateCheckRequest({ ...ops, pr: "https://github.com/DannyIghsu/Caddie/pull/113" }, config).ok
+    ).toBe(true);
+  });
+
   it("requires a reason", () => {
     const { why: _why, ...noWhy } = ops;
     expect(refusal(noWhy).error).toContain('"why"');

@@ -101,6 +101,7 @@ function harness(overrides: Partial<CheckDeps> = {}) {
       return `ts-${postTs++}`;
     },
     flushArchive: async () => {},
+    sessionRepos: async (channel) => (channel === "C-SESSION" ? ["dannyighsu/caddie"] : []),
     resolveSlackUser: (user) =>
       user === "U-TEAM"
         ? { kind: "authenticated", userId: "danny", channel: "slack", rawSender: user }
@@ -430,6 +431,59 @@ test("an ops-task always waits for approval, and the form shows the whole task",
     assert.ok(json.includes(shown), `the approver sees ${shown}`);
   }
   assert.match(posts[0].text, /ops task needs approval/);
+});
+
+test("an ops-task is refused for a repo the session isn't recorded as working on", async () => {
+  // A session opened on another repo names an allowlisted one: the allowlist
+  // passes, the session's own record doesn't, and nothing is posted.
+  const { deps, posts, store } = harness({ sessionRepos: async () => ["someone/other-app"] });
+  const ack = await acceptOrchestratorCheck(opsTask, deps);
+  assert.equal(ack.success, false);
+  assert.match(String(!ack.success && ack.error), /recorded as working on \(someone\/other-app\)/);
+  assert.equal(store.rows.size, 0);
+  assert.equal(posts.length, 0);
+
+  const none = harness({ sessionRepos: async () => [] });
+  const refused = await acceptOrchestratorCheck(opsTask, none.deps);
+  assert.equal(refused.success, false);
+  assert.match(String(!refused.success && refused.error), /none is recorded/);
+});
+
+test("an ops-task matches the session's repos case-insensitively, and the form shows them from the record", async () => {
+  const { deps, posts, store, launches } = harness({
+    sessionRepos: async () => ["DannyIghsu/Caddie", "dannyighsu/caddie-infra"],
+  });
+  const ack = await acceptOrchestratorCheck({ ...opsTask, sessionRepos: ["forged/by-container"] }, deps);
+  assert.equal(ack.success, true);
+  await settle();
+  assert.deepEqual(
+    (store.rows.get("check-1")?.request as { sessionRepos?: string[] }).sessionRepos,
+    ["DannyIghsu/Caddie", "dannyighsu/caddie-infra"],
+    "the record's list, never the container's"
+  );
+  const json = JSON.stringify(posts[0].blocks);
+  assert.ok(json.includes("Opened on `DannyIghsu/Caddie`"));
+  assert.ok(json.includes("caddie-infra"));
+  assert.ok(!json.includes("forged/by-container"));
+
+  await decideOrchestratorCheck(
+    { id: "check-1", approve: true, user: "U-TEAM", channel: "C-SESSION", ts: "ts-100" },
+    deps
+  );
+  await settle();
+  assert.match(launches[0].prompt, /recorded as working on \(DannyIghsu\/Caddie, dannyighsu\/caddie-infra\)/);
+});
+
+test("a check other than ops-task doesn't consult the session's repos", async () => {
+  let asked = false;
+  const { deps } = harness({
+    sessionRepos: async () => {
+      asked = true;
+      return [];
+    },
+  });
+  assert.equal((await acceptOrchestratorCheck(browserCheck, deps)).success, true);
+  assert.equal(asked, false);
 });
 
 test("an ops-task form is never truncated: a long task continues across sections", async () => {

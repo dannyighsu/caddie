@@ -582,6 +582,33 @@ export async function recordSessionRef(
 }
 
 /**
+ * Every repo a code-channel session is recorded as working on: the one it was
+ * opened on first, then the others its `(repo, branch)` pairs name. Empty when
+ * the channel is not a recorded session. Read from the orchestrator's own
+ * record, never from anything a container sent — see ./orchestrator-checks,
+ * which refuses an ops-task for a repo not on this list.
+ */
+export async function getSessionRepos(externalId: string): Promise<string[]> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT c.repo AS opened, r.repo AS ref
+       FROM conversations c LEFT JOIN session_refs r ON r.conversation_id = c.id
+      WHERE c.external_id = $1
+      ORDER BY r.updated_at DESC NULLS LAST`,
+    [externalId]
+  );
+  const repos: string[] = [];
+  const add = (repo: unknown) => {
+    if (typeof repo === "string" && repo && !repos.some((r) => r.toLowerCase() === repo.toLowerCase())) {
+      repos.push(repo);
+    }
+  };
+  for (const row of result.rows) add(row.opened);
+  for (const row of result.rows) add(row.ref);
+  return repos;
+}
+
+/**
  * The code-channel session that owns `(repo, branch)`, or null.
  *
  * Restricted to **code-channel** conversations (the two-segment `slack:C123`

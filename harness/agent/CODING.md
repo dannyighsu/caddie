@@ -395,7 +395,8 @@ machine. Don't stop at telling the person to do it by hand — ask for it with
   which secret to set and where its value comes from; the orchestrator sets it
   without showing it to you.
 - Only for work that genuinely needs that machine. Anything you can do here —
-  code, tests, a PR — you do here. Only on allowlisted repos.
+  code, tests, a PR — you do here. Only on allowlisted repos, and only for a
+  repo this session is recorded as working on.
 - The result says what is now in place, by name. Record it in the PR (and the
   ticket-state section, when a deploy or a secret was the human step it listed).
   If something was refused, don't re-ask for it unchanged: say in your answer

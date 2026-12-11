@@ -338,8 +338,12 @@ const PR_SHAPE = /^(#?\d+|https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]
 
 /**
  * The ops-task rules, on top of the shared ones. What is checked here is what
- * a machine can check: the repo is one the install agreed to act for, the
- * request says why, and every named thing is well-formed. Whether the task
+ * a machine can check from the request alone: the repo is one the install
+ * agreed to act for, the request says why, and every named thing is
+ * well-formed. That `repo` is one the *session* is actually working on is not
+ * checkable here — `repo` is text the container wrote — so the portal checks
+ * it against the session's own record before anything is posted
+ * (portal/lib/orchestrator-checks.ts, `acceptOrchestratorCheck`). Whether the task
  * itself is within bounds is not checkable by shape — that is the approver's
  * call first and the orchestrator run's judgment second.
  */
@@ -382,6 +386,13 @@ function validateOpsTask(
       return refuse(
         400,
         `"pr", when given, is the pull request number or its github.com URL (got ${JSON.stringify(payload.pr)}).`
+      );
+    }
+    const prRepo = pr.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\//)?.[1];
+    if (prRepo && prRepo.toLowerCase() !== request.repo.toLowerCase()) {
+      return refuse(
+        400,
+        `"pr" is a pull request on ${prRepo}, but the task is for ${request.repo}. An ops-task acts for one repo.`
       );
     }
     request.pr = pr;

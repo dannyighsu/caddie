@@ -1249,7 +1249,7 @@ fields are capped, and the branch must be a plain name.
 
 | | `headed-browser` | `deploy-verify` | `ops-task` |
 |---|---|---|---|
-| Repos | any | the `deploy-verify` allowlist in `harness/orchestrator-checks.json` (reviewable config, case-insensitive) | the `ops-task` allowlist there, separate from deploy-verify's |
+| Repos | any | the `deploy-verify` allowlist in `harness/orchestrator-checks.json` (reviewable config, case-insensitive) | the `ops-task` allowlist there, separate from deploy-verify's, **and** a repo the session is recorded as working on (`conversations.repo` or its `session_refs`, read by the portal from the channel the broker supplied — `repo` itself is container-written text). A `pr` URL must be on that same repo. The form shows the recorded repos next to the request |
 | What it may create | nothing | only the resources it lists in `resources`, each matching a preview/test pattern (`*-preview-test`; `*` is `[a-z0-9-]+`) and never containing a production word (`prod`, `production`, `live`, `main`, `master`) | what the approver plausibly approved — the resources it names, production included. Not checkable by shape, so the approval and the run's judgment are the guardrail |
 | Must also carry | — | `resources` | `why`; optionally `pr`, `resources`, `command` (the exact commands) |
 | Human approval | only for `loggedInProfile`, or a `command` (branch code on this machine) | always | always, with every field of the request on the form, never truncated |
