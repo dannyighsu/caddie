@@ -1,10 +1,15 @@
 {
-  "_doc": "What a cloud coding session may ask the orchestrator to check for it (the `request_orchestrator_check` brokered action). The KINDS are fixed in code (harness/src/executor/orchestrator-check.ts) — a new kind is a code change, not a config change. This file only parameterizes the kinds that exist, and it is governing config: widening it is a decision about what branch code may do on the orchestrator machine with the install's real credentials, so make it in a diff someone reads. See docs/EXECUTORS.md § Orchestrator checks.",
+  "_doc": "What a cloud coding session may ask the orchestrator to check, or do, for it (the `request_orchestrator_check` brokered action). The KINDS are fixed in code (harness/src/executor/orchestrator-check.ts) — a new kind is a code change, not a config change. This file only parameterizes the kinds that exist, and it is governing config: widening it is a decision about what branch code may do on the orchestrator machine with the install's real credentials, so make it in a diff someone reads. See docs/EXECUTORS.md § Orchestrator checks.",
 
   "deploy-verify": {
     "_doc": "Deploy a branch's infrastructure, verify it, tear it down. Always needs a team member's approval in Slack before it runs. `repos` is the allowlist, compared case-insensitively as owner/name. `resourceNamePatterns` is what every resource the check creates must be named like ('*' matches letters, digits and dashes only): preview/test names, never a production one.",
     "repos": ["dannyighsu/caddie", "MatildaAI/matilda"],
     "resourceNamePatterns": ["*-preview-test"]
+  },
+
+  "ops-task": {
+    "_doc": "An operational task the session can't do from its container because it needs the install's credentials or local state — create a bucket, set a Worker secret, deploy the real Worker — and whose result may persist. Always needs a team member's approval in Slack, with the full task shown, before it runs; the run then does only what is within what was plausibly approved and says what it refused (harness/skills/core/orchestrator-check/SKILL.md § ops-task). `repos` is the allowlist, compared case-insensitively as owner/name: the repos a session may ask this machine to act for with real credentials. Production resource names are allowed here, on purpose.",
+    "repos": ["dannyighsu/caddie", "MatildaAI/matilda"]
   },
 
   "headed-browser": {

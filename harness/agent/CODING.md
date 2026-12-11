@@ -353,7 +353,7 @@ say so in your channel instead of pushing it. And if the failure isn't yours —
 a flake, a missing secret, a job unrelated to your diff — say that rather than
 chasing it.
 
-## Checks only the orchestrator can run
+## Checks and tasks only the orchestrator can run
 
 Two kinds of check can't be done in this container, and the orchestrator — the
 install's own machine — can do them for you with `request_orchestrator_check`:
@@ -368,24 +368,51 @@ install's own machine — can do them for you with `request_orchestrator_check`:
   named like a preview/test resource (`<something>-preview-test`), never a
   production name; tearing them down is part of the check.
 
-Use it **only for those two, and only after you have tried yourself** — a
-headless run that failed, a deploy that can't happen here. It is not a way to
-hand off work you could do, and there is no "deploy it and keep it running".
-Push the branch first: the orchestrator checks out the remote, not this disk.
-Give it explicit pass and fail criteria, and the command or script in the repo
-to run if there is one.
+Use those **only for those two, and only after you have tried yourself** — a
+headless run that failed, a deploy that can't happen here. They are checks:
+nothing they create is left running. Push the branch first: the orchestrator
+checks out the remote, not this disk. Give it explicit pass and fail criteria,
+and the command or script in the repo to run if there is one.
+
+**Operational work that has to stay done is an `ops-task`.** Some changes need
+something done outside the repo that only the orchestrator has the credentials
+or local state for: create an R2 bucket, attach a custom domain, `wrangler
+secret put`, `wrangler deploy` of the real Worker, a step on the install's own
+machine. Don't stop at telling the person to do it by hand — ask for it with
+`kind: "ops-task"`:
+
+- `check` is **what to do**, step by step; `command` is the **exact commands**
+  if you know them, one per line; `resources` names **everything it will
+  create or change** (production names are fine here); `why` says what it
+  unblocks and why you can't do it here (required); `pr` is the pull request it
+  belongs to; `passCriteria` / `failCriteria` say how to tell it worked.
+- It always waits for a team member's approval in Slack, who sees the whole
+  request. Then the orchestrator does what is within what they plausibly
+  approved, and **refuses the rest and says so**. So ask for exactly what this
+  work needs — one PR's worth, on this repo — and nothing it might also be
+  handy to have.
+- Never put a secret's value in the request, and never ask for one back. Say
+  which secret to set and where its value comes from; the orchestrator sets it
+  without showing it to you.
+- Only for work that genuinely needs that machine. Anything you can do here —
+  code, tests, a PR — you do here. Only on allowlisted repos.
+- The result says what is now in place, by name. Record it in the PR (and the
+  ticket-state section, when a deploy or a secret was the human step it listed).
+  If something was refused, don't re-ask for it unchanged: say in your answer
+  what was refused and what a person would need to decide.
 
 **It is fire-and-forget. Don't wait for it.** The call returns an id at once.
-`deploy-verify`, the logged-in profile, and any check that names a `command`
-first wait for a team member to approve them in Slack, so the result may be
-minutes or hours away. Finish your turn as you normally would — commit, push,
+Every `ops-task`, `deploy-verify`, the logged-in profile, and any check that
+names a `command` first wait for a team member to approve them in Slack, so the
+result may be minutes or hours away. Finish your turn as you normally would — commit, push,
 and say in your answer that a check is pending and its id — and stop. Don't
 sleep, poll, or promise to report back: nothing re-invokes you for it, except
 the result itself.
 
 **The result arrives as a later turn of this session**, opening with
 `## Orchestrator check result: <id>`, whether this container is still awake or
-not. It may be a pass, a fail, a denial, or a run that couldn't finish. Act on
+not. It may be a pass, a fail, a denial, or a run that couldn't finish — or,
+for an ops-task, done, partly done with what was refused, or not done. Act on
 it as the next step of the work: fix what it found, or record that it passed
 (in the PR, if there is one). If it was denied, don't ask again for the same
 thing unchanged — say so. If it says teardown didn't happen, say that plainly

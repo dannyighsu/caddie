@@ -357,6 +357,7 @@ describe("request_orchestrator_check: the container asks, the orchestrator decid
       resourceNamePatterns: ["*-preview-test"],
     },
     "headed-browser": {},
+    "ops-task": { repos: ["dannyighsu/caddie"] },
   };
   const scope = {
     replyTarget: { channel: "C123", thread: "1.1" },
@@ -406,7 +407,42 @@ describe("request_orchestrator_check: the container asks, the orchestrator decid
     const { status, error } = refusedWith({ ...deploy, kind: "deploy-and-keep-running" });
     expect(status).toBe(400);
     expect(error).toContain("Unknown check kind");
-    expect(error).toContain("headed-browser, deploy-verify");
+    expect(error).toContain("headed-browser, deploy-verify, ops-task");
+  });
+
+  const opsTask = {
+    kind: "ops-task",
+    repo: "dannyighsu/caddie",
+    branch: "pr-shots-bucket",
+    pr: "113",
+    check: "Create R2 bucket caddie-pr-shots, set PR_SHOTS_PUBLIC_URL, deploy caddie-runner.",
+    passCriteria: "The bucket exists and the deployed Worker reads the secret.",
+    failCriteria: "Any command errors.",
+    why: "PR #113 needs the bucket and the container has no Cloudflare credentials.",
+    command: "wrangler r2 bucket create caddie-pr-shots",
+    resources: ["caddie-pr-shots", "caddie-runner"],
+  };
+
+  it("forwards an ops-task in canonical form, to the session's own channel", () => {
+    const authorized = authorizeControlCall(
+      call("request_orchestrator_check", { ...opsTask, slackChannel: "C-ELSEWHERE", extra: "x" }),
+      scope
+    );
+    expect("request" in authorized).toBe(true);
+    if (!("request" in authorized)) return;
+    expect(authorized.request).toEqual({
+      action: "request_orchestrator_check",
+      ...opsTask,
+      slackChannel: "C-MINE",
+    });
+  });
+
+  it("refuses an ops-task with no reason, or on a repo off its allowlist", () => {
+    const { why: _why, ...noWhy } = opsTask;
+    expect(refusedWith(noWhy).error).toContain('"why"');
+    const { status, error } = refusedWith({ ...opsTask, repo: "someone/else" });
+    expect(status).toBe(403);
+    expect(error).toContain("not on the ops-task allowlist");
   });
 
   it("refuses a deploy-verify on a repo that is not allowlisted", () => {
