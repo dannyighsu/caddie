@@ -372,12 +372,17 @@ from the branch in a new commit, since rewriting pushed history is off the
 table, then upload it instead:
 
 ```bash
-git rm -q --cached <file> && mv <file> shots/
+grep -qxF '/shots/' .git/info/exclude || echo '/shots/' >> .git/info/exclude
+mkdir -p shots
+git rm -q --cached <file>
+case <file> in shots/*) ;; *) mv <file> shots/ ;; esac
 git commit -m "Remove screenshot from the branch"
 ```
 
-Moving it matters: a file merely untracked outside `shots/` is picked up again
-by the end-of-turn rescue commit and pushed right back.
+Both halves matter. The exclude is per clone, so a fresh clone that took no
+shot this turn doesn't have it yet; and a file left untracked anywhere git
+still sees is picked up by the end-of-turn rescue commit and pushed right
+back.
 
 ### A running preview
 
