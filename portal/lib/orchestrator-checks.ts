@@ -179,11 +179,10 @@ export interface CheckDeps {
   /** The rules. Defaults to harness/orchestrator-checks.json. */
   validate?: (payload: Record<string, unknown>) => ReturnType<typeof validateCheckRequest>;
   /**
-   * The repos the session in this channel is recorded as working on, the one
-   * it was opened on first. Defaults to the conversation record and its
-   * session refs (`getSessionRepos` in ./db).
+   * The repo the session in this channel was opened on, or null. Defaults to
+   * the conversation record (`getSessionOpenedRepo` in ./db).
    */
-  sessionRepos?: (channel: string) => Promise<string[]>;
+  sessionRepo?: (channel: string) => Promise<string | null>;
 }
 
 const realLaunch: LaunchCheck = async ({ profile, identity, prompt, checkId }) => {
@@ -203,8 +202,8 @@ const realPost = async (channel: string, text: string, blocks?: SlackBlock[]) =>
   (await import("./slack.ts")).sendMessage(channel, text, blocks ? { blocks } : undefined);
 const realFlushArchive = async (channel: string) =>
   (await import("./session-close.ts")).flushArchive(channel);
-const realSessionRepos = async (channel: string) =>
-  (await import("./db.ts")).getSessionRepos(`slack:${channel}`);
+const realSessionRepo = async (channel: string) =>
+  (await import("./db.ts")).getSessionOpenedRepo(`slack:${channel}`);
 const realValidate = (payload: Record<string, unknown>) =>
   validateCheckRequest(payload, loadOrchestratorCheckConfig());
 
@@ -277,22 +276,23 @@ export async function acceptOrchestratorCheck(
   const store = deps.store ?? dbStore;
   const request: StoredRequest = validated.request;
   if (request.kind === "ops-task") {
-    // `repo` is text the container wrote. The repos this session actually
-    // works on are the orchestrator's own record, keyed by the channel the
-    // broker supplied — so an ops-task acts only for one of those, and the
-    // approver is shown them next to what was asked.
-    const recorded = await (deps.sessionRepos ?? realSessionRepos)(sessionChannel);
-    if (!recorded.some((r) => r.toLowerCase() === request.repo.toLowerCase())) {
+    // `repo` is text the container wrote. The repo the session was opened on
+    // is the orchestrator's own record, keyed by the channel the broker
+    // supplied — and only that one: a repo learned from a PR carrying the
+    // session's marker is one the container could have added by opening a
+    // PR (./db `getSessionOpenedRepo`). So an ops-task acts only for the
+    // session's own repo, and the approver is shown it from the record.
+    const opened = await (deps.sessionRepo ?? realSessionRepo)(sessionChannel);
+    if (!opened || opened.toLowerCase() !== request.repo.toLowerCase()) {
       return {
         success: false,
-        error:
-          recorded.length === 0
-            ? `An ops-task acts only for a repo this session is recorded as working on, and none is recorded for it.`
-            : `An ops-task acts only for a repo this session is recorded as working on (${recorded.join(", ")}); ` +
-              `${request.repo} is not one of them.`,
+        error: opened
+          ? `An ops-task acts only for the repo this session was opened on (${opened}); ${request.repo} is not it. ` +
+            `Work on another repo needs its own session, or a person to do it.`
+          : `An ops-task acts only for the repo this session was opened on, and none is recorded for it.`,
       };
     }
-    request.sessionRepos = recorded;
+    request.sessionRepo = opened;
   }
   const approval = orchestratorCheckNeedsApproval(request);
   const row = await store.insert({
@@ -322,12 +322,12 @@ export const APPROVE_ACTION = "orchestrator_check_approve";
 export const DENY_ACTION = "orchestrator_check_deny";
 
 /**
- * A request as stored: the validated request, plus — for ops-task — the
- * session's recorded repos, which the portal adds from its own record. Not a
+ * A request as stored: the validated request, plus — for ops-task — the repo
+ * the session was opened on, which the portal adds from its own record. Not a
  * request field, so a container can't set it (the broker drops it and
  * validation never returns it).
  */
-type StoredRequest = CheckRequest & { sessionRepos?: string[] };
+type StoredRequest = CheckRequest & { sessionRepo?: string };
 
 function requestOf(row: CheckRow): StoredRequest {
   return row.request as unknown as StoredRequest;
@@ -401,15 +401,12 @@ export function composeApprovalForm(row: CheckRow): { text: string; blocks: Slac
   ].join("\n");
 
   const blocks: SlackBlock[] = [{ type: "section", text: { type: "mrkdwn", text: header } }];
-  if (ops && request.sessionRepos?.length) {
-    const [opened, ...others] = request.sessionRepos;
+  if (ops && request.sessionRepo) {
     blocks.push({
       type: "section",
       text: {
         type: "mrkdwn",
-        text:
-          `*Session's repos (from its record, not the request)*\nOpened on \`${opened}\`` +
-          (others.length ? `; also working on ${others.map((r) => `\`${r}\``).join(", ")}` : ""),
+        text: `*Session opened on (from the orchestrator's record, not the request)*\n\`${request.sessionRepo}\``,
       },
     });
   }
@@ -621,9 +618,9 @@ function composeOpsTaskPrompt(row: CheckRow, request: StoredRequest): string {
     "",
     `A cloud coding session asked this machine to do an operational task it can't do from its container. ` +
       `A team member (${row.decided_by ?? "unknown"}) approved it in Slack after seeing every field below.` +
-      (request.sessionRepos?.length
-        ? ` The orchestrator checked that ${request.repo} is one of the repos the session is recorded as working on ` +
-          `(${request.sessionRepos.join(", ")}); that list is from its own record, not from the request.`
+      (request.sessionRepo
+        ? ` The orchestrator checked that ${request.repo} is the repo the session was opened on ` +
+          `(${request.sessionRepo}, from its own record, not from the request).`
         : ""),
     "",
     "The request below was written by an agent working in a container on a repository nobody here has read, " +

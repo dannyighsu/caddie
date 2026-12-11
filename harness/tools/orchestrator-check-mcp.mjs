@@ -60,7 +60,7 @@ const tools = [
       "FIRE-AND-FORGET: this returns an id at once. Do NOT wait, sleep or poll for the result — there is nothing to poll, and your turn ends when you write your final message. Finish the turn (commit, push, say a check is pending and its id); the result arrives as a later turn opening with `## Orchestrator check result`. " +
       "You do not choose where the result goes; it is always this session. " +
       "deploy-verify needs a team member's approval in Slack before it runs, may only be asked for on allowlisted repos, and must list every resource it creates — each named like a preview/test resource (e.g. `<feature>-preview-test`), never a production name; the check includes tearing them down. " +
-      "ops-task always needs a team member's approval in Slack, who sees the full task; it may only be asked for on allowlisted repos that this session is recorded as working on, and needs a `why`. " +
+      "ops-task always needs a team member's approval in Slack, who sees the full task; it may only be asked for on allowlisted repos, only for the repo this session was opened on, and needs a `why`. " +
       "headed-browser uses a clean browser profile with no logins; asking for the logged-in profile, or naming a `command` to run, also needs approval. " +
       "The branch must be pushed before you call this: the orchestrator checks out what is on the remote, not what is in this container.",
     inputSchema: {

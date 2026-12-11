@@ -340,7 +340,7 @@ const PR_SHAPE = /^(#?\d+|https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]
  * The ops-task rules, on top of the shared ones. What is checked here is what
  * a machine can check from the request alone: the repo is one the install
  * agreed to act for, the request says why, and every named thing is
- * well-formed. That `repo` is one the *session* is actually working on is not
+ * well-formed. That `repo` is the one the *session* was opened on is not
  * checkable here — `repo` is text the container wrote — so the portal checks
  * it against the session's own record before anything is posted
  * (portal/lib/orchestrator-checks.ts, `acceptOrchestratorCheck`). Whether the task
