@@ -237,7 +237,8 @@ deploy steps above and embeds the URL it gets back
 request").
 
 The container uploads with a plain `PUT http://pr-shots.internal/<name>.png`
-(`PR_SHOTS_URL` in the Dockerfile). The Worker checks that the file really is
+(a fixed host the skill names directly: the session's environment is
+filtered, so an image `ENV` would not reach it). The Worker checks that the file really is
 an image of the type its name says, picks a random 128-bit prefix for the key,
 and answers with `{url}` on the bucket's public domain. Reads never touch the
 Worker; Cloudflare serves the bucket's custom domain directly.

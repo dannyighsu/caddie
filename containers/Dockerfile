@@ -177,10 +177,6 @@ ENV DEV_ENV_CACHE_URL=http://dev-env-cache.internal
 # LANE_STATE binding and keyed by this container's own lane. Needs zstd, which
 # is in the apt layer above (harness/src/executor/lane-state.ts, MAT-194).
 ENV LANE_STATE_URL=http://lane-state.internal
-# Where a coding session uploads pull-request screenshots — intercepted the
-# same way, answered from the Worker's PR_SHOTS binding, which hands back a
-# public URL to embed (containers/worker/src/pr-shots.ts).
-ENV PR_SHOTS_URL=http://pr-shots.internal
 
 WORKDIR /caddie
 

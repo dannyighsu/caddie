@@ -95,8 +95,9 @@ const LANE_STATE_HOST = "lane-state.internal";
 /**
  * The host a container uploads pull-request screenshots to — answered by
  * `prShotsRequest` from the `PR_SHOTS` binding, and served back to reviewers
- * from the bucket's public domain. `PR_SHOTS_URL` in containers/Dockerfile names
- * it to the session. See ./pr-shots.ts.
+ * from the bucket's public domain. The cloud-coding-session skill names it
+ * directly — no image `ENV`, because a session's environment is filtered
+ * (`agentBaseEnv`) and wouldn't see one. See ./pr-shots.ts.
  */
 const PR_SHOTS_HOST = "pr-shots.internal";
 

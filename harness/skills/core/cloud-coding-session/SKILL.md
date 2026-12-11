@@ -325,7 +325,7 @@ answers with a URL to embed:
 ```bash
 for f in shots/*; do
   printf '%s ' "$f"
-  curl -sS --fail-with-body -T "$f" "${PR_SHOTS_URL:-http://pr-shots.internal}/$(basename "$f")"; echo
+  curl -sS --fail-with-body -T "$f" "http://pr-shots.internal/$(basename "$f")"; echo
 done
 # shots/after-wide.png {"url":"https://pr-shots.<zone>/<random>/after-wide.png"}
 ```
@@ -367,9 +367,17 @@ git diff --name-only --diff-filter=AM "origin/$base"...HEAD -- \
 ```
 
 Anything it prints must be an asset the change genuinely needs (a new icon, a
-test fixture). A screenshot is not one: remove it in a new commit
-(`git rm --cached <file> && git commit -m "Remove screenshot from the branch"`),
-since rewriting pushed history is off the table, and upload it instead.
+test fixture). A screenshot is not one: move it into `shots/` and remove it
+from the branch in a new commit, since rewriting pushed history is off the
+table, then upload it instead:
+
+```bash
+git rm -q --cached <file> && mv <file> shots/
+git commit -m "Remove screenshot from the branch"
+```
+
+Moving it matters: a file merely untracked outside `shots/` is picked up again
+by the end-of-turn rescue commit and pushed right back.
 
 ### A running preview
 
