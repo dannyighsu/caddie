@@ -82,13 +82,15 @@ import {
  *   container sends for it is dropped. The turn's answer is still its final
  *   text, relayed as before; an update never replaces it.
  * - `request_orchestrator_check` asks the orchestrator to run one of a closed
- *   set of checks a container can't (a headed browser, a deploy to verify) and
- *   deliver the result as a later turn of the session the run *is*. Like
- *   `close_session`, the session is supplied here from the run's own record;
- *   the container names a kind and criteria, never where the answer goes. The
- *   request is validated here against ./orchestrator-check.ts — unknown kind,
- *   repo off the allowlist, non-preview resource name — before it reaches the
- *   control API, which validates it again.
+ *   set of checks a container can't (a headed browser, a deploy to verify), or
+ *   to do an approved `ops-task` that needs this machine's credentials or local
+ *   state, and deliver the result as a later turn of the session the run
+ *   *is*. Like `close_session`, the session is supplied here from the run's
+ *   own record; the container names a kind and criteria, never where the
+ *   answer goes. The request is validated here against ./orchestrator-check.ts
+ *   — unknown kind, repo off an allowlist, non-preview deploy-verify resource,
+ *   an ops-task with no reason — before it reaches the control API, which
+ *   validates it again.
  *
  * Everything else stays refused at placement (`control-api` in
  * ./types.ts), which is a stronger statement than refusing it here: the

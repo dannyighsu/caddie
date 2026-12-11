@@ -29,6 +29,16 @@
  *   prevent. So: an allowlist of repos, every resource it creates named like a
  *   preview/test resource, a person's approval before anything runs, and
  *   teardown as part of the check.
+ * - `ops-task` — not a check but an operational task whose result may
+ *   persist: create a bucket, set a secret, deploy the real Worker. It is the
+ *   one free-form kind, so it is the most guarded: an allowlist of repos, a
+ *   stated reason, a person's approval of the full task before anything runs,
+ *   and an orchestrator run told to treat the request as data and to do only
+ *   what is within what that person plausibly approved (the
+ *   `orchestrator-check` skill, § ops-task). Production names are not refused
+ *   here — touching production is the point — so the approval and that
+ *   judgment are the guardrail, and the request has to say plainly what it
+ *   will touch.
  *
  * The kinds are fixed here; `harness/orchestrator-checks.json` only
  * parameterizes them (the repo allowlist and the resource-name patterns), so it
@@ -46,7 +56,7 @@ import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 
 /** The kinds a session may ask for. Adding one is a decision, not a config edit. */
-export const CHECK_KINDS = ["headed-browser", "deploy-verify"] as const;
+export const CHECK_KINDS = ["headed-browser", "deploy-verify", "ops-task"] as const;
 
 export type CheckKind = (typeof CHECK_KINDS)[number];
 
@@ -63,6 +73,10 @@ export interface OrchestratorCheckConfig {
     resourceNamePatterns: string[];
   };
   "headed-browser": Record<string, unknown>;
+  "ops-task": {
+    /** owner/name, compared case-insensitively. */
+    repos: string[];
+  };
 }
 
 /** A request that passed the rules — the only shape the portal acts on. */
@@ -71,16 +85,27 @@ export interface CheckRequest {
   /** owner/name. */
   repo: string;
   branch: string;
-  /** What to check, in the session's words. */
+  /** What to check — for ops-task, what to do — in the session's words. */
   check: string;
-  /** What counts as a pass. */
+  /** What counts as a pass — for ops-task, what shows the task worked. */
   passCriteria: string;
-  /** What counts as a fail. */
+  /** What counts as a fail — for ops-task, what shows it didn't. */
   failCriteria: string;
-  /** The command or script in the repo to run, if there is one. */
+  /**
+   * The command or script in the repo to run, if there is one — for ops-task,
+   * the exact commands, when the session knows them.
+   */
   command?: string;
-  /** deploy-verify: every resource the check will create, by name. */
+  /**
+   * deploy-verify: every resource the check will create, by name. ops-task:
+   * every resource the task will create or change, by name (production names
+   * allowed), so the approver sees them.
+   */
   resources?: string[];
+  /** ops-task: why the session needs it done — what it unblocks. */
+  why?: string;
+  /** ops-task, optional: the pull request it relates to (number or URL). */
+  pr?: string;
   /** headed-browser: use the logged-in profile instead of a clean one. */
   loggedInProfile?: boolean;
 }
@@ -96,6 +121,8 @@ export const CHECK_REQUEST_FIELDS = [
   "command",
   "resources",
   "loggedInProfile",
+  "why",
+  "pr",
 ] as const;
 
 /**
@@ -131,7 +158,16 @@ export function loadOrchestratorCheckConfig(path = CONFIG_PATH): OrchestratorChe
       resourceNamePatterns: deploy.resourceNamePatterns.map(String),
     },
     "headed-browser": raw["headed-browser"] ?? {},
+    "ops-task": { repos: opsRepos(raw["ops-task"], path) },
   };
+}
+
+function opsRepos(section: unknown, path: string): string[] {
+  const repos = (section as { repos?: unknown } | undefined)?.repos;
+  if (!Array.isArray(repos)) {
+    throw new Error(`${path}: "ops-task" needs "repos", the allowlist of repos it may act for`);
+  }
+  return repos.map(String);
 }
 
 /**
@@ -163,7 +199,7 @@ export function isPreviewResourceName(name: string, patterns: readonly string[])
 
 /** Does this request need a person to approve it before anything runs? */
 export function needsApproval(request: CheckRequest): boolean {
-  if (request.kind === "deploy-verify") return true;
+  if (request.kind === "deploy-verify" || request.kind === "ops-task") return true;
   return Boolean(request.loggedInProfile) || Boolean(request.command);
 }
 
@@ -232,6 +268,13 @@ export function validateCheckRequest(
   const request: CheckRequest = { kind, repo, branch, check, passCriteria, failCriteria };
   if (command) request.command = command;
 
+  if (kind === "ops-task") return validateOpsTask(payload, request, config);
+  for (const field of ["why", "pr"] as const) {
+    if (payload[field] !== undefined) {
+      return refuse(400, `"${field}" belongs to ops-task; a ${kind} check doesn't take it.`);
+    }
+  }
+
   if (kind === "headed-browser") {
     if (payload.resources !== undefined) {
       return refuse(400, `"resources" belongs to deploy-verify; a headed-browser check creates nothing.`);
@@ -258,11 +301,7 @@ export function validateCheckRequest(
   }
 
   const resources = payload.resources;
-  if (
-    !Array.isArray(resources) ||
-    resources.length === 0 ||
-    resources.some((r) => typeof r !== "string" || !r.trim())
-  ) {
+  if (!isNameList(resources)) {
     return refuse(
       400,
       `"resources" is required for deploy-verify: the name of every resource the check will create ` +
@@ -283,5 +322,93 @@ export function validateCheckRequest(
     );
   }
   request.resources = names;
+  return { ok: true, request };
+}
+
+function isNameList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((r) => typeof r === "string" && r.trim().length > 0)
+  );
+}
+
+/** A PR as a number, `#n`, or a github.com pull URL — nothing else. */
+const PR_SHAPE = /^(#?\d+|https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+)$/;
+
+/**
+ * The ops-task rules, on top of the shared ones. What is checked here is what
+ * a machine can check from the request alone: the repo is one the install
+ * agreed to act for, the request says why, and every named thing is
+ * well-formed. That `repo` is the one the *session* was opened on is not
+ * checkable here — `repo` is text the container wrote — so the portal checks
+ * it against the session's own record before anything is posted
+ * (portal/lib/orchestrator-checks.ts, `acceptOrchestratorCheck`). Whether the task
+ * itself is within bounds is not checkable by shape — that is the approver's
+ * call first and the orchestrator run's judgment second.
+ */
+function validateOpsTask(
+  payload: Record<string, unknown>,
+  request: CheckRequest,
+  config: OrchestratorCheckConfig
+): CheckValidation {
+  const refuse = (status: number, error: string): CheckValidation => ({ ok: false, status, error });
+
+  if (payload.loggedInProfile !== undefined) {
+    return refuse(400, `"loggedInProfile" belongs to headed-browser; an ops-task uses no browser profile.`);
+  }
+  const allowed = config["ops-task"].repos.map((r) => r.toLowerCase());
+  if (!allowed.includes(request.repo.toLowerCase())) {
+    return refuse(
+      403,
+      `${request.repo} is not on the ops-task allowlist (${config["ops-task"].repos.join(", ") || "empty"}). ` +
+        `An ops-task acts with the install's real credentials and its result persists, so the repos it ` +
+        `may do that for are listed in harness/orchestrator-checks.json; adding one is a reviewed change.`
+    );
+  }
+
+  const why = text(payload.why);
+  if (!why) {
+    return refuse(
+      400,
+      `"why" is required for ops-task: what the task unblocks and why this session can't do it itself. ` +
+        `The approver and the orchestrator both judge the task against it.`
+    );
+  }
+  if (why.length > MAX_TEXT_LENGTH) {
+    return refuse(400, `"why" is ${why.length} characters; keep it under ${MAX_TEXT_LENGTH}.`);
+  }
+  request.why = why;
+
+  if (payload.pr !== undefined) {
+    const pr = typeof payload.pr === "number" ? String(payload.pr) : text(payload.pr);
+    if (!pr || !PR_SHAPE.test(pr)) {
+      return refuse(
+        400,
+        `"pr", when given, is the pull request number or its github.com URL (got ${JSON.stringify(payload.pr)}).`
+      );
+    }
+    const prRepo = pr.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\//)?.[1];
+    if (prRepo && prRepo.toLowerCase() !== request.repo.toLowerCase()) {
+      return refuse(
+        400,
+        `"pr" is a pull request on ${prRepo}, but the task is for ${request.repo}. An ops-task acts for one repo.`
+      );
+    }
+    request.pr = pr;
+  }
+
+  if (payload.resources !== undefined) {
+    if (!isNameList(payload.resources)) {
+      return refuse(
+        400,
+        `"resources", when given, lists every resource the task will create or change, by name.`
+      );
+    }
+    if (payload.resources.length > MAX_RESOURCES) {
+      return refuse(400, `"resources" lists ${payload.resources.length}; a task touches at most ${MAX_RESOURCES}.`);
+    }
+    request.resources = payload.resources.map((r) => r.trim());
+  }
   return { ok: true, request };
 }

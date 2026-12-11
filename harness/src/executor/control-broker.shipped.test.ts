@@ -186,6 +186,22 @@ describe("shipped capabilities vs the broker's allowlist", () => {
     expect(agent.profiles.coding.addCapabilities).toContain("orchestrator-check");
   });
 
+  it("an ops-task runs on a profile with no capability at all, on this machine", async () => {
+    // An ops-task acts with the machine's own credentials through the shell —
+    // that is the point of it — so everything else is taken away: no browser,
+    // no mail, no egress, no control API. It can do the task; it can't tell
+    // anyone about it except through its result.
+    const agent = JSON.parse(await readFile(resolve(HARNESS_ROOT, "agent/agent.json"), "utf-8"));
+    const profile = agent.profiles["orchestrator-ops"];
+    expect(profile).toBeTruthy();
+    expect(profile.executor ?? "persistent").toBe("persistent");
+    const mounted = new Set(
+      (agent.capabilities as string[]).filter((c) => !(profile.removeCapabilities ?? []).includes(c))
+    );
+    for (const c of profile.addCapabilities ?? []) mounted.add(c);
+    expect([...mounted]).toEqual([]);
+  });
+
   it("a session can't message another session: message_session is the orchestrator's alone", async () => {
     // `message_session` names its target — any open session — so it is the
     // kind of action a container must never be able to post. It lives on

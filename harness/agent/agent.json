@@ -45,6 +45,12 @@
       "grant": "user",
       "executor": "persistent"
     },
+    "orchestrator-ops": {
+      "removeCapabilities": ["notion", "egress", "browser", "google-calendar", "google-gmail", "email", "email-team", "reply", "session-update", "introspect", "local-rag", "purge", "artifacts", "linear"],
+      "enableChrome": false,
+      "grant": "user",
+      "executor": "persistent"
+    },
     "orchestrator-check-logged-in": {
       "removeCapabilities": ["notion", "egress", "google-calendar", "google-gmail", "email", "email-team", "reply", "introspect", "local-rag", "purge", "artifacts", "linear", "session-update"],
       "enableChrome": false,

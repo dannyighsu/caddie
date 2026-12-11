@@ -582,6 +582,27 @@ export async function recordSessionRef(
 }
 
 /**
+ * The repo a code-channel session was opened on (`conversations.repo`), or
+ * null when the channel is not a recorded session or its brief named none.
+ *
+ * Deliberately not its `session_refs`: a `marker` ref is learned from any
+ * roster-authored PR carrying the session's marker, and the session opens PRs
+ * with the install's own token, so a container could add a repo to that list
+ * by opening one. The repo it was opened on is set by the orchestrator when it
+ * opens the session, and nothing in the container can change it. See
+ * ./orchestrator-checks, which refuses an ops-task for any other repo.
+ */
+export async function getSessionOpenedRepo(externalId: string): Promise<string | null> {
+  await ensureSchema();
+  const result = await getPool().query(
+    `SELECT repo FROM conversations WHERE external_id = $1`,
+    [externalId]
+  );
+  const repo = result.rows[0]?.repo;
+  return typeof repo === "string" && repo ? repo : null;
+}
+
+/**
  * The code-channel session that owns `(repo, branch)`, or null.
  *
  * Restricted to **code-channel** conversations (the two-segment `slack:C123`

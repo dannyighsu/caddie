@@ -75,6 +75,16 @@ reachable by the user running it (`docker info` must work, not just
 `docker --version`). A plain `docker build --platform linux/amd64 -f
 containers/Dockerfile .` is a useful smoke test of the image alone.
 
+**A coding session can ask for these steps instead of a person.** A session
+whose change needs a bucket created, a domain attached, a secret set or the
+runner redeployed calls `request_orchestrator_check` with `kind: "ops-task"`:
+what to do, why, the exact commands and the resources by name. A team member
+approves it in the session's channel, and the orchestrator does what was
+approved — from the live checkout, as above, without switching its branch —
+and reports what it left in place and what it refused, as the session's next
+turn (docs/EXECUTORS.md § Orchestrator checks). Secrets are set from the
+install's own store; the session never sees a value.
+
 **A deploy interrupts the turns in flight.** The rollout sends each running
 instance `SIGTERM`. The runner stops the turn, pushes its work in progress to
 the session's branch as `WIP: interrupted by a runner redeploy`, and tells the

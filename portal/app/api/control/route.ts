@@ -16,8 +16,10 @@
  *   message_session — Queue a message from the orchestrator as an open coding session's next
  *                turn, posted visibly into its channel (lib/session-message.ts). Never brokered.
  *   request_orchestrator_check — A cloud coding session asks for a check only this machine can
- *                run; answered at once with an id, the result arrives later as a turn of the
- *                session (lib/orchestrator-checks.ts). Reached only through the broker.
+ *                run, or an ops-task only it can do (credentials, local state; always
+ *                approved in Slack first); answered at once with an id, the result arrives
+ *                later as a turn of the session (lib/orchestrator-checks.ts). Reached only
+ *                through the broker.
  *
  * Supports `scheduledFor` for one-shot deferred execution,
  * or `cron` for recurring jobs.
@@ -658,7 +660,7 @@ async function executeOpenSession(
 }
 
 /**
- * A cloud coding session's request for an orchestrator check. The broker has
+ * A cloud coding session's request for an orchestrator check or ops-task. The broker has
  * already validated it and set `slackChannel` to the session the run *is*;
  * this validates again and answers with an id at once. Everything after —
  * approval, the run, delivering the result into the session — is

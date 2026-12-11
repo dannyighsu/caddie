@@ -541,8 +541,11 @@ open and close it when that is done. If you are unsure, don't close:
   assume CI's green covers your run.
 - For those two — a check that needs a real headed browser, or infrastructure
   that has to be deployed to be verified — `request_orchestrator_check` asks
-  the orchestrator to run it, after you have tried yourself. Fire-and-forget:
-  finish the turn, and the result arrives as a later one. `CODING.md` § Checks
-  only the orchestrator can run.
+  the orchestrator to run it, after you have tried yourself. The same tool,
+  with `kind: "ops-task"`, asks it to *do* credentialled or local-state work
+  you can't do from here and that should stay done — create a bucket, set a
+  Worker secret, deploy the real Worker — after a team member approves it.
+  Fire-and-forget: finish the turn, and the result arrives as a later one.
+  `CODING.md` § Checks and tasks only the orchestrator can run.
 - A command refused by policy is a thing to report, not to route around: say
   which command and what you were doing.

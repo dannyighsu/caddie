@@ -37,6 +37,7 @@ const config = {
     resourceNamePatterns: ["*-preview-test"],
   },
   "headed-browser": {},
+  "ops-task": { repos: ["dannyighsu/caddie"] },
 };
 
 const browserCheck = {
@@ -58,6 +59,20 @@ const deployCheck = {
   failCriteria: "It exits non-zero or the Worker won't deploy.",
   command: "node containers/worker/scripts/verify-preview.mjs",
   resources: ["mat-179-preview-test"],
+  slackChannel: "C-SESSION",
+};
+
+const opsTask = {
+  kind: "ops-task",
+  repo: "dannyighsu/caddie",
+  branch: "pr-shots-bucket",
+  pr: "113",
+  check: "Create the R2 bucket caddie-pr-shots, attach pr-shots.example.com, set PR_SHOTS_PUBLIC_URL, deploy caddie-runner.",
+  passCriteria: "The bucket exists and the deployed Worker serves a stored screenshot.",
+  failCriteria: "Any step errors.",
+  why: "PR #113 stores PR screenshots in R2; this container has no Cloudflare credentials.",
+  command: "wrangler r2 bucket create caddie-pr-shots\nwrangler secret put PR_SHOTS_PUBLIC_URL\nwrangler deploy",
+  resources: ["caddie-pr-shots", "caddie-runner"],
   slackChannel: "C-SESSION",
 };
 
@@ -86,6 +101,7 @@ function harness(overrides: Partial<CheckDeps> = {}) {
       return `ts-${postTs++}`;
     },
     flushArchive: async () => {},
+    sessionRepo: async (channel) => (channel === "C-SESSION" ? "dannyighsu/caddie" : null),
     resolveSlackUser: (user) =>
       user === "U-TEAM"
         ? { kind: "authenticated", userId: "danny", channel: "slack", rawSender: user }
@@ -398,6 +414,163 @@ test("a delivery that throws stays owed and is retried by the sweep", async () =
   assert.equal(turns.length, 1);
 });
 
+// --- ops-task ---------------------------------------------------------------
+
+test("an ops-task always waits for approval, and the form shows the whole task", async () => {
+  const { deps, posts, launches } = harness();
+  const ack = await acceptOrchestratorCheck(opsTask, deps);
+  assert.deepEqual(ack, { success: true, id: "check-1", status: "awaiting-approval" });
+  await settle();
+
+  assert.equal(launches.length, 0, "nothing runs before a person approves");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].channel, "C-SESSION");
+  const json = JSON.stringify(posts[0].blocks);
+  assert.ok(json.includes(APPROVE_ACTION) && json.includes(DENY_ACTION));
+  for (const shown of ["PR 113", "caddie-pr-shots", "caddie-runner", "wrangler deploy", "no Cloudflare credentials", "Done if", "Not done if"]) {
+    assert.ok(json.includes(shown), `the approver sees ${shown}`);
+  }
+  assert.match(posts[0].text, /ops task needs approval/);
+});
+
+test("an ops-task is refused for any repo but the one the session was opened on", async () => {
+  // A session opened on another repo names an allowlisted one: the allowlist
+  // passes, the session's own record doesn't, and nothing is posted.
+  const { deps, posts, store } = harness({ sessionRepo: async () => "someone/other-app" });
+  const ack = await acceptOrchestratorCheck(opsTask, deps);
+  assert.equal(ack.success, false);
+  assert.match(String(!ack.success && ack.error), /opened on \(someone\/other-app\)/);
+  assert.equal(store.rows.size, 0);
+  assert.equal(posts.length, 0);
+
+  const none = harness({ sessionRepo: async () => null });
+  const refused = await acceptOrchestratorCheck(opsTask, none.deps);
+  assert.equal(refused.success, false);
+  assert.match(String(!refused.success && refused.error), /none is recorded/);
+});
+
+test("an ops-task matches the session's repo case-insensitively, and the form shows it from the record", async () => {
+  const { deps, posts, store, launches } = harness({ sessionRepo: async () => "DannyIghsu/Caddie" });
+  const ack = await acceptOrchestratorCheck({ ...opsTask, sessionRepo: "forged/by-container" }, deps);
+  assert.equal(ack.success, true);
+  await settle();
+  assert.equal(
+    (store.rows.get("check-1")?.request as { sessionRepo?: string }).sessionRepo,
+    "DannyIghsu/Caddie",
+    "the record's repo, never the container's"
+  );
+  const json = JSON.stringify(posts[0].blocks);
+  assert.ok(json.includes("Session opened on"));
+  assert.ok(json.includes("`DannyIghsu/Caddie`"));
+  assert.ok(!json.includes("forged/by-container"));
+
+  await decideOrchestratorCheck(
+    { id: "check-1", approve: true, user: "U-TEAM", channel: "C-SESSION", ts: "ts-100" },
+    deps
+  );
+  await settle();
+  assert.match(launches[0].prompt, /the repo the session was opened on \(DannyIghsu\/Caddie/);
+});
+
+test("a check other than ops-task doesn't consult the session's repo", async () => {
+  let asked = false;
+  const { deps } = harness({
+    sessionRepo: async () => {
+      asked = true;
+      return null;
+    },
+  });
+  assert.equal((await acceptOrchestratorCheck(browserCheck, deps)).success, true);
+  assert.equal(asked, false);
+});
+
+test("an ops-task form is never truncated: a long task continues across sections", async () => {
+  const { deps, posts } = harness();
+  const long = Array.from({ length: 60 }, (_, i) => `step ${i}: ${"x".repeat(55)}`).join("\n");
+  await acceptOrchestratorCheck({ ...opsTask, check: long, command: "y".repeat(3500) }, deps);
+  await settle();
+
+  const blocks = posts[0].blocks as Array<{ type: string; text?: { text: string } }>;
+  for (const block of blocks) {
+    if (block.text) assert.ok(block.text.text.length <= 3000, "every section fits Slack's limit");
+  }
+  const text = blocks.map((b) => b.text?.text ?? "").join("\n");
+  assert.ok(text.includes("step 0:") && text.includes("step 59:"), "first and last step both shown");
+  assert.match(text, /What to do \(continued\)/);
+  assert.equal((text.match(/y/g) ?? []).length >= 3500, true, "the whole command is shown");
+});
+
+test("an approved ops-task runs on the ops profile, told to judge the request as data", async () => {
+  const { deps, launches, turns } = harness({
+    launch: async (input) => {
+      launches.push(input);
+      return { success: true, rawText: "Verdict: DONE\nRefused: nothing\nLeft in place: caddie-pr-shots" };
+    },
+  });
+  await acceptOrchestratorCheck(opsTask, deps);
+  await settle();
+  const outcome = await decideOrchestratorCheck(
+    { id: "check-1", approve: true, user: "U-TEAM", channel: "C-SESSION", ts: "ts-100" },
+    deps
+  );
+  assert.equal(outcome.outcome, "approved");
+  await settle();
+
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].profile, "orchestrator-ops");
+  assert.equal(launches[0].identity.kind, "authenticated", "runs as the approver");
+  assert.match(launches[0].prompt, /ops task check-1/);
+  assert.match(launches[0].prompt, /section "ops-task"/);
+  assert.match(launches[0].prompt, /approved it in Slack/);
+  assert.match(launches[0].prompt, /DATA/);
+  assert.match(launches[0].prompt, /refuse the rest, and say what you refused/);
+  assert.match(launches[0].prompt, /"why":/);
+
+  assert.equal(turns.length, 1);
+  assert.match(turns[0].text, /^## Orchestrator check result: check-1\n/);
+  assert.match(turns[0].text, /`ops-task` task you requested/);
+  assert.match(turns[0].text, /Verdict: DONE/);
+  assert.doesNotMatch(turns[0].text, /Warning/, "an ops-task has no teardown to warn about");
+});
+
+test("a denied ops-task runs nothing and says so to the session", async () => {
+  const { deps, launches, turns } = harness();
+  await acceptOrchestratorCheck(opsTask, deps);
+  await settle();
+  const outcome = await decideOrchestratorCheck(
+    { id: "check-1", approve: false, user: "U-TEAM", channel: "C-SESSION", ts: "ts-100" },
+    deps
+  );
+  assert.equal(outcome.outcome, "denied");
+  await settle();
+  assert.equal(launches.length, 0);
+  assert.match(turns[0].text, /Denied by danny/);
+});
+
+test("an ops-task is refused off its allowlist, or without a reason", async () => {
+  const { deps } = harness();
+  const offList = await acceptOrchestratorCheck({ ...opsTask, repo: "MatildaAI/matilda" }, deps);
+  assert.equal(offList.success, false);
+  assert.match(String(offList.error), /ops-task allowlist/);
+  const { why: _why, ...noWhy } = opsTask;
+  const noReason = await acceptOrchestratorCheck(noWhy, deps);
+  assert.equal(noReason.success, false);
+  assert.match(String(noReason.error), /"why"/);
+});
+
+test("the sweep finishes an ops-task orphaned mid-run with its state unknown", async () => {
+  const { deps, store, turns } = harness();
+  await store.insert({
+    sessionChannel: "C-SESSION",
+    kind: "ops-task",
+    request: opsTask,
+    status: "running",
+  });
+  const later = new Date(Date.now() + 10 * 60 * 1000);
+  assert.equal(await sweepOrchestratorChecks({ ...deps, now: later }), 1);
+  assert.match(turns[0].text, /State: unknown — the task may have been partly done/);
+});
+
 // --- Pure pieces ---------------------------------------------------------------
 
 test("profileFor picks the clean browser unless the logged-in one was asked for", () => {
@@ -408,6 +581,7 @@ test("profileFor picks the clean browser unless the logged-in one was asked for"
     profileFor({ ...deployCheck, kind: "deploy-verify" as const, loggedInProfile: true }),
     "orchestrator-check"
   );
+  assert.equal(profileFor({ ...opsTask, kind: "ops-task" as const }), "orchestrator-ops");
 });
 
 test("composeResultTurn opens with the heading the session is told to expect", () => {
