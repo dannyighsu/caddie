@@ -98,6 +98,21 @@ bucket_name = "caddie-dev-env-cache"
 binding = "LANE_STATE"
 bucket_name = "caddie-lane-state"
 
+# Screenshots cloud coding sessions put in their pull requests, so they never
+# have to be committed to the task branch (src/pr-shots.ts). The container
+# uploads through this Worker at `pr-shots.internal`; reviewers' browsers (and
+# GitHub's image proxy) read them from the bucket's public custom domain, which
+# PR_SHOTS_PUBLIC_URL names. Public by URL: anyone with an image's link can
+# see it. Create the bucket once per install and connect a domain to it:
+#   pnpm dlx wrangler r2 bucket create caddie-pr-shots
+#   pnpm dlx wrangler r2 bucket domain add caddie-pr-shots --domain pr-shots.<zone> --zone-id <zone id>
+#   pnpm dlx wrangler secret put PR_SHOTS_PUBLIC_URL   # e.g. https://pr-shots.example.com
+# No lifecycle rule by default: an expired image is a broken picture in a pull
+# request someone may still read. Add one if the bucket's size ever matters.
+[[r2_buckets]]
+binding = "PR_SHOTS"
+bucket_name = "caddie-pr-shots"
+
 # EXECUTOR_TOKEN is the container's bearer token. Set it as a secret, never here:
 #   pnpm dlx wrangler secret put EXECUTOR_TOKEN
 # It must match the orchestrator's EXECUTOR_TOKEN.

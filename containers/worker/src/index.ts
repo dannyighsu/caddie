@@ -58,6 +58,7 @@ import {
   type PreviewTarget,
 } from "./preview";
 import { laneStateRequest } from "./lane-state";
+import { prShotsRequest } from "./pr-shots";
 
 // Outbound interception is delivered through this entrypoint: the runtime hands
 // a container's intercepted request to `ContainerProxy`, which looks up the
@@ -90,6 +91,14 @@ const PREVIEW_CONTROL_HOST = "preview.internal";
  * the runner. See ./lane-state.ts and MAT-194.
  */
 const LANE_STATE_HOST = "lane-state.internal";
+
+/**
+ * The host a container uploads pull-request screenshots to — answered by
+ * `prShotsRequest` from the `PR_SHOTS` binding, and served back to reviewers
+ * from the bucket's public domain. `PR_SHOTS_URL` in containers/Dockerfile names
+ * it to the session. See ./pr-shots.ts.
+ */
+const PR_SHOTS_HOST = "pr-shots.internal";
 
 export class CaddieRunner extends Container<Env> {
   defaultPort = 8080;
@@ -128,6 +137,8 @@ export class CaddieRunner extends Container<Env> {
           console.log(`[lane-state] ${err}`);
           return new Response(`lane state failed: ${err}\n`, { status: 502 });
         }),
+      [PR_SHOTS_HOST]: (request: Request, env: Env) =>
+        prShotsRequest(request, env.PR_SHOTS, env.PR_SHOTS_PUBLIC_URL),
     };
   }
 
@@ -459,6 +470,15 @@ interface Env {
    * wrangler.toml for the bucket and its expiry rule.
    */
   LANE_STATE?: R2Bucket;
+  /**
+   * Where cloud coding sessions keep pull-request screenshots, so they never
+   * have to be committed to the task branch. Optional: without it, or without
+   * `PR_SHOTS_PUBLIC_URL`, an upload is a 503 and the session links its preview
+   * instead. See ./pr-shots.ts and `[[r2_buckets]]` in wrangler.toml.
+   */
+  PR_SHOTS?: R2Bucket;
+  /** The bucket's public custom domain, e.g. `https://pr-shots.example.com`. */
+  PR_SHOTS_PUBLIC_URL?: string;
   /**
    * The bearer token the orchestrator presents, checked here and again inside
    * the container. Set with `wrangler secret put EXECUTOR_TOKEN`; it must match

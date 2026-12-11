@@ -260,6 +260,10 @@ pnpm dev >/tmp/dev.log 2>&1 &
 until curl -sf -o /dev/null http://127.0.0.1:3000/; do sleep 2; done
 ```
 
+Shots go in `shots/` at the repo root, which is never committed: exclude it
+before the first one (§ Getting it onto the pull request has the line and the
+reason), then `mkdir -p shots`.
+
 **Prefer the repo's own Playwright** when its lockfile has one. It can sign in,
 wait for a selector instead of a timer, set a viewport, and reuse the fixtures
 and page objects the e2e suite already has — which is the difference between a
@@ -304,35 +308,68 @@ shipping a photograph of a login form.
 
 ### Getting it onto the pull request
 
-`gh` cannot upload an image: GitHub's attachment endpoint belongs to the web UI
-alone. So **commit the PNGs to the task branch in their own commit**, and
-GitHub renders them in the pull request's Files-changed tab:
+**Screenshots never go on the task branch.** Not in their own commit, not "to
+drop before merge": that step gets missed, and the PNGs land in the repo they
+were showing. Keep them in `shots/` at the repo root and keep that directory
+out of git locally, before you take the first one — in `.git/info/exclude`,
+never the repo's `.gitignore`:
 
 ```bash
-git add shots/ && git commit -m "Screenshots for review (drop before merge)"
+grep -qxF '/shots/' .git/info/exclude || echo '/shots/' >> .git/info/exclude
 ```
 
-Keep them in one directory, name them for what they show (`before-wide.png`,
-`after-wide.png`), and say in the body that the commit is there for review and
-can be dropped before merge — a reviewer who wants them gone then has exactly
-one commit to remove. Then link them, each with a line saying what it shows:
+`gh` cannot upload an image (GitHub's attachment endpoint belongs to the web UI
+alone), so upload each one to the install's screenshot store instead. It
+answers with a URL to embed:
+
+```bash
+for f in shots/*; do
+  printf '%s ' "$f"
+  curl -sS --fail-with-body -T "$f" "${PR_SHOTS_URL:-http://pr-shots.internal}/$(basename "$f")"; echo
+done
+# shots/after-wide.png {"url":"https://pr-shots.<zone>/<random>/after-wide.png"}
+```
+
+Name each file for what it shows (`before-wide.png`, `after-narrow.png`): the
+name is the last part of the URL. PNG, JPEG, GIF and WebP, up to 10 MB each.
+Every upload gets a new URL, so a re-shot image is a new upload and a new link
+in the body, never a stale one.
+
+Then embed them, each under a line saying what it shows:
 
 ```
 ### Screenshots
-- Before: https://github.com/<owner>/<repo>/blob/<branch>/shots/before-wide.png
-- After:  https://github.com/<owner>/<repo>/blob/<branch>/shots/after-wide.png
+**Before** — the billing form at 1280 wide
+![Before, 1280 wide](https://pr-shots.<zone>/<random>/before-wide.png)
+
+**After** — the same form with the new plan picker
+![After, 1280 wide](https://pr-shots.<zone>/<random>/after-wide.png)
 ```
 
-**Inline `![](…)` embedding only works on a public repo.** GitHub renders
-markdown images through a proxy that fetches anonymously, so a `raw` URL into a
-private repo returns 404 and the reviewer gets a broken image. On a public repo
-embed the `raw.githubusercontent.com` URL and they see it without clicking; on
-a private one link the blob and let the diff do the rendering. Check which you
-are in rather than guessing:
+They render inline in private repos as well as public ones: the store is
+public by URL, which is what lets GitHub's image proxy fetch them. **That also
+means anyone holding a link can open it**, so never shoot a screen with a real
+person's data, a secret or a token on it — use the seeded test account, as
+above. If the upload answers 503, this install has no screenshot store: say so
+in the pull request, describe the change in words and link the preview, and
+still don't commit the images.
+
+**Before every push of the task branch, check no image slipped into it.**
+The exclude keeps `shots/` out of `git add`, but not a screenshot saved
+somewhere else:
 
 ```bash
-gh repo view --json isPrivate --jq .isPrivate
+base=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name)
+git fetch -q origin "$base"
+git diff --name-only --diff-filter=AM "origin/$base"...HEAD -- \
+  ':(glob,icase)**/*.png' ':(glob,icase)**/*.jp*g' ':(glob,icase)**/*.gif' \
+  ':(glob,icase)**/*.webp' 'shots/'
 ```
+
+Anything it prints must be an asset the change genuinely needs (a new icon, a
+test fixture). A screenshot is not one: remove it in a new commit
+(`git rm --cached <file> && git commit -m "Remove screenshot from the branch"`),
+since rewriting pushed history is off the table, and upload it instead.
 
 ### A running preview
 
