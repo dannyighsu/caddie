@@ -122,7 +122,12 @@ const realFlushArchive = async (channel: string) =>
   (await import("./session-close.ts")).flushArchive(channel);
 
 /** A session row, as much of it as routing needs. */
-type SessionRef = { id: string; external_id: string | null };
+type SessionRef = {
+  id: string;
+  external_id: string | null;
+  /** A standing session (`[DO NOT CLOSE]`); its merge turn doesn't close it. */
+  persistent?: boolean;
+};
 
 /** What `findSessionAcrossRenames` reads and writes, injectable for tests. */
 export interface RenameDeps {
@@ -315,10 +320,7 @@ interface Batch {
  */
 export interface ReviewDeps {
   /** The session that owns `(repo, branch)`. Defaults to the db lookup. */
-  findSession?: (
-    repo: string,
-    branch: string
-  ) => Promise<{ id: string; external_id: string | null } | null>;
+  findSession?: (repo: string, branch: string) => Promise<SessionRef | null>;
   /** Starts the turn. Defaults to `handleInboundMessage`. */
   startTurn?: (params: InboundMessageParams) => Promise<unknown>;
   /** Posts the turn's answer into the session's channel. Defaults to `sendMessage`. */
@@ -760,7 +762,7 @@ export async function handlePullRequestClosed(
   );
 
   await startTurn({
-    text: composeClosedTurnText(pr),
+    text: composeClosedTurnText(pr, { persistent: session.persistent === true }),
     externalId,
     traceName: pr.merged ? "github-merged" : "github-closed",
     identity: portalIdentity(defaultPortalOwner()),

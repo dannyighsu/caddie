@@ -1044,10 +1044,20 @@ export function composeReviewStopNotice(event: ReviewEvent, cap: number): string
  * or re-push on its own and to ask — unless the conversation already says the
  * work was abandoned, in which case closing is the honest answer.
  *
+ * A **persistent** session (`[DO NOT CLOSE]`, see `isPersistentSession` in
+ * ./session-entry) is a standing session for a recurring job, and one merged PR
+ * is one night's work rather than the session's. It gets the same ticket
+ * settling, and is told the session stays open for its next task — no
+ * `close_session`, which would be refused anyway. Closed unmerged, it asks
+ * about the work and still doesn't close.
+ *
  * Only the title is repo-controlled text here, and it is the PR the session
  * itself opened. It is still flattened to one line, as a workflow name is.
  */
-export function composeClosedTurnText(pr: PullRequestClosedEvent): string {
+export function composeClosedTurnText(
+  pr: PullRequestClosedEvent,
+  opts: { persistent?: boolean } = {}
+): string {
   const who = pr.actor ? `@${pr.actor}` : "Someone";
   const where = `${pr.repo}#${pr.prNumber}`;
   const lines: string[] = pr.merged
@@ -1066,7 +1076,32 @@ export function composeClosedTurnText(pr: PullRequestClosedEvent): string {
   if (pr.prTitle) lines.push(`PR: ${oneLine(pr.prTitle)}`);
   if (pr.prUrl) lines.push(`URL: ${pr.prUrl}`);
   lines.push(`Branch: ${pr.branch}`, "");
-  if (pr.merged) {
+  if (pr.merged && opts.persistent) {
+    lines.push(
+      "This session is persistent ([DO NOT CLOSE]): a standing session for recurring work. This " +
+        "pull request's work is done, but the session is not — it stays open for its next task, " +
+        "which arrives as a later turn. Check whether anything you were asked for in this task is " +
+        "still outstanding — another pull request of it still open, a follow-up you said you " +
+        "would do, a ticket status that is yours to move.",
+      "",
+      "If this work has a ticket, settle it as usual (`CODING.md` § When the pull request " +
+        "merges). Reread the `## TICKET STATE AFTER THIS PR IS SHIPPED` section as it stands on " +
+        "the merged PR. If it says the ticket can close and nothing in it or in review needs a " +
+        "human decision, move the ticket to the team's completed state (Done) with the tracker's " +
+        "tools, confirm the move, and say so in this turn's answer — follow-ups it calls " +
+        "non-blocking don't hold it open; list them. If anything is open — the section says no or " +
+        "is unsure, a decision only a human can make — don't move the ticket: make this turn's " +
+        "answer the question, short and with your recommendation. If the move fails, say so.",
+      "",
+      "Do NOT call `close_session`: it is refused for a persistent session, and closing it would " +
+        "end the standing session the next task is sent to. End this turn with a short wrap-up " +
+        "of what merged and where the ticket stands, and say the session stays open for its next " +
+        "task. Only a person explicitly asking for this session to be closed changes that.",
+      "",
+      "Don't add commits to this branch: it has merged, and later work on it is work nobody " +
+        "will review. The next task goes on a new branch.",
+    );
+  } else if (pr.merged) {
     lines.push(
       "This is usually where the session's work ends. Check whether anything you were asked " +
         "for is still outstanding — another pull request of this session still open, a " +
@@ -1096,9 +1131,13 @@ export function composeClosedTurnText(pr: PullRequestClosedEvent): string {
         "can't tell from here whether the work was turned down, superseded, or is coming back " +
         "in another form.",
       "",
-      "If this conversation already makes clear the work was abandoned or replaced, close the " +
-        "session with `close_session` and say so. Otherwise say in a line or two what closing " +
-        "it leaves undone, and ask whether to drop the work or redo it differently.",
+      opts.persistent
+        ? "This session is persistent ([DO NOT CLOSE]), so don't close it whatever happened to " +
+            "this pull request: it stays open for its next task. Say in a line or two what " +
+            "closing the PR leaves undone, and ask whether to drop the work or redo it differently."
+        : "If this conversation already makes clear the work was abandoned or replaced, close the " +
+            "session with `close_session` and say so. Otherwise say in a line or two what closing " +
+            "it leaves undone, and ask whether to drop the work or redo it differently.",
     );
   }
   return lines.join("\n");

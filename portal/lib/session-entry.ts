@@ -114,6 +114,47 @@ export function requiresMention(channel: string): boolean {
   return !channel.startsWith("D");
 }
 
+/**
+ * The title marker that makes a session **persistent**: `[DO NOT CLOSE]` at the
+ * start of its title, case-insensitive, or right after the ticket prefix
+ * `codeChannelName` puts there (`MAT-161: [DO NOT CLOSE] ...`).
+ *
+ * A persistent session is a standing one — a recurring job sends each run's
+ * work into it as a `message_session` turn, and each run produces its own pull
+ * request — so a merged PR is not the end of it, and `close_session` refuses it
+ * without `force`. The durable record is the `persistent` column on the
+ * conversation (./db), written when the session is registered: from
+ * `open_session`'s `persistent` parameter, or from this marker on the title.
+ * The marker is the human-visible half — what a person names a standing session
+ * so the sidebar says so — and is read once, at registration (and by the
+ * one-time backfill in ./db, whose SQL pattern mirrors this one), not on every
+ * read.
+ *
+ * What it becomes downstream: the conversation row keeps the title verbatim
+ * (`[DO NOT CLOSE] nightly-fix ...`), which is why the row is what's read. The
+ * Slack channel name does not: Slack slugs a Code channel's name, so the
+ * brackets go and the name comes back as `do-not-close-nightly-fix-...`.
+ */
+export const DO_NOT_CLOSE_MARKER = "[DO NOT CLOSE]";
+
+const DO_NOT_CLOSE_RE = /^(?:[A-Z]{2,10}-\d{1,6}(?: \(part \d+\))?: )?\[do not close\]/i;
+
+/** Whether a session title carries the `[DO NOT CLOSE]` marker. See `DO_NOT_CLOSE_MARKER`. */
+export function hasDoNotCloseMarker(title: string | null | undefined): boolean {
+  if (!title) return false;
+  return DO_NOT_CLOSE_RE.test(title.replace(/\s+/g, " ").trim());
+}
+
+/**
+ * Whether a session being registered is persistent: asked for explicitly
+ * (`open_session`'s `persistent: true`, the preferred route), or titled with
+ * the marker. Either is enough; `persistent: false` does not undo a marker a
+ * person put in the title, since the title is what everyone else reads.
+ */
+export function isPersistentSession(input: { persistent?: boolean; title?: string | null }): boolean {
+  return input.persistent === true || hasDoNotCloseMarker(input.title);
+}
+
 /** A conversation title a person can find later in the portal's list. */
 export function sessionTitle(task: string, given?: string): string {
   const source = (given ?? task).replace(/\s+/g, " ").trim();

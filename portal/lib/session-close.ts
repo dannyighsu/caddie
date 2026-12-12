@@ -42,6 +42,13 @@
  * **A session archived here also loses its lane's saved disk state**
  * (./lane-discard), once the archive has succeeded: nothing will restore it.
  *
+ * **A persistent session is not closed at all** without `force`
+ * (`persistentCloseRefusal`): it is a standing session, so neither the
+ * session's own close nor the orchestrator's sweep may archive it. It never
+ * reaches the lane discard either, so its lane state simply keeps being
+ * rewritten at the end of each turn — until a forced close, which discards it
+ * like any other.
+ *
  * **The orchestrator's `close_session` does not wait.** It is the override for a
  * session that died without closing itself, nothing is waiting to be
  * delivered, and it archives immediately (`archiveNow`) as it always has.
@@ -280,3 +287,49 @@ const realRunningIn = async (channels: string[]): Promise<Set<string>> => {
   const running = await runningRunsByExternalId(channels.map(externalIdOf));
   return new Set(channels.filter((c) => running.has(externalIdOf(c))));
 };
+
+/**
+ * Why `channel` must not be closed, or null when it may be.
+ *
+ * A persistent session (`conversations.persistent`, see `isPersistentSession`
+ * in ./session-entry) is a standing session for a recurring job: each run
+ * lands as a turn and opens its own pull request, so a merged PR — the cue
+ * every other session closes on — is not its end. Both closers are refused:
+ * the session's own `close_session` (the merge-turn habit) and the
+ * orchestrator's (an idle sweep). `force` is the override for a close a person
+ * deliberately asked for.
+ *
+ * A channel with no conversation row is not a registered session and is let
+ * through, as it always was. A lookup that fails refuses: archiving can't be
+ * undone, so a close that can't be shown to be safe waits, and `force` is
+ * still there for the person who means it.
+ */
+export async function persistentCloseRefusal(
+  channel: string,
+  opts: {
+    force?: boolean;
+    lookup?: (channel: string) => Promise<{ persistent: boolean } | null>;
+  } = {}
+): Promise<string | null> {
+  if (opts.force === true) return null;
+  let row: { persistent: boolean } | null;
+  try {
+    row = await (opts.lookup ?? realLookupPersistence)(channel);
+  } catch (err) {
+    console.error(`[SessionClose] Could not read whether ${channel} is persistent; refusing the close:`, err);
+    return (
+      `Could not check whether ${channel} is a persistent session, so it was not closed. ` +
+      "Try again, or pass `force: true` if a person asked for this session to be closed."
+    );
+  }
+  if (!row?.persistent) return null;
+  console.log(`[SessionClose] Refused to close ${channel}: it is a persistent session`);
+  return (
+    `${channel} is a persistent session ([DO NOT CLOSE]) — a standing session for recurring work, ` +
+    "which stays open for its next task when a pull request merges. It was not closed and nothing was posted. " +
+    "Close it only when a person has explicitly asked for this session to be closed, by passing `force: true`."
+  );
+}
+
+const realLookupPersistence = async (channel: string) =>
+  (await import("./db.ts")).getConversationByExternalId(externalIdOf(channel));

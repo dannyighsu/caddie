@@ -21,6 +21,9 @@ import {
   codeChannelRefusal,
   codeChannelArchivedFallback,
   codeChannelInviteProblem,
+  hasDoNotCloseMarker,
+  isPersistentSession,
+  DO_NOT_CLOSE_MARKER,
 } from "./session-entry.ts";
 import { ticketFromChannelName } from "./session-sweep.ts";
 
@@ -784,5 +787,57 @@ describe("open_session never overwrites a live session (2026-12-10, MAT-179)", (
     });
     assert.strictEqual(decision.kind, "live");
     assert.match(decision.kind === "live" ? decision.error : "", /couldn't confirm/);
+  });
+});
+
+describe("the [DO NOT CLOSE] marker", () => {
+  test("is read at the start of a title, in any case", () => {
+    assert.equal(hasDoNotCloseMarker("[DO NOT CLOSE] nightly-fix"), true);
+    assert.equal(hasDoNotCloseMarker("[do not close] codebase-trim"), true);
+    assert.equal(hasDoNotCloseMarker("  [DO  NOT CLOSE]  nightly-fix"), true);
+  });
+
+  test("is read after the ticket prefix a code channel's name puts in front of it", () => {
+    assert.equal(hasDoNotCloseMarker("MAT-161: [DO NOT CLOSE] nightly-fix"), true);
+    assert.equal(hasDoNotCloseMarker("MAT-161 (part 2): [DO NOT CLOSE] nightly-fix"), true);
+  });
+
+  test("survives the name a code channel is given, which is the title the row keeps", () => {
+    const name = codeChannelName({ task: "Nightly fixes for bogtrotter.", title: "[DO NOT CLOSE] nightly-fix" });
+    assert.equal(name, "[DO NOT CLOSE] nightly-fix");
+    assert.equal(hasDoNotCloseMarker(sessionTitle(name, "[DO NOT CLOSE] nightly-fix")), true);
+    // With no title, the brief's first line names the channel, marker and all.
+    const fromTask = codeChannelName({ task: "[DO NOT CLOSE] nightly-fix: tonight's work" });
+    assert.equal(hasDoNotCloseMarker(sessionTitle(fromTask)), true);
+    const ticketed = codeChannelName({ ticket: "MAT-200", task: "x", title: "[DO NOT CLOSE] nightly-fix" });
+    assert.equal(hasDoNotCloseMarker(ticketed), true);
+  });
+
+  test("is not read anywhere but the start, nor from a near-miss", () => {
+    assert.equal(hasDoNotCloseMarker("Fix the bug, [DO NOT CLOSE] the file handle"), false);
+    assert.equal(hasDoNotCloseMarker("DO NOT CLOSE nightly-fix"), false);
+    assert.equal(hasDoNotCloseMarker("[DO NOT CLOSE"), false);
+    assert.equal(hasDoNotCloseMarker(""), false);
+    assert.equal(hasDoNotCloseMarker(null), false);
+  });
+
+  test("the exported marker is the one that is read", () => {
+    assert.equal(hasDoNotCloseMarker(`${DO_NOT_CLOSE_MARKER} job`), true);
+  });
+});
+
+describe("isPersistentSession", () => {
+  test("the explicit parameter is enough on its own", () => {
+    assert.equal(isPersistentSession({ persistent: true, title: "nightly-fix" }), true);
+  });
+  test("so is the title marker", () => {
+    assert.equal(isPersistentSession({ title: "[DO NOT CLOSE] nightly-fix" }), true);
+  });
+  test("persistent: false doesn't undo a marker a person put in the title", () => {
+    assert.equal(isPersistentSession({ persistent: false, title: "[DO NOT CLOSE] nightly-fix" }), true);
+  });
+  test("an ordinary session is not persistent", () => {
+    assert.equal(isPersistentSession({ title: "MAT-161: Broker the control API" }), false);
+    assert.equal(isPersistentSession({}), false);
   });
 });

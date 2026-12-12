@@ -22,6 +22,7 @@ import {
   flushArchive,
   flushStaleArchives,
   memoryArchiveStore,
+  persistentCloseRefusal,
   STALE_ARCHIVE_GRACE_MS,
 } from "./session-close.ts";
 
@@ -282,4 +283,61 @@ test("the override's failed discard is not its failure, and a refused archive di
   const lane = discards();
   assert.equal((await archiveNow("C1", undefined, { ...refused.deps, discardLaneState: lane.discardLaneState })).ok, false);
   assert.deepEqual(lane.calls, []);
+});
+
+// --- Persistent sessions ---
+
+const lookupOf = (rows: Record<string, { persistent: boolean } | null>) => {
+  const asked: string[] = [];
+  return {
+    asked,
+    lookup: async (channel: string) => {
+      asked.push(channel);
+      return rows[channel] ?? null;
+    },
+  };
+};
+
+test("a persistent session's close is refused, with the reason and the override named", async () => {
+  const { lookup, asked } = lookupOf({ C0STAND: { persistent: true } });
+  const refusal = await persistentCloseRefusal("C0STAND", { lookup });
+  assert.ok(refusal);
+  assert.match(refusal, /persistent session/);
+  assert.match(refusal, /DO NOT CLOSE/);
+  assert.match(refusal, /force: true/);
+  assert.match(refusal, /nothing was posted/);
+  assert.deepEqual(asked, ["C0STAND"]);
+});
+
+test("force closes a persistent session, without even asking", async () => {
+  const { lookup, asked } = lookupOf({ C0STAND: { persistent: true } });
+  assert.equal(await persistentCloseRefusal("C0STAND", { force: true, lookup }), null);
+  assert.deepEqual(asked, []);
+});
+
+test("an ordinary session, or a channel with no session row, closes as it always did", async () => {
+  const { lookup } = lookupOf({ C0ONEOFF: { persistent: false } });
+  assert.equal(await persistentCloseRefusal("C0ONEOFF", { lookup }), null);
+  assert.equal(await persistentCloseRefusal("C0UNKNOWN", { lookup }), null);
+});
+
+test("a lookup that fails refuses the close rather than risk archiving a standing session", async () => {
+  const refusal = await persistentCloseRefusal("C0STAND", {
+    lookup: async () => {
+      throw new Error("db down");
+    },
+  });
+  assert.ok(refusal);
+  assert.match(refusal, /Could not check/);
+  assert.match(refusal, /force: true/);
+  // ...and force still gets through for the person who means it.
+  assert.equal(
+    await persistentCloseRefusal("C0STAND", {
+      force: true,
+      lookup: async () => {
+        throw new Error("db down");
+      },
+    }),
+    null
+  );
 });

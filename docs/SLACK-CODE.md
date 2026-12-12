@@ -167,6 +167,42 @@ Two things follow from where that call happens — mid-turn, from a container:
 argument — as the override for a session that died without closing itself. That
 is the case `list_sessions` already surfaces: no branch *and* no `activeRun`.
 
+### Persistent sessions (`[DO NOT CLOSE]`)
+
+Some sessions are **standing sessions** for a recurring job: a nightly job sends
+each run's work into one long-lived session as a `message_session` turn, and
+each run opens its own PR. Closing on a merged PR — the session's own habit, and
+an idle sweep's — would end it after the first night. So a session can be
+**persistent**:
+
+- **The flag is `conversations.persistent`**, written when the session is
+  registered: from `open_session`'s `persistent: true` (the explicit route), or
+  from a title that starts `[DO NOT CLOSE]` — case-insensitive, and also after
+  the ticket prefix a channel name gets (`MAT-161: [DO NOT CLOSE] ...`). The
+  rule is `isPersistentSession` in `portal/lib/session-entry.ts`. The title is
+  read once, at registration, rather than on every read: a durable flag doesn't
+  change because a title was edited, and the explicit parameter needs a column
+  anyway. Sessions opened with the marker before the column existed were
+  backfilled by the migration that added it.
+- **What the marker turns into.** The conversation row keeps the title
+  verbatim, which is why the row is what is read. The Slack channel name does
+  not: Slack slugs a Code channel's name, so `[DO NOT CLOSE] nightly-fix` shows
+  as `do-not-close-nightly-fix` — lowercased, brackets gone. Nothing reads the
+  slug.
+- **`list_sessions` reports `persistent`**, so a sweep can skip it.
+- **`close_session` refuses it** — the session's own and the orchestrator's —
+  before anything is posted, unless `force: true` is passed for a close a person
+  asked for (`persistentCloseRefusal` in `portal/lib/session-close.ts`). A
+  lookup that fails refuses too: archiving can't be undone.
+- **Its merge turn keeps it open**: the ticket is settled as usual and the
+  session says it stays open for its next task
+  ([GITHUB-WEBHOOK.md § A merge or a close](GITHUB-WEBHOOK.md#a-merge-or-a-close)).
+- **Its lane's saved disk is never discarded** (`portal/lib/lane-discard.ts`),
+  because that only happens on archive; it is rewritten at the end of every
+  turn instead. A forced close discards it like any other. The bucket's
+  three-day lifecycle rule still applies, so a standing session idle for longer
+  than that recovers from its branch, as any session would.
+
 ### Reopening a ticket's work
 
 Work on a ticket genuinely restarts — a review comes back, a follow-up lands,
@@ -243,6 +279,7 @@ it, and whether it is executing a turn right now.
 | `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. `null` **together with no `activeRun`** is the interesting case: a session that never put work anywhere is one no PR-driven trigger can ever fire for. `null` *with* an `activeRun` means only that the turn hasn't ended yet, and its work may already be pushed |
 | `repo` | The `owner/name` the work is on, recorded when the session was opened (`conversations.repo`). With the branch it is what routes a review comment back to this session — see [GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md). `null` means no review comment will ever reach it. Unlike `branch` this is written at open time, so it says nothing about whether the session ever ran |
 | `idleDays` | Whole days since `updated_at`, floored — a threshold in days is what a sweep actually asks about |
+| `persistent` | A standing `[DO NOT CLOSE]` session ([Persistent sessions](#persistent-sessions-do-not-close)). A sweep skips it whatever its idle age or PR state; `close_session` refuses it without `force` |
 | `turns`, `lastActivityAt`, `ticket`, `profile`, `executor` | Context for the report |
 
 It **decides nothing**. Whether a session is finished means reading its PR and

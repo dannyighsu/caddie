@@ -69,7 +69,8 @@ const tools = [
       "DO NOT call it to tidy up work you might come back to this afternoon, or while anything is still running — archiving is the end of this channel as far as this app is concerned (it cannot be reopened), and work that genuinely resumes on the ticket later opens that ticket's NEXT channel as a new session with its own branch. " +
       "It is the LAST thing you do in a turn. The closing report is the session's final word in the channel, so put in it everything the person needs — what was delivered, where it is, what you verified, anything left over. The report is posted immediately; this turn's answer is delivered right under it, and then the channel is archived — so make that answer ONE line pointing at the report (\"Closed — report above\"), not a second copy of it. " +
       "On ticketed work whose PR has merged, settle the ticket FIRST: if your TICKET STATE section says it can close and nothing needs a human decision, move it to the team's completed state (Done), confirm the move, and say so in the report; if anything is open, or the move failed, don't call this — ask in the turn's answer instead and wait for the reply. " +
-      "A pull request that is still open is fine, and `prState` is how you say so: the report then carries a line saying it is unmerged and that review feedback will no longer reach the channel. Don't call `prState: \"merged\"` for a PR you have not seen merged.",
+      "A pull request that is still open is fine, and `prState` is how you say so: the report then carries a line saying it is unmerged and that review feedback will no longer reach the channel. Don't call `prState: \"merged\"` for a PR you have not seen merged. " +
+      "PERSISTENT SESSIONS: a session opened as persistent (a `[DO NOT CLOSE]` title, or `persistent` at open) is a standing session for recurring work, and this tool REFUSES to close it — a merged PR ends that task, not the session, which stays open for its next one. Pass `force: true` only when a person in this conversation has explicitly asked for this session to be closed; never because a PR merged or the work looks finished.",
     inputSchema: {
       type: "object",
       properties: {
@@ -91,6 +92,11 @@ const tools = [
           description:
             "The pull request, as a URL (preferred) or `owner/repo#123`. Required unless `prState` is \"none\". It is linked in the closing report.",
         },
+        force: {
+          type: "boolean",
+          description:
+            "Close a PERSISTENT ([DO NOT CLOSE]) session anyway. Without it a persistent session is refused and nothing is posted. Only when a person has explicitly asked for this session to be closed. Has no effect on an ordinary session.",
+        },
       },
       required: ["summary", "prState"],
     },
@@ -111,7 +117,7 @@ async function handleCloseSession(args) {
   const res = await fetch(CONTROL_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "close_session", summary }),
+    body: JSON.stringify({ action: "close_session", summary, ...(args.force === true && { force: true }) }),
   });
 
   const result = await res.json().catch(() => ({ error: "the control API answered with non-JSON" }));
@@ -123,6 +129,9 @@ async function handleCloseSession(args) {
           type: "text",
           text:
             `The session was not closed: ${result.error ?? "unknown error"}` +
+            (result.persistent
+              ? " This is a persistent session: end the turn normally and say it stays open for its next task."
+              : "") +
             (result.summaryPosted
               ? " The closing report was posted, so the channel is still open with it in — say so rather than posting it again."
               : ""),

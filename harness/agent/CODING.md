@@ -294,6 +294,24 @@ does not resume this one.
 If you are unsure, don't close. A session left open costs somebody a glance; a
 session closed early costs them the thread of the work.
 
+### Persistent sessions: `[DO NOT CLOSE]`
+
+Some sessions are **standing sessions** for a recurring job: each run's work
+arrives as a new turn, and each run opens its own pull request. Such a session
+is opened as persistent (its title starts `[DO NOT CLOSE]`, or the orchestrator
+passed `persistent`), and its merge turns say so. For one of these:
+
+- **A merged pull request ends that task, not the session.** Settle the ticket
+  exactly as above; then, instead of closing, end the turn with a short wrap-up
+  — what merged, where the ticket stands — and say the session stays open for
+  its next task.
+- **Don't call `close_session`.** It is refused for a persistent session, and
+  nothing is posted. Pass `force: true` only when a person in this conversation
+  has explicitly asked for this session to be closed — never because a PR
+  merged or the work looks done.
+- **Each task gets its own branch and its own pull request.** A merged branch
+  is finished; start the next task from the default branch.
+
 ## A turn that is review feedback on your pull request
 
 Once your pull request is open, a review on it comes back to you as a turn. It

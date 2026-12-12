@@ -143,6 +143,12 @@ export interface Conversation {
    * non-email threads and for threads predating this tracking.
    */
   seen_channel_ids: string[];
+  /**
+   * A standing coding session that never auto-closes: a merged pull request
+   * doesn't end it and `close_session` refuses it without `force`. Set when the
+   * session is registered. See `isPersistentSession` in lib/session-entry.ts.
+   */
+  persistent: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -273,6 +279,22 @@ DO $$ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS idx_conversations_pending_archive
   ON conversations(external_id) WHERE pending_archive IS NOT NULL;
+
+-- A standing coding session that never auto-closes (lib/session-entry.ts
+-- \`isPersistentSession\`): set at registration from open_session's \`persistent\`
+-- or a "[DO NOT CLOSE]" title. The UPDATE is the one-time backfill for sessions
+-- opened with the marker before this column existed; it runs only in the
+-- migration that adds the column. Its pattern mirrors DO_NOT_CLOSE_RE there.
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'conversations' AND column_name = 'persistent'
+  ) THEN
+    ALTER TABLE conversations ADD COLUMN persistent BOOLEAN NOT NULL DEFAULT false;
+    UPDATE conversations SET persistent = true
+     WHERE title ~* '^([a-z]{2,10}-[0-9]{1,6}( [(]part [0-9]+[)])?: )?[[]do not close[]]';
+  END IF;
+END $$;
 
 -- Every (repo, branch) a coding session's work is on — the GitHub webhook's
 -- routing key. A session may hold several (a follow-up PR in another repo);
@@ -518,19 +540,22 @@ export async function registerSessionConversation(input: {
   profile: string;
   /** The `owner/name` the session's work is on, when the brief named one. */
   repo?: string;
+  /** A standing session that never auto-closes. See `isPersistentSession`. */
+  persistent?: boolean;
 }): Promise<Conversation> {
   await ensureSchema();
   const result = await getPool().query(
-    `INSERT INTO conversations (id, profile, title, external_id, repo, messages)
-     VALUES ($1, $2, $3, $4, $5, '[]'::jsonb)
+    `INSERT INTO conversations (id, profile, title, external_id, repo, persistent, messages)
+     VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb)
      ON CONFLICT (external_id) WHERE external_id IS NOT NULL DO UPDATE
        SET profile = EXCLUDED.profile,
            title = EXCLUDED.title,
            repo = COALESCE(EXCLUDED.repo, conversations.repo),
+           persistent = EXCLUDED.persistent,
            updated_at = now()
        WHERE (conversations.messages -> 0 ->> 'role') IS DISTINCT FROM 'assistant'
      RETURNING *`,
-    [uuid(), input.profile, input.title, input.externalId, input.repo ?? null]
+    [uuid(), input.profile, input.title, input.externalId, input.repo ?? null, input.persistent === true]
   );
   if (result.rows.length === 0) {
     throw new Error(
@@ -545,6 +570,8 @@ export interface SessionRefRow {
   id: string;
   external_id: string | null;
   repo: string;
+  /** Whether the session is a standing one (`conversations.persistent`). */
+  persistent: boolean;
 }
 
 /**
@@ -615,7 +642,7 @@ export async function getSessionByRef(
 ): Promise<SessionRefRow | null> {
   await ensureSchema();
   const result = await getPool().query(
-    `SELECT c.id, c.external_id, r.repo
+    `SELECT c.id, c.external_id, r.repo, c.persistent
        FROM session_refs r JOIN conversations c ON c.id = r.conversation_id
       WHERE lower(r.repo) = lower($1)
         AND lower(r.branch) = lower($2)
@@ -634,7 +661,7 @@ export async function getSessionByRef(
 export async function getSessionRefsByBranch(branch: string): Promise<SessionRefRow[]> {
   await ensureSchema();
   const result = await getPool().query(
-    `SELECT c.id, c.external_id, r.repo
+    `SELECT c.id, c.external_id, r.repo, c.persistent
        FROM session_refs r JOIN conversations c ON c.id = r.conversation_id
       WHERE lower(r.branch) = lower($1)
         AND c.external_id ~ '^slack:[^:]+$'
@@ -1138,6 +1165,7 @@ function rowToConversation(row: Record<string, unknown>): Conversation {
         ? JSON.parse(row.thread_context)
         : row.thread_context) as ThreadContext | null,
     seen_channel_ids: (row.seen_channel_ids as string[] | null) ?? [],
+    persistent: row.persistent === true,
     created_at: (row.created_at as Date).toISOString(),
     updated_at: (row.updated_at as Date).toISOString(),
   };
