@@ -302,10 +302,11 @@ test("a persistent session's close is refused, with the reason and the override 
   const { lookup, asked } = lookupOf({ C0STAND: { persistent: true } });
   const refusal = await persistentCloseRefusal("C0STAND", { lookup });
   assert.ok(refusal);
-  assert.match(refusal, /persistent session/);
-  assert.match(refusal, /DO NOT CLOSE/);
-  assert.match(refusal, /force: true/);
-  assert.match(refusal, /nothing was posted/);
+  assert.equal(refusal.persistent, true);
+  assert.match(refusal.error, /persistent session/);
+  assert.match(refusal.error, /DO NOT CLOSE/);
+  assert.match(refusal.error, /force: true/);
+  assert.match(refusal.error, /nothing was posted/);
   assert.deepEqual(asked, ["C0STAND"]);
 });
 
@@ -328,8 +329,11 @@ test("a lookup that fails refuses the close rather than risk archiving a standin
     },
   });
   assert.ok(refusal);
-  assert.match(refusal, /Could not check/);
-  assert.match(refusal, /force: true/);
+  // Refused, but not called persistent: the tools would tell an ordinary
+  // session to stay open for good rather than retry.
+  assert.equal(refusal.persistent, false);
+  assert.match(refusal.error, /Could not check/);
+  assert.match(refusal.error, /try the close again/);
   // ...and force still gets through for the person who means it.
   assert.equal(
     await persistentCloseRefusal("C0STAND", {

@@ -291,6 +291,11 @@ const realRunningIn = async (channels: string[]): Promise<Set<string>> => {
 /**
  * Why `channel` must not be closed, or null when it may be.
  *
+ * `persistent` says which of the two refusals it is, and is true only when the
+ * row says so: a failed lookup is not evidence about the session, and a caller
+ * told "persistent" would keep a finished one-task session open for good
+ * instead of retrying.
+ *
  * A persistent session (`conversations.persistent`, see `isPersistentSession`
  * in ./session-entry) is a standing session for a recurring job: each run
  * lands as a turn and opens its own pull request, so a merged PR — the cue
@@ -310,25 +315,30 @@ export async function persistentCloseRefusal(
     force?: boolean;
     lookup?: (channel: string) => Promise<{ persistent: boolean } | null>;
   } = {}
-): Promise<string | null> {
+): Promise<{ error: string; persistent: boolean } | null> {
   if (opts.force === true) return null;
   let row: { persistent: boolean } | null;
   try {
     row = await (opts.lookup ?? realLookupPersistence)(channel);
   } catch (err) {
     console.error(`[SessionClose] Could not read whether ${channel} is persistent; refusing the close:`, err);
-    return (
-      `Could not check whether ${channel} is a persistent session, so it was not closed. ` +
-      "Try again, or pass `force: true` if a person asked for this session to be closed."
-    );
+    return {
+      persistent: false,
+      error:
+        `Could not check whether ${channel} is a persistent session, so it was not closed and ` +
+        "nothing was posted. This is a transient failure, not a finding about the session: try " +
+        "the close again. Pass `force: true` only if a person asked for this session to be closed.",
+    };
   }
   if (!row?.persistent) return null;
   console.log(`[SessionClose] Refused to close ${channel}: it is a persistent session`);
-  return (
-    `${channel} is a persistent session ([DO NOT CLOSE]) — a standing session for recurring work, ` +
-    "which stays open for its next task when a pull request merges. It was not closed and nothing was posted. " +
-    "Close it only when a person has explicitly asked for this session to be closed, by passing `force: true`."
-  );
+  return {
+    persistent: true,
+    error:
+      `${channel} is a persistent session ([DO NOT CLOSE]) — a standing session for recurring work, ` +
+      "which stays open for its next task when a pull request merges. It was not closed and nothing was posted. " +
+      "Close it only when a person has explicitly asked for this session to be closed, by passing `force: true`.",
+  };
 }
 
 const realLookupPersistence = async (channel: string) =>

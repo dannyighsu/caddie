@@ -828,7 +828,16 @@ export async function closeSlackSession(input: {
   // Before anything is posted: a refused close must leave no closing report
   // behind in a channel that is staying open.
   const refusal = await persistentCloseRefusal(input.channel, { force: input.force });
-  if (refusal) return { success: false, error: refusal, summaryPosted: false, persistent: true };
+  if (refusal) {
+    return {
+      success: false,
+      error: refusal.error,
+      summaryPosted: false,
+      // Only when the row says so — a failed lookup refuses too, but is no
+      // finding about the session, and the tools read this as one.
+      ...(refusal.persistent && { persistent: true as const }),
+    };
+  }
   let summaryTs: string | undefined;
   if (input.summary?.trim()) {
     summaryTs = await sendMessage(input.channel, input.summary);
