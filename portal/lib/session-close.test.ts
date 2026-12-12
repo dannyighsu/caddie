@@ -287,7 +287,7 @@ test("the override's failed discard is not its failure, and a refused archive di
 
 // --- Persistent sessions ---
 
-const lookupOf = (rows: Record<string, { persistent: boolean } | null>) => {
+const lookupOf = (rows: Record<string, { title: string | null } | null>) => {
   const asked: string[] = [];
   return {
     asked,
@@ -299,26 +299,27 @@ const lookupOf = (rows: Record<string, { persistent: boolean } | null>) => {
 };
 
 test("a persistent session's close is refused, with the reason and the override named", async () => {
-  const { lookup, asked } = lookupOf({ C0STAND: { persistent: true } });
+  const { lookup, asked } = lookupOf({ C0STAND: { title: "[PERSISTENT] nightly-fix" } });
   const refusal = await persistentCloseRefusal("C0STAND", { lookup });
   assert.ok(refusal);
   assert.equal(refusal.persistent, true);
   assert.match(refusal.error, /persistent session/);
-  assert.match(refusal.error, /DO NOT CLOSE/);
+  assert.match(refusal.error, /\[PERSISTENT\]/);
   assert.match(refusal.error, /force: true/);
   assert.match(refusal.error, /nothing was posted/);
   assert.deepEqual(asked, ["C0STAND"]);
 });
 
 test("force closes a persistent session, without even asking", async () => {
-  const { lookup, asked } = lookupOf({ C0STAND: { persistent: true } });
+  const { lookup, asked } = lookupOf({ C0STAND: { title: "[PERSISTENT] nightly-fix" } });
   assert.equal(await persistentCloseRefusal("C0STAND", { force: true, lookup }), null);
   assert.deepEqual(asked, []);
 });
 
 test("an ordinary session, or a channel with no session row, closes as it always did", async () => {
-  const { lookup } = lookupOf({ C0ONEOFF: { persistent: false } });
+  const { lookup } = lookupOf({ C0ONEOFF: { title: "MAT-161: Broker the control API" }, C0UNTITLED: { title: null } });
   assert.equal(await persistentCloseRefusal("C0ONEOFF", { lookup }), null);
+  assert.equal(await persistentCloseRefusal("C0UNTITLED", { lookup }), null);
   assert.equal(await persistentCloseRefusal("C0UNKNOWN", { lookup }), null);
 });
 

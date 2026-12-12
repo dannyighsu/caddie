@@ -32,6 +32,8 @@
  * Postgres. ./sessions is the part that does the talking.
  */
 
+import { isPersistentTitle } from "./session-entry.ts";
+
 /** As much of a conversation row as these rules need. */
 export interface SessionRecord {
   id: string;
@@ -41,8 +43,6 @@ export interface SessionRecord {
   executor: string | null;
   branch: string | null;
   repo: string | null;
-  /** Absent on a row read before the column existed; read as false. */
-  persistent?: boolean;
   created_at: string;
   updated_at: string;
   messages: unknown[];
@@ -77,10 +77,10 @@ export interface SessionSummary {
    */
   repo: string | null;
   /**
-   * A standing session (`[DO NOT CLOSE]`) that stays open across merged pull
-   * requests. A sweep leaves it alone whatever its idle age or PR state, and
-   * `close_session` refuses it without `force`. See `isPersistentSession` in
-   * ./session-entry.
+   * A standing session (its title starts `[PERSISTENT]`) that stays open
+   * across merged pull requests. A sweep leaves it alone whatever its idle age
+   * or PR state, and `close_session` refuses it without `force`. See
+   * `isPersistentTitle` in ./session-entry.
    */
   persistent: boolean;
   /** Turns recorded in the conversation, the seed post included. */
@@ -240,7 +240,7 @@ export function summarizeSession(
     executor: row.executor,
     branch: row.branch,
     repo: row.repo,
-    persistent: row.persistent === true,
+    persistent: isPersistentTitle(row.title),
     turns: Array.isArray(row.messages) ? row.messages.length : 0,
     createdAt: row.created_at,
     lastActivityAt: row.updated_at,

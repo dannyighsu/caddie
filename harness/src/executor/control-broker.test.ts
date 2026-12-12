@@ -190,7 +190,7 @@ describe("authorization, which is the whole security model", () => {
   });
 
   it("forwards close_session's force, still on the run's own channel", () => {
-    // `force` is how a persistent ([DO NOT CLOSE]) session is closed when a
+    // `force` is how a persistent (`[PERSISTENT]`) session is closed when a
     // person asks. It must reach the portal, and must not carry a channel.
     const authorized = authorizeControlCall(
       call("close_session", { summary: "Closing as asked.", force: true, slackChannel: "C-OTHER" }),

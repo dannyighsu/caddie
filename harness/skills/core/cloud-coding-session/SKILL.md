@@ -515,8 +515,8 @@ next turn. If the status move fails, say so and leave the session open rather
 than archiving with the ticket silently in the wrong state. `CODING.md` § When
 the pull request merges has the whole rule.
 
-**A persistent session never closes itself.** If its title starts `[DO NOT
-CLOSE]` (or its merge turn says it is persistent), it is a standing session for
+**A persistent session never closes itself.** If its merge turn says it is
+persistent (its title and channel name start `[PERSISTENT]`), it is a standing session for
 a recurring job: settle the ticket as above, then end the turn saying the session
 stays open for its next task, and don't call `close_session` — it is refused
 without `force: true`, which is only for a close a person explicitly asked for.

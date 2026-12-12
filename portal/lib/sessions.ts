@@ -67,7 +67,8 @@ import {
   codeChannelInviteProblem,
   walkCodeChannelParts,
   gateExistingCodeChannel,
-  isPersistentSession,
+  isPersistentTitle,
+  withPersistentMarker,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
 import { archiveNow, deferArchive, persistentCloseRefusal } from "./session-close";
@@ -114,8 +115,9 @@ export interface OpenSlackSessionInput {
   codeChannel?: boolean;
   /**
    * A standing session that never auto-closes — for a recurring job that sends
-   * each run's work into one long-lived session. Also set by a `[DO NOT CLOSE]`
-   * title. See `isPersistentSession` in ./session-entry.
+   * each run's work into one long-lived session. Recorded as a `[PERSISTENT]`
+   * prefix on the title, which a title can also carry itself. See
+   * `isPersistentTitle` in ./session-entry.
    */
   persistent?: boolean;
   /**
@@ -140,7 +142,7 @@ export type OpenSlackSessionResult =
       executor: string;
       /** The repo recorded on the session, when the brief named one. */
       repo?: string;
-      /** Whether the session was registered as persistent (never auto-closed). */
+      /** Whether the session is persistent (its title carries `[PERSISTENT]`). */
       persistent: boolean;
       requiresMention: boolean;
       /** Code channel only: its display name, the ticket it is for, and who was invited. */
@@ -191,6 +193,12 @@ export async function openSlackSession(
   }
   if (!input.task?.trim()) {
     return { success: false, error: "A task is required: it is the session's first turn." };
+  }
+  // `persistent: true` is recorded on the title, the one place every reader
+  // looks — so it has to be there before the title names the channel and the
+  // conversation. With no title given, the task stands in for it, as it would.
+  if (input.persistent === true) {
+    input = { ...input, title: withPersistentMarker(input.title ?? input.task) };
   }
 
   const agent = await getAgentConfig();
@@ -287,13 +295,11 @@ export async function openSlackSession(
   // is something that raced us rather than a conversation worth preserving.
   const externalId = sessionExternalId(channel, threadTs);
   const title = sessionTitle(input.task, input.title);
-  const persistent = isPersistentSession({ persistent: input.persistent, title });
   const conversation = await registerSessionConversation({
     externalId,
     title,
     profile: check.profile,
     ...(repo && { repo }),
-    persistent,
   });
 
   // The brief's place in the lane queue, taken synchronously — no `await`
@@ -349,7 +355,7 @@ export async function openSlackSession(
     profile: check.profile,
     executor: check.executor,
     ...(repo && { repo }),
-    persistent,
+    persistent: isPersistentTitle(title),
     requiresMention: mustMention,
     ...(fellBackToThread && { fellBackToThread }),
   };
@@ -574,13 +580,11 @@ async function finishCodeChannelSession(opts: {
   // unrun. See `registerSessionConversation`.
   const externalId = codeChannelExternalId(channel);
   const title = sessionTitle(name, input.title);
-  const persistent = isPersistentSession({ persistent: input.persistent, title });
   const conversation = await registerSessionConversation({
     externalId,
     title,
     profile,
     ...(repo && { repo }),
-    persistent,
   });
 
   // Synchronously, as in the thread path: this is a channel the person can
@@ -637,7 +641,7 @@ async function finishCodeChannelSession(opts: {
     profile,
     executor,
     ...(repo && { repo }),
-    persistent,
+    persistent: isPersistentTitle(title),
     // Slack delivers every message in a code channel, mention or not.
     requiresMention: false,
     channelName: name,

@@ -215,8 +215,8 @@ interface ControlRequest {
   originMessageTs?: string;
   /**
    * Open a standing session that never auto-closes — one long-lived session a
-   * recurring job sends each run's work into. A `[DO NOT CLOSE]` title does the
-   * same. See `isPersistentSession` in lib/session-entry.
+   * recurring job sends each run's work into. Recorded as a `[PERSISTENT]`
+   * prefix on the title. See `isPersistentTitle` in lib/session-entry.
    */
   persistent?: boolean;
 

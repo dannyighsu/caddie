@@ -289,13 +289,13 @@ was (routed on the head repo, so a fork's PR reaches nobody).
   turned down, superseded or is coming back, so it is told not to reopen or
   re-push on its own, and to ask — unless the conversation already makes clear
   the work was abandoned, in which case it closes.
-- **Persistent session** (`[DO NOT CLOSE]`, see
-  [SLACK-CODE.md § Persistent sessions](SLACK-CODE.md#persistent-sessions-do-not-close)):
+- **Persistent session** (title starts `[PERSISTENT]`, see
+  [SLACK-CODE.md § Persistent sessions](SLACK-CODE.md#persistent-sessions-persistent)):
   the turn is told the session is a standing one. Merged, it settles the ticket
   exactly as above, then wraps up and says it stays open for its next task —
   no `close_session`, which is refused for it anyway. Closed unmerged, it asks
-  about the work and doesn't close. The flag reaches the turn on the routing
-  row (`session_refs` joined to `conversations.persistent`).
+  about the work and doesn't close. The title reaches the handler on the routing
+  row (`session_refs` joined to `conversations.title`).
 
 Both run as the install owner, for the reasons the CI turn does.
 

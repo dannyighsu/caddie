@@ -70,7 +70,7 @@ const tools = [
       "It is the LAST thing you do in a turn. The closing report is the session's final word in the channel, so put in it everything the person needs — what was delivered, where it is, what you verified, anything left over. The report is posted immediately; this turn's answer is delivered right under it, and then the channel is archived — so make that answer ONE line pointing at the report (\"Closed — report above\"), not a second copy of it. " +
       "On ticketed work whose PR has merged, settle the ticket FIRST: if your TICKET STATE section says it can close and nothing needs a human decision, move it to the team's completed state (Done), confirm the move, and say so in the report; if anything is open, or the move failed, don't call this — ask in the turn's answer instead and wait for the reply. " +
       "A pull request that is still open is fine, and `prState` is how you say so: the report then carries a line saying it is unmerged and that review feedback will no longer reach the channel. Don't call `prState: \"merged\"` for a PR you have not seen merged. " +
-      "PERSISTENT SESSIONS: a session opened as persistent (a `[DO NOT CLOSE]` title, or `persistent` at open) is a standing session for recurring work, and this tool REFUSES to close it — a merged PR ends that task, not the session, which stays open for its next one. Pass `force: true` only when a person in this conversation has explicitly asked for this session to be closed; never because a PR merged or the work looks finished.",
+      "PERSISTENT SESSIONS: a session whose title starts `[PERSISTENT]` (which `persistent: true` at open puts there) is a standing session for recurring work, and this tool REFUSES to close it — a merged PR ends that task, not the session, which stays open for its next one. Pass `force: true` only when a person in this conversation has explicitly asked for this session to be closed; never because a PR merged or the work looks finished.",
     inputSchema: {
       type: "object",
       properties: {
@@ -95,7 +95,7 @@ const tools = [
         force: {
           type: "boolean",
           description:
-            "Close a PERSISTENT ([DO NOT CLOSE]) session anyway. Without it a persistent session is refused and nothing is posted. Only when a person has explicitly asked for this session to be closed. Has no effect on an ordinary session.",
+            "Close a PERSISTENT session (title starts `[PERSISTENT]`) anyway. Without it a persistent session is refused and nothing is posted. Only when a person has explicitly asked for this session to be closed. Has no effect on an ordinary session.",
         },
       },
       required: ["summary", "prState"],

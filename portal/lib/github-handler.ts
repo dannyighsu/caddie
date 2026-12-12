@@ -68,6 +68,7 @@
  */
 
 import { codeChannelFromExternalId } from "./session-sweep.ts";
+import { isPersistentTitle } from "./session-entry.ts";
 import { teamLookup } from "@caddie/harness";
 import { teamRoster } from "./team.ts";
 import { defaultPortalOwner, portalIdentity, type ResolvedIdentity } from "./identity.ts";
@@ -125,8 +126,8 @@ const realFlushArchive = async (channel: string) =>
 type SessionRef = {
   id: string;
   external_id: string | null;
-  /** A standing session (`[DO NOT CLOSE]`); its merge turn doesn't close it. */
-  persistent?: boolean;
+  /** The session's title; a `[PERSISTENT]` one's merge turn doesn't close it. */
+  title?: string | null;
 };
 
 /** What `findSessionAcrossRenames` reads and writes, injectable for tests. */
@@ -762,7 +763,7 @@ export async function handlePullRequestClosed(
   );
 
   await startTurn({
-    text: composeClosedTurnText(pr, { persistent: session.persistent === true }),
+    text: composeClosedTurnText(pr, { persistent: isPersistentTitle(session.title) }),
     externalId,
     traceName: pr.merged ? "github-merged" : "github-closed",
     identity: portalIdentity(defaultPortalOwner()),

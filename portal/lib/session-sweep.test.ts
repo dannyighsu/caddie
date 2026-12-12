@@ -126,10 +126,10 @@ test("a session summary carries the channel, the branch and the idle age", () =>
   assert.equal(summary.idleDays, 7);
 });
 
-test("the summary says whether a session is persistent, false when the row predates the flag", () => {
-  assert.equal(summarizeSession(row({ persistent: true }), NOW)?.persistent, true);
-  assert.equal(summarizeSession(row({ persistent: false }), NOW)?.persistent, false);
-  assert.equal(summarizeSession(row(), NOW)?.persistent, false);
+test("the summary says whether a session is persistent, read off its title", () => {
+  assert.equal(summarizeSession(row({ title: "[PERSISTENT] nightly-fix" }), NOW)?.persistent, true);
+  assert.equal(summarizeSession(row({ title: "MAT-161: Broker the control API" }), NOW)?.persistent, false);
+  assert.equal(summarizeSession(row({ title: null }), NOW)?.persistent, false);
 });
 
 test("the summary carries the repo, so nothing downstream has to guess it", () => {

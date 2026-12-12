@@ -115,44 +115,44 @@ export function requiresMention(channel: string): boolean {
 }
 
 /**
- * The title marker that makes a session **persistent**: `[DO NOT CLOSE]` at the
+ * The title marker that makes a session **persistent**: `[PERSISTENT]` at the
  * start of its title, case-insensitive, or right after the ticket prefix
- * `codeChannelName` puts there (`MAT-161: [DO NOT CLOSE] ...`).
+ * `codeChannelName` puts there (`MAT-161: [PERSISTENT] ...`).
  *
- * A persistent session is a standing one — a recurring job sends each run's
- * work into it as a `message_session` turn, and each run produces its own pull
- * request — so a merged PR is not the end of it, and `close_session` refuses it
- * without `force`. The durable record is the `persistent` column on the
- * conversation (./db), written when the session is registered: from
- * `open_session`'s `persistent` parameter, or from this marker on the title.
- * The marker is the human-visible half — what a person names a standing session
- * so the sidebar says so — and is read once, at registration (and by the
- * one-time backfill in ./db, whose SQL pattern mirrors this one), not on every
- * read.
+ * A persistent session is a standing code channel for recurring work — a job
+ * sends each run's work into it as a `message_session` turn, and each run
+ * produces its own pull request — so a merged PR is not the end of it, and
+ * `close_session` refuses it without `force`.
+ *
+ * **The title is the record.** There is no separate flag: `open_session`'s
+ * `persistent: true` puts the marker on the title (`withPersistentMarker`), and
+ * everything that asks — the close refusal, the merge turn, `list_sessions` —
+ * reads it off the conversation row's title. One place to look, and it is the
+ * one a person sees in the sidebar.
  *
  * What it becomes downstream: the conversation row keeps the title verbatim
- * (`[DO NOT CLOSE] nightly-fix ...`), which is why the row is what's read. The
- * Slack channel name does not: Slack slugs a Code channel's name, so the
- * brackets go and the name comes back as `do-not-close-nightly-fix-...`.
+ * (`[PERSISTENT] nightly-fix ...`), which is what is read. The Slack channel
+ * name does not: Slack slugs a Code channel's name, so the brackets go and it
+ * shows as `persistent-nightly-fix-...`. Nothing reads the slug.
  */
-export const DO_NOT_CLOSE_MARKER = "[DO NOT CLOSE]";
+export const PERSISTENT_MARKER = "[PERSISTENT]";
 
-const DO_NOT_CLOSE_RE = /^(?:[A-Z]{2,10}-\d{1,6}(?: \(part \d+\))?: )?\[do not close\]/i;
+const PERSISTENT_RE = /^(?:[A-Z]{2,10}-\d{1,6}(?: \(part \d+\))?: )?\[persistent\]/i;
 
-/** Whether a session title carries the `[DO NOT CLOSE]` marker. See `DO_NOT_CLOSE_MARKER`. */
-export function hasDoNotCloseMarker(title: string | null | undefined): boolean {
+/** Whether a session title carries the `[PERSISTENT]` marker. See `PERSISTENT_MARKER`. */
+export function isPersistentTitle(title: string | null | undefined): boolean {
   if (!title) return false;
-  return DO_NOT_CLOSE_RE.test(title.replace(/\s+/g, " ").trim());
+  return PERSISTENT_RE.test(title.replace(/\s+/g, " ").trim());
 }
 
 /**
- * Whether a session being registered is persistent: asked for explicitly
- * (`open_session`'s `persistent: true`, the preferred route), or titled with
- * the marker. Either is enough; `persistent: false` does not undo a marker a
- * person put in the title, since the title is what everyone else reads.
+ * `text` with the `[PERSISTENT]` marker in front, unless it already carries it.
+ * How `open_session`'s `persistent: true` is recorded: on the title, which then
+ * names both the conversation and the code channel.
  */
-export function isPersistentSession(input: { persistent?: boolean; title?: string | null }): boolean {
-  return input.persistent === true || hasDoNotCloseMarker(input.title);
+export function withPersistentMarker(text: string): string {
+  const trimmed = text.trim();
+  return isPersistentTitle(trimmed) ? trimmed : `${PERSISTENT_MARKER} ${trimmed}`;
 }
 
 /** A conversation title a person can find later in the portal's list. */

@@ -130,7 +130,7 @@ const tools = [
       "WHERE IT OPENS: a Slack Code channel of its own, which needs no @mention and shows the session's status — named for the ticket when the work has one (e.g. `MAT-161: Broker the control API`) and for the task when it doesn't. `codeChannel: false` puts it in a thread next to this conversation instead; Slack refusing to create a channel also falls back to a thread, and the tool result says why. Either way it is a NEW place, not this conversation. Tell the person where it went, and that the session's own replies land there. " +
       "Its first turn starts immediately and can take several minutes, so this returns as soon as the thread exists — do not wait for a result here, and do not open a second session for the same task. " +
       "A session's filesystem does not survive the container sleeping, so its state lives on a pushed branch; expect it to say so when it re-clones. " +
-      "STANDING SESSIONS: for a recurring job that sends each run's work into one long-lived session (via message_session), pass `persistent: true` (or start the title with `[DO NOT CLOSE]`, which does the same). A persistent session is never auto-closed: its merge turns settle the ticket and keep it open for the next task, and close_session refuses it without `force`.",
+      "STANDING SESSIONS: for a recurring job that sends each run's work into one long-lived session (via message_session), pass `persistent: true`, which starts the session's title and channel name with `[PERSISTENT]` (a title you start with it yourself does the same). A persistent session is never auto-closed: its merge turns settle the ticket and keep it open for the next task, and close_session refuses it without `force`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,7 +173,7 @@ const tools = [
         persistent: {
           type: "boolean",
           description:
-            "Open a STANDING session that is never auto-closed — for a recurring job (e.g. a nightly one) that sends each run's work into this one session with message_session, each run producing its own PR. A merged PR then ends that task but not the session, and close_session refuses it without `force`. A title starting `[DO NOT CLOSE]` sets the same flag; this parameter is the explicit way and is preferred. Leave unset for ordinary one-task sessions.",
+            "Open a STANDING session that is never auto-closed — for a recurring job (e.g. a nightly one) that sends each run's work into this one session with message_session, each run producing its own PR. A merged PR then ends that task but not the session, and close_session refuses it without `force`. It is recorded as a `[PERSISTENT]` prefix on the title and channel name — the title is the flag, so a title you start with `[PERSISTENT]` does the same. Leave unset for ordinary one-task sessions.",
         },
       },
       required: ["task"],
@@ -188,7 +188,7 @@ const tools = [
       "Use it when the work is genuinely done and delivered (the PR is merged, or the person says it's finished) — archiving a channel whose work is still going strands it, and a session mid-turn is still working. " +
       "Only for a code channel, which is every session that got one; a session that fell back to a thread has nothing to archive. " +
       "Archiving is the end of that channel as far as this app is concerned — it cannot reopen one (Slack only unarchives for a user token). The history stays readable in Slack, and work that starts again on the same ticket later opens that ticket's next channel ('MAT-161 (part 2)') as a new session. So close when the work is done, not to tidy up something you might come back to this afternoon. " +
-      "PERSISTENT SESSIONS (`persistent: true` in list_sessions; a `[DO NOT CLOSE]` title) are standing sessions for recurring jobs and are REFUSED here, whatever their PR state or idle age — a sweep skips them. Pass `force: true` only when a person has explicitly asked for that session to be closed.",
+      "PERSISTENT SESSIONS (`persistent: true` in list_sessions; a title starting `[PERSISTENT]`) are standing sessions for recurring jobs and are REFUSED here, whatever their PR state or idle age — a sweep skips them. Pass `force: true` only when a person has explicitly asked for that session to be closed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -216,7 +216,7 @@ const tools = [
       "List the CODING SESSIONS whose Slack Code channels are still open — the sessions you have opened and not closed. " +
       "Slack never archives a code channel itself and closing is a deliberate call — the session's own, normally — so a session that died before it could close itself sits in everyone's sidebar until something notices; this is how you find out which ones exist. " +
       "Each result has: channel (what close_session takes), channelName, ticket, conversationId, title, profile, executor, repo, branch, persistent, turns, createdAt, lastActivityAt and idleDays. " +
-      "`persistent: true` is a standing session for a recurring job ([DO NOT CLOSE]): it is meant to stay open across merged PRs and long idle gaps, so never treat it as finished or dead, and never close it in a sweep — close_session refuses it without `force`. " +
+      "`persistent: true` is a standing session for a recurring job (its title starts `[PERSISTENT]`): it is meant to stay open across merged PRs and long idle gaps, so never treat it as finished or dead, and never close it in a sweep — close_session refuses it without `force`. " +
       "**Read `activeRun` before anything else.** When it is present the session is executing a turn right now (`runId`, `startedAt`, `runningForMinutes`), and `profile`/`executor`/`branch` may still be null simply because all three are written when a run finishes — so a session mid-first-turn looks exactly like one that never started. A session with `activeRun` is working: do not call it dead, do not reopen it, and do not archive it. `runningForMinutes` is elapsed time only — a cloud run reports no progress home, so a long turn is normal and is never by itself evidence of a hang. " +
       "`branch` is next: a session with a branch has work you can look up a PR for (`gh pr list --head <branch>`). `branch: null` AND no `activeRun` is the case nothing else will ever catch — a session that put work nowhere and is not working now. Note the branch is recorded when a turn ends, so a running session's work may already be pushed under a branch this does not yet name; check the remote (`git ls-remote --heads <remote>`) before concluding nothing was produced. " +
       "This decides nothing — whether a session is finished means reading its PR and its last turns, and that is yours to judge. A session whose channel could not be read is still listed, marked `slackUnknown`, so a transient Slack failure never hides a stalled session. " +

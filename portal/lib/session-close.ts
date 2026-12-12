@@ -55,6 +55,7 @@
  */
 
 import type { PendingArchive } from "./db.ts";
+import { isPersistentTitle } from "./session-entry.ts";
 
 /**
  * How long a pending archive waits for a delivery to flush it before the sweep
@@ -296,8 +297,8 @@ const realRunningIn = async (channels: string[]): Promise<Set<string>> => {
  * told "persistent" would keep a finished one-task session open for good
  * instead of retrying.
  *
- * A persistent session (`conversations.persistent`, see `isPersistentSession`
- * in ./session-entry) is a standing session for a recurring job: each run
+ * A persistent session (a `[PERSISTENT]` title, see `isPersistentTitle` in
+ * ./session-entry) is a standing session for a recurring job: each run
  * lands as a turn and opens its own pull request, so a merged PR — the cue
  * every other session closes on — is not its end. Both closers are refused:
  * the session's own `close_session` (the merge-turn habit) and the
@@ -313,11 +314,11 @@ export async function persistentCloseRefusal(
   channel: string,
   opts: {
     force?: boolean;
-    lookup?: (channel: string) => Promise<{ persistent: boolean } | null>;
+    lookup?: (channel: string) => Promise<{ title: string | null } | null>;
   } = {}
 ): Promise<{ error: string; persistent: boolean } | null> {
   if (opts.force === true) return null;
-  let row: { persistent: boolean } | null;
+  let row: { title: string | null } | null;
   try {
     row = await (opts.lookup ?? realLookupPersistence)(channel);
   } catch (err) {
@@ -330,12 +331,12 @@ export async function persistentCloseRefusal(
         "the close again. Pass `force: true` only if a person asked for this session to be closed.",
     };
   }
-  if (!row?.persistent) return null;
+  if (!isPersistentTitle(row?.title)) return null;
   console.log(`[SessionClose] Refused to close ${channel}: it is a persistent session`);
   return {
     persistent: true,
     error:
-      `${channel} is a persistent session ([DO NOT CLOSE]) — a standing session for recurring work, ` +
+      `${channel} is a persistent session (its title starts [PERSISTENT]) — a standing session for recurring work, ` +
       "which stays open for its next task when a pull request merges. It was not closed and nothing was posted. " +
       "Close it only when a person has explicitly asked for this session to be closed, by passing `force: true`.",
   };

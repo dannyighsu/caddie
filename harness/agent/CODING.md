@@ -294,12 +294,13 @@ does not resume this one.
 If you are unsure, don't close. A session left open costs somebody a glance; a
 session closed early costs them the thread of the work.
 
-### Persistent sessions: `[DO NOT CLOSE]`
+### Persistent sessions: `[PERSISTENT]`
 
 Some sessions are **standing sessions** for a recurring job: each run's work
 arrives as a new turn, and each run opens its own pull request. Such a session
-is opened as persistent (its title starts `[DO NOT CLOSE]`, or the orchestrator
-passed `persistent`), and its merge turns say so. For one of these:
+is opened as persistent — its title and channel name start `[PERSISTENT]` —
+and its merge turns say so, which is how you will know: your run context
+doesn't carry the title. For one of these:
 
 - **A merged pull request ends that task, not the session.** Settle the ticket
   exactly as above; then, instead of closing, end the turn with a short wrap-up

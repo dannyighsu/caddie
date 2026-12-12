@@ -134,7 +134,7 @@ const ALLOWED_FIELDS: Record<BrokeredAction, readonly string[]> = {
   reply: ["message", "replyAll", "blocks"],
   react: ["emoji"],
   email_team: ["to", "subject", "message", "html", "threadContext"],
-  // `force` closes a persistent ([DO NOT CLOSE]) session, which is otherwise
+  // `force` closes a persistent (`[PERSISTENT]`) session, which is otherwise
   // refused (portal/lib/session-close.ts). Safe to forward: the channel is still
   // the run's own, so the most it can archive is the session asking.
   close_session: ["summary", "force"],

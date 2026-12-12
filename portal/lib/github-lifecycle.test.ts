@@ -180,7 +180,7 @@ test("the close turn says not to reopen, and to ask unless the work was plainly 
 test("a persistent session's merge turn settles the ticket and keeps the session open", () => {
   const text = composeClosedTurnText(merged, { persistent: true });
   assert.match(text, /^## Pull request merged: dannyighsu\/caddie#90/);
-  assert.match(text, /persistent \(\[DO NOT CLOSE\]\)/);
+  assert.match(text, /persistent \(its title starts \[PERSISTENT\]\)/);
   // The ticket is still settled as usual...
   assert.match(text, /TICKET STATE AFTER THIS PR IS SHIPPED/);
   assert.match(text, /move the ticket to the team's completed state \(Done\)/);
@@ -288,7 +288,7 @@ test("a session on the same branch of an unrelated repo is not taken", async () 
 
 // --- Handler spies ---
 
-function spies(session: (typeof SESSION & { persistent?: boolean }) | null = SESSION) {
+function spies(session: (typeof SESSION & { title?: string | null }) | null = SESSION) {
   const asked: [string, string][] = [];
   const turns: Record<string, unknown>[] = [];
   const posts: [string, string][] = [];
@@ -339,7 +339,7 @@ test("a close without a merge is its own turn", async () => {
 });
 
 test("a merge into a persistent session gets the stay-open turn", async () => {
-  const { deps, turns } = spies({ ...SESSION, persistent: true });
+  const { deps, turns } = spies({ ...SESSION, title: "[PERSISTENT] nightly-fix" });
   await handlePullRequestClosed(merged, deps);
   assert.equal(turns.length, 1);
   assert.match(turns[0].text as string, /stays open for its next task/);

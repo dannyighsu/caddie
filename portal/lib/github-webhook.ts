@@ -1044,7 +1044,7 @@ export function composeReviewStopNotice(event: ReviewEvent, cap: number): string
  * or re-push on its own and to ask — unless the conversation already says the
  * work was abandoned, in which case closing is the honest answer.
  *
- * A **persistent** session (`[DO NOT CLOSE]`, see `isPersistentSession` in
+ * A **persistent** session (a `[PERSISTENT]` title, see `isPersistentTitle` in
  * ./session-entry) is a standing session for a recurring job, and one merged PR
  * is one night's work rather than the session's. It gets the same ticket
  * settling, and is told the session stays open for its next task — no
@@ -1078,7 +1078,7 @@ export function composeClosedTurnText(
   lines.push(`Branch: ${pr.branch}`, "");
   if (pr.merged && opts.persistent) {
     lines.push(
-      "This session is persistent ([DO NOT CLOSE]): a standing session for recurring work. This " +
+      "This session is persistent (its title starts [PERSISTENT]): a standing session for recurring work. This " +
         "pull request's work is done, but the session is not — it stays open for its next task, " +
         "which arrives as a later turn. Check whether anything you were asked for in this task is " +
         "still outstanding — another pull request of it still open, a follow-up you said you " +
@@ -1132,7 +1132,7 @@ export function composeClosedTurnText(
         "in another form.",
       "",
       opts.persistent
-        ? "This session is persistent ([DO NOT CLOSE]), so don't close it whatever happened to " +
+        ? "This session is persistent (its title starts [PERSISTENT]), so don't close it whatever happened to " +
             "this pull request: it stays open for its next task. Say in a line or two what " +
             "closing the PR leaves undone, and ask whether to drop the work or redo it differently."
         : "If this conversation already makes clear the work was abandoned or replaced, close the " +
