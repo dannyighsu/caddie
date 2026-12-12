@@ -28,8 +28,16 @@
  * What is left out of the archive: the agent's seeded home at the workspace
  * root (`SEEDED_PATHS` — the launcher writes it fresh every turn, and its
  * `.env*` is the run's secrets), caches that rebuild themselves, and
- * `dev-env`'s own scratch files. Retention is the bucket's lifecycle rule,
- * about three days after a lane's last save (containers/worker/wrangler.toml).
+ * `dev-env`'s own scratch files.
+ *
+ * **Retention.** A lane's archive is deleted when its coding session closes:
+ * the portal asks the Worker to discard it once the session's channel is
+ * archived (portal/lib/lane-discard.ts). The Worker then refuses every later
+ * save for that lane with a 410, which `upload` below meets as a failure and
+ * aborts, so the closing turn's own save, which runs after its answer is
+ * delivered, can't put the archive back. What never closes, such as a thread
+ * session or a discard that failed, expires by the bucket's lifecycle rule
+ * about three days after its last save (containers/worker/wrangler.toml).
  */
 
 import { execFile } from "child_process";
