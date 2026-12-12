@@ -210,8 +210,9 @@ Worth checking on the first run:
   `/var/lib/dev-env` to the Worker's `LANE_STATE` R2 bucket, and restores them
   on a cold start, but only when the saved checkout is the pushed branch or
   ahead of it. Every failure falls back to the re-clone (MAT-194,
-  `harness/src/executor/lane-state.ts`). The bucket and its three-day expiry
-  are a one-time step per install; see "Lane state" below.
+  `harness/src/executor/lane-state.ts`). A closed session's archive is
+  deleted when it closes. The bucket and its three-day expiry backstop are a
+  one-time step per install; see "Lane state" below.
 - **No documented stable egress IP**, which is why headed-browser work stays on
   the orchestrator permanently rather than waiting on a container feature.
 - **No secrets in the image.** `.dockerignore` keeps every `.env` out; the
@@ -223,8 +224,12 @@ Each lane's disk is saved between container sleeps, so a session's next cold
 start skips the re-clone and the dev environment's setup (MAT-194;
 docs/EXECUTORS.md § Resume has the rules). The second bucket in the deploy
 steps above holds it, one object per lane under `lanes/`. Each turn replaces
-that object, and the lifecycle rule deletes it three days after the lane's last
-save. Like the snapshot cache, the bucket must exist before `wrangler deploy`.
+that object. When the lane's coding session closes and its channel is
+archived, the portal deletes it through the Worker (`DELETE /lane/saved-state`,
+bearer `EXECUTOR_TOKEN`). The Worker leaves a small `lanes/<id>.closed` marker
+that refuses the lane's last end-of-turn save. The lifecycle rule is the
+backstop: it deletes whatever is left (thread sessions that never close, a
+failed discard, the markers) three days after the last write. Like the snapshot cache, the bucket must exist before `wrangler deploy`.
 An install that would rather not have it can drop that `[[r2_buckets]]` block,
 and every cold start then re-clones as before.
 

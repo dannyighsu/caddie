@@ -5,7 +5,7 @@
  */
 
 import { beforeAll, describe, expect, it } from "vitest";
-import { laneStateKey, laneStateRequest } from "./lane-state";
+import { discardLaneState, laneClosedKey, laneStateKey, laneStateRequest } from "./lane-state";
 
 const LANE_A = "a".repeat(64);
 const LANE_B = "b".repeat(64);
@@ -23,6 +23,20 @@ class FakeBucket {
   objects = new Map<string, Uint8Array>();
   uploads = new Map<string, { key: string; parts: Map<number, Uint8Array> }>();
   private next = 0;
+
+  async head(key: string) {
+    const bytes = this.objects.get(key);
+    return bytes ? { size: bytes.length } : null;
+  }
+
+  async put(key: string, value: string) {
+    this.objects.set(key, new TextEncoder().encode(value));
+    return { size: value.length };
+  }
+
+  async delete(key: string) {
+    this.objects.delete(key);
+  }
 
   async get(key: string) {
     const bytes = this.objects.get(key);
@@ -161,5 +175,106 @@ describe("lane state", () => {
     const bucket = new FakeBucket();
     expect((await call(bucket, LANE_A, "PUT", "/state", "x")).status).toBe(405);
     expect((await call(bucket, LANE_A, "GET", "/elsewhere")).status).toBe(404);
+  });
+});
+
+describe("discarding a closed session's lane state", () => {
+  const discard = (bucket: FakeBucket | undefined, lane: string) =>
+    discardLaneState(bucket as unknown as R2Bucket, lane);
+
+  it("deletes the lane's archive, leaves its closed marker, and touches no other lane", async () => {
+    const bucket = new FakeBucket();
+    await save(bucket, LANE_A, ["lane a's work"]);
+    await save(bucket, LANE_B, ["lane b's work"]);
+
+    const res = await discard(bucket, LANE_A);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ deleted: true });
+    expect(bucket.objects.has(laneStateKey(LANE_A))).toBe(false);
+    expect(bucket.objects.has(laneClosedKey(LANE_A))).toBe(true);
+    expect((await call(bucket, LANE_A, "GET", "/state")).status).toBe(404);
+    expect(await (await call(bucket, LANE_B, "GET", "/state")).text()).toBe("lane b's work");
+  });
+
+  it("is idempotent, and says when there was nothing to delete", async () => {
+    const bucket = new FakeBucket();
+    expect(await (await discard(bucket, LANE_A)).json()).toEqual({ deleted: false });
+    expect(await (await discard(bucket, LANE_A)).json()).toEqual({ deleted: false });
+  });
+
+  it("refuses every later save of a closed lane, so the closing turn's own save can't bring it back", async () => {
+    const bucket = new FakeBucket();
+    await discard(bucket, LANE_A);
+    expect((await call(bucket, LANE_A, "POST", "/state/uploads")).status).toBe(410);
+    expect(bucket.objects.has(laneStateKey(LANE_A))).toBe(false);
+  });
+
+  it("stops a save already in flight: its next part is refused and it can be aborted", async () => {
+    const bucket = new FakeBucket();
+    await save(bucket, LANE_A, ["old"]);
+    const { uploadId } = (await (await call(bucket, LANE_A, "POST", "/state/uploads")).json()) as {
+      uploadId: string;
+    };
+    expect((await call(bucket, LANE_A, "PUT", `/state/uploads/${uploadId}/1`, "part one")).status).toBe(200);
+
+    await discard(bucket, LANE_A);
+    expect((await call(bucket, LANE_A, "PUT", `/state/uploads/${uploadId}/2`, "part two")).status).toBe(410);
+    expect((await call(bucket, LANE_A, "DELETE", `/state/uploads/${uploadId}`)).status).toBe(204);
+    expect(bucket.uploads.size).toBe(0);
+    expect(bucket.objects.has(laneStateKey(LANE_A))).toBe(false);
+  });
+
+  it("refuses to complete an upload of a closed lane, and aborts it", async () => {
+    const bucket = new FakeBucket();
+    const { uploadId } = (await (await call(bucket, LANE_A, "POST", "/state/uploads")).json()) as {
+      uploadId: string;
+    };
+    const part = await (await call(bucket, LANE_A, "PUT", `/state/uploads/${uploadId}/1`, "x")).json();
+    await discard(bucket, LANE_A);
+    const done = await call(
+      bucket,
+      LANE_A,
+      "POST",
+      `/state/uploads/${uploadId}/complete`,
+      JSON.stringify({ parts: [part] })
+    );
+    expect(done.status).toBe(410);
+    expect(bucket.uploads.size).toBe(0);
+    expect(bucket.objects.has(laneStateKey(LANE_A))).toBe(false);
+  });
+
+  it("deletes an upload that completes in the instant after the marker is checked", async () => {
+    const bucket = new FakeBucket();
+    const { uploadId } = (await (await call(bucket, LANE_A, "POST", "/state/uploads")).json()) as {
+      uploadId: string;
+    };
+    const part = await (await call(bucket, LANE_A, "PUT", `/state/uploads/${uploadId}/1`, "x")).json();
+    // The discard lands between the pre-completion check and R2's completion.
+    const resume = bucket.resumeMultipartUpload.bind(bucket);
+    bucket.resumeMultipartUpload = (key: string, id: string) => {
+      const upload = resume(key, id);
+      const complete = upload.complete;
+      return {
+        ...upload,
+        complete: async (parts: { partNumber: number; etag: string }[]) => {
+          await discard(bucket, LANE_A);
+          return complete(parts);
+        },
+      };
+    };
+    const done = await call(
+      bucket,
+      LANE_A,
+      "POST",
+      `/state/uploads/${uploadId}/complete`,
+      JSON.stringify({ parts: [part] })
+    );
+    expect(done.status).toBe(410);
+    expect(bucket.objects.has(laneStateKey(LANE_A))).toBe(false);
+  });
+
+  it("is a 503 without the binding and a 400 for something that isn't a lane", async () => {
+    expect((await discard(undefined, LANE_A)).status).toBe(503);
+    expect((await discard(new FakeBucket(), "../snapshots/x")).status).toBe(400);
   });
 });

@@ -374,8 +374,21 @@ has no branch to check against, so nothing is restored on it.
   `lane-state.internal`. The archive is keyed by the asking container's own
   Durable Object id, so a container can only read or replace its own lane's
   state. The upload is multipart, and the previous archive stays in place until
-  a new one completes. Objects expire about three days after a lane's last save
-  (the bucket's lifecycle rule; containers/worker/wrangler.toml).
+  a new one completes.
+- **How long it is kept:** until the session closes. Once a closed session's
+  channel is archived (the session's own `close_session`, flushed after its
+  closing answer is delivered, or the orchestrator's `close_session` override),
+  the portal asks the Worker to discard the lane's archive
+  (`DELETE /lane/saved-state`, bearer `EXECUTOR_TOKEN`; `portal/lib/lane-discard.ts`).
+  The Worker leaves a closed marker beside it, so the closing turn's own
+  end-of-turn save, which runs after its answer is delivered, is refused with a
+  410 rather than putting the archive back. Nothing is discarded while a turn
+  is queued or held for the lane, and the override also skips a session with a
+  turn running. The Stop button and an idle shutdown are not closes and keep
+  the state. Everything else, including sessions opened as threads
+  (`codeChannel: false`, which never close), a discard that failed, and the
+  markers themselves, falls to the bucket's lifecycle rule, about three days
+  after the last write under `lanes/` (containers/worker/wrangler.toml).
 - **When:** the save runs after the result is reported, so the answer never
   waits on an upload. The next run on the instance waits for the save to
   finish before it starts. An interrupted turn (a redeploy) is not saved.

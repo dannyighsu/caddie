@@ -39,9 +39,12 @@
  * has been posted. The sweep is the floor for the one case where nobody is left
  * to post it.
  *
- * **The orchestrator's `close_session` does not come through here.** It is the
- * override for a session that died without closing itself, nothing is waiting
- * to be delivered, and it archives immediately as it always has.
+ * **A session archived here also loses its lane's saved disk state**
+ * (./lane-discard), once the archive has succeeded: nothing will restore it.
+ *
+ * **The orchestrator's `close_session` does not wait.** It is the override for a
+ * session that died without closing itself, nothing is waiting to be
+ * delivered, and it archives immediately (`archiveNow`) as it always has.
  */
 
 import type { PendingArchive } from "./db.ts";
@@ -69,6 +72,12 @@ export interface SessionCloseDeps {
   store?: ArchiveStore;
   /** Slack's archive. Injectable so the ordering rules test without Slack. */
   archive?: Archive;
+  /**
+   * Deletes the closed session's saved disk state (./lane-discard), once its
+   * channel is archived. Best-effort: never throws, and nothing here waits on
+   * what it says.
+   */
+  discardLaneState?: (channel: string, opts?: { override?: boolean }) => Promise<unknown>;
 }
 
 /**
@@ -78,6 +87,9 @@ export interface SessionCloseDeps {
  */
 const realArchive: Archive = async (channel, summaryTs) =>
   (await import("./slack.ts")).archiveCodeChannel(channel, summaryTs);
+
+const realDiscardLaneState = async (channel: string, opts?: { override?: boolean }) =>
+  (await import("./lane-discard.ts")).discardClosedSessionState(channel, opts);
 
 const externalIdOf = (channel: string) => `slack:${channel}`;
 
@@ -146,6 +158,27 @@ export async function deferArchive(
   return true;
 }
 
+/**
+ * Archive `channel` now — the orchestrator's `close_session`, the override for
+ * a session that died without closing itself (./sessions `closeSlackSession`).
+ * Answers Slack's result; once the archive succeeds, discards the lane's saved
+ * state as `flushArchive` does, told it is the override so a session with a
+ * turn still running keeps it. The discard never fails the close.
+ */
+export async function archiveNow(
+  channel: string,
+  summaryTs?: string,
+  deps: SessionCloseDeps = {}
+): Promise<{ ok: boolean; code?: string }> {
+  const archived = await (deps.archive ?? realArchive)(channel, summaryTs);
+  if (archived.ok) {
+    await (deps.discardLaneState ?? realDiscardLaneState)(channel, { override: true }).catch((err: unknown) =>
+      console.warn(`[SessionClose] Could not discard the lane state of ${channel}:`, err)
+    );
+  }
+  return archived;
+}
+
 /** Whether this channel is waiting to be archived. */
 export async function archivePendingFor(
   channel: string,
@@ -186,6 +219,11 @@ export async function flushArchive(channel: string, deps: SessionCloseDeps = {})
       return false;
     }
     console.log(`[SessionClose] Archived code channel ${channel} after its closing turn`);
+    // The session is over, so its lane's saved disk is too. Never fatal: a
+    // failure is logged there and the lifecycle rule is the backstop.
+    await (deps.discardLaneState ?? realDiscardLaneState)(channel).catch((err: unknown) =>
+      console.warn(`[SessionClose] Could not discard the lane state of ${channel}:`, err)
+    );
     return true;
   } catch (err) {
     console.error(`[SessionClose] Could not archive ${channel} after its closing turn:`, err);

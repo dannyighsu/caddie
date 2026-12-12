@@ -90,8 +90,13 @@ bucket_name = "caddie-dev-env-cache"
 # (docs/EXECUTORS.md § Resume). A binding, like the cache above: the container
 # reaches it only through this Worker, and only for its own lane. Optional —
 # without it every cold start re-clones and re-runs setup, as before.
-# Create the bucket once per install, and let a lane's state expire about three
-# days after its last save (a lane that is still active rewrites it every turn):
+# A lane's archive is deleted when its coding session closes (the portal calls
+# `DELETE /lane/saved-state`; src/lane-state.ts `discardLaneState`), which also
+# leaves a `lanes/<id>.closed` marker refusing later saves. The lifecycle rule
+# is the backstop for everything that doesn't close: thread sessions, a failed
+# discard, the markers themselves. Create the bucket once per install, and let
+# whatever is left expire about three days after its last write (a lane that is
+# still active rewrites it every turn):
 #   pnpm dlx wrangler r2 bucket create caddie-lane-state
 #   pnpm dlx wrangler r2 bucket lifecycle add caddie-lane-state expire-lane-state lanes/ --expire-days 3
 [[r2_buckets]]

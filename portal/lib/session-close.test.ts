@@ -16,6 +16,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  archiveNow,
   archivePendingFor,
   deferArchive,
   flushArchive,
@@ -198,4 +199,87 @@ test("an archive the sweep and a delivery race for happens once", async () => {
   ]);
   assert.equal(slack.calls.length, 1);
   assert.equal(swept.length + (delivered ? 1 : 0), 1);
+});
+
+// --- the closed session's lane state ---------------------------------------
+
+/** Records discards; `fail` makes each one reject, as a dead executor would. */
+function discards(fail = false) {
+  const calls: Array<{ channel: string; override?: boolean }> = [];
+  return {
+    calls,
+    discardLaneState: async (channel: string, opts?: { override?: boolean }) => {
+      calls.push({ channel, ...(opts?.override && { override: true }) });
+      if (fail) throw new Error("executor unreachable");
+      return "discarded";
+    },
+  };
+}
+
+test("a self-closed session's lane state is discarded once its channel is archived", async () => {
+  const { deps } = setup();
+  const lane = discards();
+  await deferArchive("C1", "1733.0001", deps);
+  assert.equal(await flushArchive("C1", { ...deps, discardLaneState: lane.discardLaneState }), true);
+  assert.deepEqual(lane.calls, [{ channel: "C1" }]);
+});
+
+test("a delivery into a channel nobody closed discards nothing", async () => {
+  const { deps } = setup();
+  const lane = discards();
+  await flushArchive("C1", { ...deps, discardLaneState: lane.discardLaneState });
+  assert.deepEqual(lane.calls, []);
+});
+
+test("a channel Slack refused to archive keeps its lane state: it can still take turns", async () => {
+  const { deps } = setup({ ok: false, code: "restricted_action" });
+  const lane = discards();
+  await deferArchive("C1", undefined, deps);
+  assert.equal(await flushArchive("C1", { ...deps, discardLaneState: lane.discardLaneState }), false);
+  assert.deepEqual(lane.calls, []);
+});
+
+test("a failed discard never fails the archive", async () => {
+  const { deps, slack } = setup();
+  const lane = discards(true);
+  await deferArchive("C1", undefined, deps);
+  assert.equal(await flushArchive("C1", { ...deps, discardLaneState: lane.discardLaneState }), true);
+  assert.equal(slack.calls.length, 1);
+  assert.equal(lane.calls.length, 1);
+});
+
+test("the sweep's archive discards the lane state too", async () => {
+  const { deps } = setup();
+  const lane = discards();
+  await deferArchive("C1", undefined, { ...deps, now: T0 });
+  const archived = await flushStaleArchives({
+    ...deps,
+    discardLaneState: lane.discardLaneState,
+    now: later(STALE_ARCHIVE_GRACE_MS),
+    runningIn: async () => new Set(),
+  });
+  assert.deepEqual(archived, ["C1"]);
+  assert.deepEqual(lane.calls, [{ channel: "C1" }]);
+});
+
+test("the orchestrator's override archives now and discards as the override", async () => {
+  const { deps, slack } = setup();
+  const lane = discards();
+  assert.deepEqual(await archiveNow("C1", "1733.0002", { ...deps, discardLaneState: lane.discardLaneState }), {
+    ok: true,
+  });
+  assert.deepEqual(slack.calls, [{ channel: "C1", summaryTs: "1733.0002" }]);
+  assert.deepEqual(lane.calls, [{ channel: "C1", override: true }]);
+});
+
+test("the override's failed discard is not its failure, and a refused archive discards nothing", async () => {
+  const ok = setup();
+  const failing = discards(true);
+  assert.equal((await archiveNow("C1", undefined, { ...ok.deps, discardLaneState: failing.discardLaneState })).ok, true);
+  assert.equal(failing.calls.length, 1);
+
+  const refused = setup({ ok: false, code: "not_in_channel" });
+  const lane = discards();
+  assert.equal((await archiveNow("C1", undefined, { ...refused.deps, discardLaneState: lane.discardLaneState })).ok, false);
+  assert.deepEqual(lane.calls, []);
 });

@@ -40,7 +40,6 @@ import {
   getBotUserId,
   createCodeChannel,
   inviteToChannel,
-  archiveCodeChannel,
   slackIdForMember,
   isOriginRefusal,
   channelState,
@@ -70,7 +69,7 @@ import {
   gateExistingCodeChannel,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
-import { deferArchive } from "./session-close";
+import { archiveNow, deferArchive } from "./session-close";
 import {
   summarizeSession,
   sortByIdle,
@@ -780,6 +779,10 @@ async function canonicalRepo(repo: string | undefined): Promise<string | undefin
  * the override for a session that died without closing itself, and there is
  * nothing left to deliver.
  *
+ * Either way, once the channel is archived the session's lane loses its saved
+ * disk state (./lane-discard) — `flushArchive` on the deferred path, `archiveNow`
+ * on the immediate one, both in ./session-close. Best-effort; the close never waits on its outcome.
+ *
  * The conversation row is left alone — the channel's history and the session's
  * transcript stay readable in Slack and in the portal — but it is not a
  * conversation anything will resume: this app cannot unarchive a channel, so
@@ -805,7 +808,7 @@ export async function closeSlackSession(input: {
     const deferred = await deferArchive(input.channel, summaryTs);
     return { success: true, summaryPosted: !!summaryTs, archiveDeferred: deferred };
   }
-  const archived = await archiveCodeChannel(input.channel, summaryTs);
+  const archived = await archiveNow(input.channel, summaryTs);
   if (!archived.ok) {
     return {
       success: false,
