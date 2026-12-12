@@ -15,6 +15,11 @@
  *                                              -> 201 {size}
  *   DELETE /state/uploads/<uploadId>          abandon an upload
  *
+ * And one route that is not the container's: the orchestrator discards a lane's
+ * state when its coding session closes (`DELETE /lane/saved-state` in
+ * ./index.ts, with the orchestrator's bearer token), by `discardLaneState`
+ * below.
+ *
  * **Keyed by the asking container, never by the request.** The lane is the
  * Durable Object id the outbound interception reports (`containerId`), so a
  * container can only ever read or replace its own lane's state. Unlike the
@@ -28,14 +33,34 @@
  * only changes when an upload completes: a save that dies halfway leaves the
  * previous archive in place rather than half of a new one.
  *
- * Retention is the bucket's lifecycle rule (about three days; wrangler.toml),
- * not anything here. An install with no `LANE_STATE` binding answers 503,
- * which the runner treats as "nothing saved, nothing to restore".
+ * **Retention.** A lane's archive is deleted when its session closes: the
+ * orchestrator calls `discardLaneState` once the session's channel is archived.
+ * That leaves a *closed marker* beside where the archive was (`laneClosedKey`),
+ * because the closing turn's own end-of-turn save runs *after* its answer is
+ * delivered — which is when the close happens — and would otherwise put the
+ * archive straight back. With the marker present every save step is refused
+ * with a 410 (the runner then aborts its upload), and an upload that completes
+ * in the instant between the check and the delete is deleted again on
+ * completion, so no interleaving leaves an archive behind. Everything else —
+ * sessions that never close (thread sessions), a discard that failed, the
+ * markers themselves — falls to the bucket's lifecycle rule, about three days
+ * after the last write under `lanes/` (wrangler.toml).
+ *
+ * An install with no `LANE_STATE` binding answers 503, which the runner treats
+ * as "nothing saved, nothing to restore".
  */
 
 /** Where a lane's archive lives in the bucket. One object per lane, replaced on every save. */
 export function laneStateKey(laneId: string): string {
   return `lanes/${laneId}.tar.zst`;
+}
+
+/**
+ * The marker a closed lane leaves: present means "this session is over, save
+ * nothing more for it". Under `lanes/` so the lifecycle rule removes it too.
+ */
+export function laneClosedKey(laneId: string): string {
+  return `lanes/${laneId}.closed`;
 }
 
 /** A ceiling on one part. The runner sends 64 MiB; this leaves room. */
@@ -53,9 +78,11 @@ export async function laneStateRequest(
   if (!LANE_ID_PATTERN.test(laneId)) return new Response("not a lane\n", { status: 400 });
   const key = laneStateKey(laneId);
   const path = new URL(request.url).pathname;
+  const closed = async () => (await bucket.head(laneClosedKey(laneId))) !== null;
 
   if (path === "/state") {
     if (request.method !== "GET") return methodNotAllowed("GET");
+    if (await closed()) return new Response("this lane's session is closed\n", { status: 404 });
     const object = await bucket.get(key);
     if (!object) return new Response("nothing saved for this lane\n", { status: 404 });
     return new Response(object.body, {
@@ -69,6 +96,7 @@ export async function laneStateRequest(
 
   if (path === "/state/uploads") {
     if (request.method !== "POST") return methodNotAllowed("POST");
+    if (await closed()) return gone();
     const upload = await bucket.createMultipartUpload(key, {
       httpMetadata: { contentType: "application/zstd" },
     });
@@ -105,11 +133,23 @@ export async function laneStateRequest(
     ) {
       return new Response("complete needs {parts: [{partNumber, etag}]}\n", { status: 400 });
     }
+    if (await closed()) {
+      await upload.abort().catch(() => undefined);
+      return gone();
+    }
     const object = await upload.complete(parts as R2UploadedPart[]);
+    // Checked again after the write: a discard that landed between the check
+    // above and the completion has already deleted the old archive and must
+    // not find a new one left behind it.
+    if (await closed()) {
+      await bucket.delete(key);
+      return gone();
+    }
     return Response.json({ size: object.size }, { status: 201 });
   }
 
   if (request.method !== "PUT") return methodNotAllowed("PUT");
+  if (await closed()) return gone();
   const partNumber = Number(step);
   if (partNumber < 1 || partNumber > 10_000) {
     return new Response("a part number is from 1 to 10000\n", { status: 400 });
@@ -124,6 +164,34 @@ export async function laneStateRequest(
   const { readable, writable } = new FixedLengthStream(length);
   const [, part] = await Promise.all([request.body.pipeTo(writable), upload.uploadPart(partNumber, readable)]);
   return Response.json({ partNumber: part.partNumber, etag: part.etag });
+}
+
+/**
+ * Discard a lane's saved state because its session has closed: leave the closed
+ * marker first, then delete the archive. The order is what makes it safe
+ * against a save in flight — see the header. Idempotent; answers whether there
+ * was an archive to delete.
+ *
+ * An in-flight multipart upload can't be listed from a Worker binding, so it
+ * isn't aborted here directly: its next part or its completion meets the
+ * marker and is refused, and the runner aborts it (harness lane-state
+ * `upload`). One the runner never gets back to is cleaned up by R2's own
+ * abort of incomplete multipart uploads.
+ */
+export async function discardLaneState(bucket: R2Bucket | undefined, laneId: string): Promise<Response> {
+  if (!bucket) return new Response("no LANE_STATE binding on this Worker\n", { status: 503 });
+  if (!LANE_ID_PATTERN.test(laneId)) return new Response("not a lane\n", { status: 400 });
+  await bucket.put(laneClosedKey(laneId), new Date().toISOString(), {
+    httpMetadata: { contentType: "text/plain" },
+  });
+  const key = laneStateKey(laneId);
+  const existed = (await bucket.head(key)) !== null;
+  await bucket.delete(key);
+  return Response.json({ deleted: existed });
+}
+
+function gone(): Response {
+  return new Response("this lane's session is closed; nothing more is saved for it\n", { status: 410 });
 }
 
 function methodNotAllowed(allow: string): Response {

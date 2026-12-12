@@ -122,6 +122,9 @@ export {
 } from "./executor/dispatch.js";
 export {
   createRemoteDispatcher,
+  discardLaneState,
+  laneName,
+  type DiscardLaneStateOutcome,
   type RemoteDispatcherConfig,
 } from "./executor/remote.js";
 export {

@@ -478,6 +478,59 @@ function formatWaited(ms: number): string {
   return rest > 0 ? `${minutes}m${rest}s` : `${minutes}m`;
 }
 
+/**
+ * The lane name a conversation's runs travel under, exactly as `X-Caddie-Lane`
+ * carries it. Sanitized because it is an HTTP header and names a Durable
+ * Object; shared with `discardLaneState` so a discard names the same lane the
+ * runs did.
+ */
+export function laneName(raw: string | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return DEFAULT_LANE;
+  return trimmed.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 128) || DEFAULT_LANE;
+}
+
+export type DiscardLaneStateOutcome =
+  | { discarded: true; deleted: boolean }
+  | { discarded: false; reason: string };
+
+/**
+ * Ask the executor to discard a lane's saved disk state, because the coding
+ * session that owned the lane has closed (MAT-194's archive in R2;
+ * `DELETE /lane/saved-state` in containers/worker/src/index.ts). The Worker
+ * leaves a closed marker so the lane's last end-of-turn save can't put the
+ * archive back.
+ *
+ * Never throws, and never refuses to be called: what comes back says whether
+ * it happened. The caller logs a failure and carries on — the bucket's
+ * lifecycle rule removes the archive a few days later regardless.
+ *
+ * The shared default lane is never discarded: it belongs to no session.
+ */
+export async function discardLaneState(opts: {
+  endpoint: string;
+  token: string;
+  lane: string;
+  fetchImpl?: typeof fetch;
+}): Promise<DiscardLaneStateOutcome> {
+  const lane = laneName(opts.lane);
+  if (lane === DEFAULT_LANE) return { discarded: false, reason: "the shared default lane is never discarded" };
+  try {
+    const res = await (opts.fetchImpl ?? fetch)(`${opts.endpoint.replace(/\/+$/, "")}/lane/saved-state`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${opts.token}`, "x-caddie-lane": lane },
+    });
+    if (!res.ok) {
+      const detail = describeErrorBody(await res.text().catch(() => ""));
+      return { discarded: false, reason: `the executor answered ${res.status}${detail ? ` (${detail})` : ""}` };
+    }
+    const body = (await res.json().catch(() => null)) as { deleted?: unknown } | null;
+    return { discarded: true, deleted: body?.deleted === true };
+  } catch (err) {
+    return { discarded: false, reason: `the executor could not be reached: ${(err as Error).message}` };
+  }
+}
+
 export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispatcher {
   const {
     endpoint,
@@ -542,9 +595,7 @@ export function createRemoteDispatcher(config: RemoteDispatcherConfig): RunDispa
    * travels as an HTTP header and names a Durable Object.
    */
   function laneOf(input: AgentInput): string {
-    const raw = input.lane?.trim();
-    if (!raw) return DEFAULT_LANE;
-    return raw.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 128) || DEFAULT_LANE;
+    return laneName(input.lane);
   }
 
   /**

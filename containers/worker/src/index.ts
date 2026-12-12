@@ -23,9 +23,11 @@
  * reach the same instance. Everything else — auth, the run protocol — is the
  * container's own (containers/runner/server.mjs).
  *
- * Two routes are answered *here* instead of being proxied in:
+ * Three routes are answered *here* instead of being proxied in:
  * `GET /lane/stop-reason`, which reports why this lane's container last
- * stopped, and `GET /lane/state`, whether it is running now (MAT-179).
+ * stopped, `GET /lane/state`, whether it is running now (MAT-179), and
+ * `DELETE /lane/saved-state`, which discards the lane's saved disk state when
+ * its coding session closes (./lane-state.ts `discardLaneState`).
  * The stop reason exists because the container cannot answer a question about its
  * own disappearance, and because the answer used to live only in
  * `wrangler tail` — see `onStop` and MAT-181.
@@ -57,7 +59,7 @@ import {
   type PreviewEntry,
   type PreviewTarget,
 } from "./preview";
-import { laneStateRequest } from "./lane-state";
+import { discardLaneState, laneStateRequest } from "./lane-state";
 import { prShotsRequest } from "./pr-shots";
 
 // Outbound interception is delivered through this entrypoint: the runtime hands
@@ -528,6 +530,29 @@ export default {
     }
 
     const lane = request.headers.get("x-caddie-lane") ?? "default";
+
+    // A closed session's saved disk, discarded by the orchestrator. Answered
+    // from R2 alone: no container stub, nothing started. The lane has to be
+    // named — the shared default lane belongs to no session and is never one
+    // to discard. Keyed exactly as the container's own saves are: the Durable
+    // Object id `getContainer` derives from the lane name, which is what
+    // `ctx.containerId` reports to the outbound interception.
+    if (new URL(request.url).pathname === "/lane/saved-state") {
+      if (request.method !== "DELETE") {
+        return new Response("method not allowed\n", { status: 405, headers: { allow: "DELETE" } });
+      }
+      const named = request.headers.get("x-caddie-lane");
+      if (!named || named === "default") {
+        return Response.json({ error: "name the lane to discard in X-Caddie-Lane" }, { status: 400 });
+      }
+      return discardLaneState(env.LANE_STATE, env.CADDIE_RUNNER.idFromName(named).toString()).catch(
+        (err: unknown) => {
+          console.log(`[lane-state] discard of ${named} failed: ${err}`);
+          return Response.json({ error: `discard failed: ${err}` }, { status: 502 });
+        }
+      );
+    }
+
     const stub = getContainer(env.CADDIE_RUNNER, lane);
 
     // Answered here rather than proxied into the container, because the
