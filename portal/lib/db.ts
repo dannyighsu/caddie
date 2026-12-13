@@ -545,6 +545,8 @@ export interface SessionRefRow {
   id: string;
   external_id: string | null;
   repo: string;
+  /** The session's title: a `[PERSISTENT]` one is a standing session (lib/session-entry `isPersistentTitle`). */
+  title: string | null;
 }
 
 /**
@@ -615,7 +617,7 @@ export async function getSessionByRef(
 ): Promise<SessionRefRow | null> {
   await ensureSchema();
   const result = await getPool().query(
-    `SELECT c.id, c.external_id, r.repo
+    `SELECT c.id, c.external_id, r.repo, c.title
        FROM session_refs r JOIN conversations c ON c.id = r.conversation_id
       WHERE lower(r.repo) = lower($1)
         AND lower(r.branch) = lower($2)
@@ -634,7 +636,7 @@ export async function getSessionByRef(
 export async function getSessionRefsByBranch(branch: string): Promise<SessionRefRow[]> {
   await ensureSchema();
   const result = await getPool().query(
-    `SELECT c.id, c.external_id, r.repo
+    `SELECT c.id, c.external_id, r.repo, c.title
        FROM session_refs r JOIN conversations c ON c.id = r.conversation_id
       WHERE lower(r.branch) = lower($1)
         AND c.external_id ~ '^slack:[^:]+$'

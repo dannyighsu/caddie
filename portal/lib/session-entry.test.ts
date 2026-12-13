@@ -21,6 +21,9 @@ import {
   codeChannelRefusal,
   codeChannelArchivedFallback,
   codeChannelInviteProblem,
+  isPersistentTitle,
+  withPersistentMarker,
+  PERSISTENT_MARKER,
 } from "./session-entry.ts";
 import { ticketFromChannelName } from "./session-sweep.ts";
 
@@ -784,5 +787,66 @@ describe("open_session never overwrites a live session (2026-12-10, MAT-179)", (
     });
     assert.strictEqual(decision.kind, "live");
     assert.match(decision.kind === "live" ? decision.error : "", /couldn't confirm/);
+  });
+});
+
+describe("the [PERSISTENT] marker", () => {
+  test("is read at the start of a title, in any case", () => {
+    assert.equal(isPersistentTitle("[PERSISTENT] nightly-fix"), true);
+    assert.equal(isPersistentTitle("[persistent] codebase-trim"), true);
+    assert.equal(isPersistentTitle("  [PERSISTENT]  nightly-fix"), true);
+  });
+
+  test("is read after the ticket prefix a code channel's name puts in front of it", () => {
+    assert.equal(isPersistentTitle("MAT-161: [PERSISTENT] nightly-fix"), true);
+    assert.equal(isPersistentTitle("MAT-161 (part 2): [PERSISTENT] nightly-fix"), true);
+  });
+
+  test("survives the name a code channel is given, which is the title the row keeps", () => {
+    const name = codeChannelName({ task: "Nightly fixes for bogtrotter.", title: "[PERSISTENT] nightly-fix" });
+    assert.equal(name, "[PERSISTENT] nightly-fix");
+    assert.equal(isPersistentTitle(sessionTitle(name, "[PERSISTENT] nightly-fix")), true);
+    // With no title, the brief's first line names the channel, marker and all.
+    const fromTask = codeChannelName({ task: "[PERSISTENT] nightly-fix: tonight's work" });
+    assert.equal(isPersistentTitle(sessionTitle(fromTask)), true);
+    const ticketed = codeChannelName({ ticket: "MAT-200", task: "x", title: "[PERSISTENT] nightly-fix" });
+    assert.equal(isPersistentTitle(ticketed), true);
+  });
+
+  test("is not read anywhere but the start, nor from a near-miss", () => {
+    assert.equal(isPersistentTitle("Fix the bug, [PERSISTENT] cache"), false);
+    assert.equal(isPersistentTitle("PERSISTENT nightly-fix"), false);
+    assert.equal(isPersistentTitle("[PERSISTENT"), false);
+    assert.equal(isPersistentTitle("[PERSISTENTLY] broken"), false);
+    assert.equal(isPersistentTitle(""), false);
+    assert.equal(isPersistentTitle(null), false);
+  });
+
+  test("the old [DO NOT CLOSE] wording is not a marker", () => {
+    assert.equal(isPersistentTitle("[DO NOT CLOSE] nightly-fix"), false);
+  });
+
+  test("the exported marker is the one that is read", () => {
+    assert.equal(isPersistentTitle(`${PERSISTENT_MARKER} job`), true);
+  });
+});
+
+describe("withPersistentMarker (open_session's persistent: true)", () => {
+  test("puts the marker in front of a title", () => {
+    assert.equal(withPersistentMarker("nightly-fix"), "[PERSISTENT] nightly-fix");
+  });
+  test("doesn't double a marker the title already carries", () => {
+    assert.equal(withPersistentMarker("[persistent] nightly-fix"), "[persistent] nightly-fix");
+  });
+  test("names the channel and the conversation persistent, ticketed or not", () => {
+    const title = withPersistentMarker("nightly-fix");
+    assert.equal(isPersistentTitle(sessionTitle("task", title)), true);
+    assert.equal(isPersistentTitle(codeChannelName({ task: "task", title })), true);
+    assert.equal(isPersistentTitle(codeChannelName({ ticket: "MAT-200", task: "task", title })), true);
+  });
+  test("a multi-line brief standing in for the title still yields a marked first line", () => {
+    const title = withPersistentMarker("Tonight's nightly fixes.\nDetails follow.");
+    assert.equal(codeChannelName({ task: "x", title }), "[PERSISTENT] Tonight's nightly fixes");
+    assert.equal(isPersistentTitle(sessionTitle("x", title)), true);
   });
 });

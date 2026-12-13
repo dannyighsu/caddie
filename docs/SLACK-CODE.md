@@ -167,6 +167,46 @@ Two things follow from where that call happens — mid-turn, from a container:
 argument — as the override for a session that died without closing itself. That
 is the case `list_sessions` already surfaces: no branch *and* no `activeRun`.
 
+### Persistent sessions (`[PERSISTENT]`)
+
+Some sessions are **standing sessions** for a recurring job: a nightly job sends
+each run's work into one long-lived session as a `message_session` turn, and
+each run opens its own PR. Closing on a merged PR — the session's own habit, and
+an idle sweep's — would end it after the first night. So a session can be
+**persistent**:
+
+- **The flag is the title.** A session is persistent when its conversation
+  title starts `[PERSISTENT]` — case-insensitive, and also after the ticket
+  prefix a channel name gets (`MAT-161: [PERSISTENT] ...`). The rule is
+  `isPersistentTitle` in `portal/lib/session-entry.ts`, and everything that asks
+  reads it off the row's title: the close refusal, the merge turn,
+  `list_sessions`. `open_session`'s `persistent: true` is how a caller asks for
+  one, and all it does is put the prefix on the title (`withPersistentMarker`)
+  before the title names the channel and the conversation. There is no
+  separate column: one record, the one a person sees in the sidebar, and no
+  way for the flag and the name to disagree. The marker says what the channel
+  *is* — a standing one — rather than an instruction about it.
+- **What the marker turns into.** The conversation row keeps the title
+  verbatim, which is what is read. The Slack channel name does not: Slack slugs
+  a Code channel's name, so `[PERSISTENT] nightly-fix` shows as
+  `persistent-nightly-fix` — lowercased, brackets gone. Nothing reads the slug.
+- **The coding run doesn't see its title** (its run context carries the
+  branch and the session marker, not the title), so it learns it is persistent
+  from its merge turn, which says so.
+- **`list_sessions` reports `persistent`**, so a sweep can skip it.
+- **`close_session` refuses it** — the session's own and the orchestrator's —
+  before anything is posted, unless `force: true` is passed for a close a person
+  asked for (`persistentCloseRefusal` in `portal/lib/session-close.ts`). A
+  lookup that fails refuses too: archiving can't be undone.
+- **Its merge turn keeps it open**: the ticket is settled as usual and the
+  session says it stays open for its next task
+  ([GITHUB-WEBHOOK.md § A merge or a close](GITHUB-WEBHOOK.md#a-merge-or-a-close)).
+- **Its lane's saved disk is never discarded** (`portal/lib/lane-discard.ts`),
+  because that only happens on archive; it is rewritten at the end of every
+  turn instead. A forced close discards it like any other. The bucket's
+  three-day lifecycle rule still applies, so a standing session idle for longer
+  than that recovers from its branch, as any session would.
+
 ### Reopening a ticket's work
 
 Work on a ticket genuinely restarts — a review comes back, a follow-up lands,
@@ -243,6 +283,7 @@ it, and whether it is executing a turn right now.
 | `branch` | The work's branch, as the last run observed it (`conversations.branch`) — enough to find the PR with `gh pr list --head`. `null` **together with no `activeRun`** is the interesting case: a session that never put work anywhere is one no PR-driven trigger can ever fire for. `null` *with* an `activeRun` means only that the turn hasn't ended yet, and its work may already be pushed |
 | `repo` | The `owner/name` the work is on, recorded when the session was opened (`conversations.repo`). With the branch it is what routes a review comment back to this session — see [GITHUB-WEBHOOK.md](GITHUB-WEBHOOK.md). `null` means no review comment will ever reach it. Unlike `branch` this is written at open time, so it says nothing about whether the session ever ran |
 | `idleDays` | Whole days since `updated_at`, floored — a threshold in days is what a sweep actually asks about |
+| `persistent` | A standing session, its title starting `[PERSISTENT]` ([Persistent sessions](#persistent-sessions-persistent)). A sweep skips it whatever its idle age or PR state; `close_session` refuses it without `force` |
 | `turns`, `lastActivityAt`, `ticket`, `profile`, `executor` | Context for the report |
 
 It **decides nothing**. Whether a session is finished means reading its PR and

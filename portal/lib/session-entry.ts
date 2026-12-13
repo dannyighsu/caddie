@@ -114,6 +114,47 @@ export function requiresMention(channel: string): boolean {
   return !channel.startsWith("D");
 }
 
+/**
+ * The title marker that makes a session **persistent**: `[PERSISTENT]` at the
+ * start of its title, case-insensitive, or right after the ticket prefix
+ * `codeChannelName` puts there (`MAT-161: [PERSISTENT] ...`).
+ *
+ * A persistent session is a standing code channel for recurring work — a job
+ * sends each run's work into it as a `message_session` turn, and each run
+ * produces its own pull request — so a merged PR is not the end of it, and
+ * `close_session` refuses it without `force`.
+ *
+ * **The title is the record.** There is no separate flag: `open_session`'s
+ * `persistent: true` puts the marker on the title (`withPersistentMarker`), and
+ * everything that asks — the close refusal, the merge turn, `list_sessions` —
+ * reads it off the conversation row's title. One place to look, and it is the
+ * one a person sees in the sidebar.
+ *
+ * What it becomes downstream: the conversation row keeps the title verbatim
+ * (`[PERSISTENT] nightly-fix ...`), which is what is read. The Slack channel
+ * name does not: Slack slugs a Code channel's name, so the brackets go and it
+ * shows as `persistent-nightly-fix-...`. Nothing reads the slug.
+ */
+export const PERSISTENT_MARKER = "[PERSISTENT]";
+
+const PERSISTENT_RE = /^(?:[A-Z]{2,10}-\d{1,6}(?: \(part \d+\))?: )?\[persistent\]/i;
+
+/** Whether a session title carries the `[PERSISTENT]` marker. See `PERSISTENT_MARKER`. */
+export function isPersistentTitle(title: string | null | undefined): boolean {
+  if (!title) return false;
+  return PERSISTENT_RE.test(title.replace(/\s+/g, " ").trim());
+}
+
+/**
+ * `text` with the `[PERSISTENT]` marker in front, unless it already carries it.
+ * How `open_session`'s `persistent: true` is recorded: on the title, which then
+ * names both the conversation and the code channel.
+ */
+export function withPersistentMarker(text: string): string {
+  const trimmed = text.trim();
+  return isPersistentTitle(trimmed) ? trimmed : `${PERSISTENT_MARKER} ${trimmed}`;
+}
+
 /** A conversation title a person can find later in the portal's list. */
 export function sessionTitle(task: string, given?: string): string {
   const source = (given ?? task).replace(/\s+/g, " ").trim();

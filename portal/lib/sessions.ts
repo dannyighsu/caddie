@@ -67,9 +67,11 @@ import {
   codeChannelInviteProblem,
   walkCodeChannelParts,
   gateExistingCodeChannel,
+  isPersistentTitle,
+  withPersistentMarker,
 } from "./session-entry";
 import { codeChannelExternalId } from "./slack-inbound";
-import { archiveNow, deferArchive } from "./session-close";
+import { archiveNow, deferArchive, persistentCloseRefusal } from "./session-close";
 import {
   summarizeSession,
   sortByIdle,
@@ -112,6 +114,13 @@ export interface OpenSlackSessionInput {
   /** Force a code channel (true) or a thread (false), whatever the brief says. */
   codeChannel?: boolean;
   /**
+   * A standing session that never auto-closes — for a recurring job that sends
+   * each run's work into one long-lived session. Recorded as a `[PERSISTENT]`
+   * prefix on the title, which a title can also carry itself. See
+   * `isPersistentTitle` in ./session-entry.
+   */
+  persistent?: boolean;
+  /**
    * The message that asked for this session, when there is one. Linked as the
    * new channel's origin, which is what gets its author invited and what lets
    * the closing report be shared back there.
@@ -133,6 +142,8 @@ export type OpenSlackSessionResult =
       executor: string;
       /** The repo recorded on the session, when the brief named one. */
       repo?: string;
+      /** Whether the session is persistent (its title carries `[PERSISTENT]`). */
+      persistent: boolean;
       requiresMention: boolean;
       /** Code channel only: its display name, the ticket it is for, and who was invited. */
       channelName?: string;
@@ -182,6 +193,12 @@ export async function openSlackSession(
   }
   if (!input.task?.trim()) {
     return { success: false, error: "A task is required: it is the session's first turn." };
+  }
+  // `persistent: true` is recorded on the title, the one place every reader
+  // looks — so it has to be there before the title names the channel and the
+  // conversation. With no title given, the task stands in for it, as it would.
+  if (input.persistent === true) {
+    input = { ...input, title: withPersistentMarker(input.title ?? input.task) };
   }
 
   const agent = await getAgentConfig();
@@ -277,9 +294,10 @@ export async function openSlackSession(
   // that names this thread was made a line ago, so a row already under this key
   // is something that raced us rather than a conversation worth preserving.
   const externalId = sessionExternalId(channel, threadTs);
+  const title = sessionTitle(input.task, input.title);
   const conversation = await registerSessionConversation({
     externalId,
-    title: sessionTitle(input.task, input.title),
+    title,
     profile: check.profile,
     ...(repo && { repo }),
   });
@@ -337,6 +355,7 @@ export async function openSlackSession(
     profile: check.profile,
     executor: check.executor,
     ...(repo && { repo }),
+    persistent: isPersistentTitle(title),
     requiresMention: mustMention,
     ...(fellBackToThread && { fellBackToThread }),
   };
@@ -560,9 +579,10 @@ async function finishCodeChannelSession(opts: {
   // keeping its title and its empty profile is what left a session unpinned and
   // unrun. See `registerSessionConversation`.
   const externalId = codeChannelExternalId(channel);
+  const title = sessionTitle(name, input.title);
   const conversation = await registerSessionConversation({
     externalId,
-    title: sessionTitle(name, input.title),
+    title,
     profile,
     ...(repo && { repo }),
   });
@@ -621,6 +641,7 @@ async function finishCodeChannelSession(opts: {
     profile,
     executor,
     ...(repo && { repo }),
+    persistent: isPersistentTitle(title),
     // Slack delivers every message in a code channel, mention or not.
     requiresMention: false,
     channelName: name,
@@ -779,6 +800,10 @@ async function canonicalRepo(repo: string | undefined): Promise<string | undefin
  * the override for a session that died without closing itself, and there is
  * nothing left to deliver.
  *
+ * **A persistent session is refused** (`persistentCloseRefusal`), by either
+ * caller, unless `force` is passed because a person asked for that close. It
+ * is a standing session for a recurring job and its PRs merging is not its end.
+ *
  * Either way, once the channel is archived the session's lane loses its saved
  * disk state (./lane-discard) — `flushArchive` on the deferred path, `archiveNow`
  * on the immediate one, both in ./session-close. Best-effort; the close never waits on its outcome.
@@ -793,13 +818,30 @@ export async function closeSlackSession(input: {
   channel: string;
   summary?: string;
   deferArchive?: boolean;
+  /** Close a persistent session anyway — a person asked for it. See ./session-close. */
+  force?: boolean;
 }): Promise<{
   success: boolean;
   error?: string;
   summaryPosted?: boolean;
   archiveDeferred?: boolean;
+  /** Set when the close was refused because the session is persistent. */
+  persistent?: true;
 }> {
   if (!(await isSlackConfigured())) return { success: false, error: "Slack is not configured (Settings → Slack)" };
+  // Before anything is posted: a refused close must leave no closing report
+  // behind in a channel that is staying open.
+  const refusal = await persistentCloseRefusal(input.channel, { force: input.force });
+  if (refusal) {
+    return {
+      success: false,
+      error: refusal.error,
+      summaryPosted: false,
+      // Only when the row says so — a failed lookup refuses too, but is no
+      // finding about the session, and the tools read this as one.
+      ...(refusal.persistent && { persistent: true as const }),
+    };
+  }
   let summaryTs: string | undefined;
   if (input.summary?.trim()) {
     summaryTs = await sendMessage(input.channel, input.summary);

@@ -126,6 +126,12 @@ test("a session summary carries the channel, the branch and the idle age", () =>
   assert.equal(summary.idleDays, 7);
 });
 
+test("the summary says whether a session is persistent, read off its title", () => {
+  assert.equal(summarizeSession(row({ title: "[PERSISTENT] nightly-fix" }), NOW)?.persistent, true);
+  assert.equal(summarizeSession(row({ title: "MAT-161: Broker the control API" }), NOW)?.persistent, false);
+  assert.equal(summarizeSession(row({ title: null }), NOW)?.persistent, false);
+});
+
 test("the summary carries the repo, so nothing downstream has to guess it", () => {
   // The sweep job used to try a hard-coded list of candidate repos to find a
   // branch's PR, which a branch name present in two of them made a coin toss.

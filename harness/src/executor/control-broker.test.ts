@@ -189,6 +189,24 @@ describe("authorization, which is the whole security model", () => {
     });
   });
 
+  it("forwards close_session's force, still on the run's own channel", () => {
+    // `force` is how a persistent (`[PERSISTENT]`) session is closed when a
+    // person asks. It must reach the portal, and must not carry a channel.
+    const authorized = authorizeControlCall(
+      call("close_session", { summary: "Closing as asked.", force: true, slackChannel: "C-OTHER" }),
+      { ...scope, sessionChannel: "C-MINE" }
+    );
+    expect("request" in authorized).toBe(true);
+    if (!("request" in authorized)) return;
+    expect(authorized.request).toEqual({
+      action: "close_session",
+      summary: "Closing as asked.",
+      force: true,
+      slackChannel: "C-MINE",
+      deferArchive: true,
+    });
+  });
+
   it("refuses close_session when the run is not a session with a channel", () => {
     // A thread-fallback session has nothing to archive, and an ordinary cloud
     // run is not a session at all. Refused with a reason rather than archiving

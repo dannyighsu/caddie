@@ -68,6 +68,7 @@
  */
 
 import { codeChannelFromExternalId } from "./session-sweep.ts";
+import { isPersistentTitle } from "./session-entry.ts";
 import { teamLookup } from "@caddie/harness";
 import { teamRoster } from "./team.ts";
 import { defaultPortalOwner, portalIdentity, type ResolvedIdentity } from "./identity.ts";
@@ -122,7 +123,12 @@ const realFlushArchive = async (channel: string) =>
   (await import("./session-close.ts")).flushArchive(channel);
 
 /** A session row, as much of it as routing needs. */
-type SessionRef = { id: string; external_id: string | null };
+type SessionRef = {
+  id: string;
+  external_id: string | null;
+  /** The session's title; a `[PERSISTENT]` one's merge turn doesn't close it. */
+  title?: string | null;
+};
 
 /** What `findSessionAcrossRenames` reads and writes, injectable for tests. */
 export interface RenameDeps {
@@ -315,10 +321,7 @@ interface Batch {
  */
 export interface ReviewDeps {
   /** The session that owns `(repo, branch)`. Defaults to the db lookup. */
-  findSession?: (
-    repo: string,
-    branch: string
-  ) => Promise<{ id: string; external_id: string | null } | null>;
+  findSession?: (repo: string, branch: string) => Promise<SessionRef | null>;
   /** Starts the turn. Defaults to `handleInboundMessage`. */
   startTurn?: (params: InboundMessageParams) => Promise<unknown>;
   /** Posts the turn's answer into the session's channel. Defaults to `sendMessage`. */
@@ -760,7 +763,7 @@ export async function handlePullRequestClosed(
   );
 
   await startTurn({
-    text: composeClosedTurnText(pr),
+    text: composeClosedTurnText(pr, { persistent: isPersistentTitle(session.title) }),
     externalId,
     traceName: pr.merged ? "github-merged" : "github-closed",
     identity: portalIdentity(defaultPortalOwner()),

@@ -213,6 +213,12 @@ interface ControlRequest {
   repo?: string;
   /** The message that asked for the session: linked as the channel's origin. */
   originMessageTs?: string;
+  /**
+   * Open a standing session that never auto-closes — one long-lived session a
+   * recurring job sends each run's work into. Recorded as a `[PERSISTENT]`
+   * prefix on the title. See `isPersistentTitle` in lib/session-entry.
+   */
+  persistent?: boolean;
 
   // --- close_session fields ---
   /**
@@ -231,6 +237,12 @@ interface ControlRequest {
    * that is no longer talking.
    */
   deferArchive?: boolean;
+  /**
+   * Close a persistent session anyway. Without it `close_session` refuses one
+   * (lib/session-close `persistentCloseRefusal`); it is for a close a person
+   * explicitly asked for, never for a sweep or a merge.
+   */
+  force?: boolean;
 
   // --- message_session fields ---
   /**
@@ -652,6 +664,7 @@ async function executeOpenSession(
     ...(req.ticket && { ticket: req.ticket }),
     ...(req.repo && { repo: req.repo }),
     ...(req.codeChannel !== undefined && { codeChannel: req.codeChannel }),
+    ...(req.persistent === true && { persistent: true }),
     ...(req.slackChannel && req.originMessageTs && {
       origin: { channel: req.slackChannel, messageTs: req.originMessageTs },
     }),
@@ -723,6 +736,7 @@ async function executeCloseSession(req: ControlRequest): Promise<Record<string, 
     channel: req.slackChannel,
     ...(req.summary && { summary: req.summary }),
     ...(req.deferArchive && { deferArchive: true }),
+    ...(req.force === true && { force: true }),
   });
   return result as unknown as Record<string, unknown>;
 }
