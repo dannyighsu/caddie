@@ -375,7 +375,6 @@ describe("a runner process sent SIGTERM mid-turn", () => {
     };
     // Don't let the runner wire a real gh credential helper up in a test.
     delete env.GH_TOKEN;
-    delete env.GITHUB_TOKEN;
 
     const child = spawn(process.execPath, ["--import", "tsx", fixture], {
       cwd: join(here, "..", ".."),

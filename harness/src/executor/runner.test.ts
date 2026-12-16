@@ -22,15 +22,12 @@ import type { AgentInput, AgentResult } from "../agent/types.js";
 
 // With a token, the runner asks GitHub who it belongs to before every run; keep
 // a developer's ambient token from turning that into a network call here.
-const ambientTokens = { GH_TOKEN: process.env.GH_TOKEN, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+const ambientToken = process.env.GH_TOKEN;
 beforeAll(() => {
   delete process.env.GH_TOKEN;
-  delete process.env.GITHUB_TOKEN;
 });
 afterAll(() => {
-  for (const [name, value] of Object.entries(ambientTokens)) {
-    if (value !== undefined) process.env[name] = value;
-  }
+  if (ambientToken !== undefined) process.env.GH_TOKEN = ambientToken;
 });
 
 const LANE = "conv-77";

@@ -318,7 +318,7 @@ export async function materializeEnv(
  * every run including the ones that need no remote at all.
  */
 export async function setupGitCredential(): Promise<void> {
-  if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) return;
+  if (!process.env.GH_TOKEN) return;
   try {
     await promisify(execFile)("gh", ["auth", "setup-git"]);
   } catch (err) {
@@ -366,7 +366,7 @@ export function commitIdentity(user: GitHubUser): { name: string; email: string 
  * commit should fail at the commit, with git's error, not before it starts.
  */
 export async function setupGitIdentity(): Promise<void> {
-  if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) return;
+  if (!process.env.GH_TOKEN) return;
   const run = promisify(execFile);
   try {
     const { stdout } = await run("gh", ["api", "user"]);

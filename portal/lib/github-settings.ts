@@ -3,8 +3,8 @@
  * ./integration-settings). The webhook turns a review comment on a coding
  * session's pull request into a turn of that session — docs/GITHUB-WEBHOOK.md.
  *
- * GITHUB_TOKEN is not here: the harness runner reads it too, to give runs git
- * credentials, so it stays in the environment both processes share.
+ * The API token is not here: it is the install's GH_TOKEN, kept in the agent's
+ * `.env` because runs use it too, and ./github reads it from there.
  */
 
 import type { IntegrationSpec } from "./integration-settings.ts";

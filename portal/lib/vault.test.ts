@@ -12,8 +12,6 @@ import { documentedNames, mergeEnv, parseEnvText, routeOf } from "./vault.ts";
 
 test("routes each kind of vault name to its destination", () => {
   assert.deepEqual(routeOf("TELEGRAM_BOT_TOKEN"), { kind: "portal-env", name: "TELEGRAM_BOT_TOKEN" });
-  // The harness reads GITHUB_TOKEN too, so unlike the webhook secret it stays in the environment.
-  assert.deepEqual(routeOf("GITHUB_TOKEN"), { kind: "portal-env", name: "GITHUB_TOKEN" });
   assert.deepEqual(routeOf("SLACK_BOT_TOKEN"), { kind: "setting", key: "slack_config", field: "botToken" });
   assert.deepEqual(routeOf("GITHUB_WEBHOOK_SECRET"), {
     kind: "setting",
