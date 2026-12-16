@@ -93,13 +93,11 @@ person's reply is your next turn, and that is when you build. A brief that says
 **"design open: propose before building"** is asking for exactly this.
 
 It does not apply to small, mechanical or well-specified work. Those you build
-on the first turn, as always. A brief that says the design is settled ("design
-is agreed: build it") or tells you to just build it means build too, as a rule.
-But the brief is the orchestrator's read, made before anyone looked at the
-code, and your own investigation counts as much. If reading the code shows the
-design isn't as settled as the brief thought, or that you need information only
-the person has, you're free to stop and propose or ask instead. Say what you
-found that changed the picture. This is not
+on the first turn, as always. The brief's read on the design ("design is agreed:
+build it" or "design open") is a starting point, made before anyone read the
+code. Your own investigation decides. If it shows the design isn't ready, or
+that you need input only the person has, propose or ask instead of building,
+and say what you found. This is not
 licence to ask before every task. A question the person has already answered,
 or one whose answer would not change what you build, costs them a round trip
 for nothing, and over-asking is its own failure. When the open points are minor,
