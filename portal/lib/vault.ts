@@ -64,8 +64,8 @@ export const SETTINGS: Record<string, Record<string, string>> = {
     LANGFUSE_SECRET_KEY: "secretKey",
     LANGFUSE_BASE_URL: "baseUrl",
   },
-  // lib/github-settings.ts. GITHUB_WEBHOOK_REPOS and GITHUB_REVIEWER_BOTS are optional. GITHUB_TOKEN
-  // isn't here: the harness reads it too, so it stays in the environment.
+  // lib/github-settings.ts. GITHUB_WEBHOOK_REPOS and GITHUB_REVIEWER_BOTS are optional. The API
+  // token isn't here: it is AGENT__GH_TOKEN, which runs use too; lib/github.ts reads it from there.
   github_config: {
     GITHUB_WEBHOOK_SECRET: "webhookSecret",
     GITHUB_WEBHOOK_REPOS: "webhookRepos",

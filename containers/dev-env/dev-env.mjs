@@ -54,7 +54,8 @@ const SECRETS_FILE = join(STATE, "secrets.json");
 const HARNESS_ROOT = process.env.HARNESS_ROOT || "/caddie/harness";
 /**
  * Names the runner owns that aren't in `secrets.json`: its own bearer token,
- * the control broker's address, and git's other spelling of the token. Kept in
+ * the control broker's address, and `GITHUB_TOKEN` — unused by the install
+ * (the token is `GH_TOKEN`) but still honoured by `gh`, so reserved. Kept in
  * step with `HARNESS_OWNED_FLOOR` in harness/src/executor/secrets.ts.
  */
 const HARNESS_OWNED_FLOOR = [

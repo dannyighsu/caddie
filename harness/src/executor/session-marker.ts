@@ -155,7 +155,7 @@ export async function stampSessionPullRequests(
   sinceSec: number,
   deps: MarkerDeps = {}
 ): Promise<string[]> {
-  if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN && !deps.run) return [];
+  if (!process.env.GH_TOKEN && !deps.run) return [];
   const run = deps.run ?? realRun;
   const stamped: string[] = [];
   try {

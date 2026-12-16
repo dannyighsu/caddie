@@ -212,7 +212,9 @@ export async function loadSecretPolicy(harnessRoot: string): Promise<SecretPolic
 
 /**
  * Names the runner owns that `secrets.json` doesn't list: its own bearer
- * token, the control broker's address, and git's other spelling of the token —
+ * token, the control broker's address, and `GITHUB_TOKEN` — which nothing in the
+ * install sets any more (the token is `GH_TOKEN`), but which `gh` and git
+ * tooling still honour, so it stays reserved —
  * plus the model credentials and git token, so the floor holds even when the
  * policy file can't be read. Kept in step with the same list in
  * containers/dev-env/dev-env.mjs, which can't import this.

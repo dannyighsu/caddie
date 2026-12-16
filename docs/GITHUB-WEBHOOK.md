@@ -131,11 +131,15 @@ names.
 - **The webhook secret set** in Settings → GitHub. With it unset the route answers 503 and
   refuses every delivery rather than accepting unsigned ones. This endpoint is
   internet-reachable by design and its payload starts an agent turn.
-- **`GITHUB_TOKEN`** in `portal/.env.local`, only if the repos are private: it is used for
-  read-only lookups — a PR's head branch (the `issue_comment` path), a PR's
-  mergeability and the open PRs against a branch (the conflict check), and what a
-  repo is called now (renames). Without it a private repo's conflicts and renames
-  go unnoticed, and the portal log says `GET … returned 404`.
+- **`GH_TOKEN`** with `repo` scope, only if the repos are private. It is the
+  install's one GitHub token, the same one the agent, cloud runs and `gh` use,
+  kept in `harness/agent/.env` (vault `AGENT__GH_TOKEN`). The portal reads it
+  from there on each lookup, and only from there, not from `portal/.env.local`. It is
+  used for read-only lookups — a PR's head branch (the `issue_comment` path), a
+  PR's mergeability and the open PRs against a branch (the conflict check), and
+  what a repo is called now (renames). Without it a private repo's conflicts and
+  renames go unnoticed, and the portal log says `GET … returned 404 (no
+  GH_TOKEN, …)`.
 
 **Repos** in Settings → GitHub (vault `GITHUB_WEBHOOK_REPOS`) is an optional
 allowlist (`owner/name`, or `owner/*` for a whole org). Blank accepts every repo the webhook is registered on, which is

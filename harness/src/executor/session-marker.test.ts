@@ -186,14 +186,12 @@ describe("stamping the session's pull requests", () => {
   });
 
   it("is a no-op without a token or an injected runner", async () => {
-    const saved = { GH_TOKEN: process.env.GH_TOKEN, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+    const saved = process.env.GH_TOKEN;
     delete process.env.GH_TOKEN;
-    delete process.env.GITHUB_TOKEN;
     try {
       expect(await stampSessionPullRequests(root, MARKER, 0)).toEqual([]);
     } finally {
-      if (saved.GH_TOKEN) process.env.GH_TOKEN = saved.GH_TOKEN;
-      if (saved.GITHUB_TOKEN) process.env.GITHUB_TOKEN = saved.GITHUB_TOKEN;
+      if (saved) process.env.GH_TOKEN = saved;
     }
   });
 });

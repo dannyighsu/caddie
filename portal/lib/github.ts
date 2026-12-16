@@ -13,8 +13,12 @@
  *
  * Deliberately not a client library. A handful of read-only GETs against the
  * REST API is the whole surface, and a token is optional: a public repo answers
- * without one, a private repo needs `GITHUB_TOKEN` with `repo` scope.
+ * without one, a private repo needs `GH_TOKEN` with `repo` scope (see
+ * `githubToken` for where it is read from).
  */
+
+import { resolve } from "path";
+import { loadAgentSecrets } from "@caddie/harness";
 
 /** GitHub asks for a product name; it must not carry anything about the install. */
 const USER_AGENT = "caddie-webhook";
@@ -34,9 +38,28 @@ export async function pullRequestBranch(
   return (await pullRequest(repo, prNumber))?.headRef;
 }
 
+/** The agent definition's directory; the same path as `agentDir` in ./harness. */
+const AGENT_DIR = resolve(process.cwd(), "..", "harness", "agent");
+
+/**
+ * The install's GitHub token: `GH_TOKEN`, the one name the agent, cloud runs
+ * and `gh` all use, read from the agent's `.env` and nowhere else. That is
+ * where an install keeps it (vault `AGENT__GH_TOKEN`), and the portal does not
+ * otherwise load that file. Not from the portal's own environment: one place
+ * for the token is what `.env.example`, `make doctor` and `make vault-push`
+ * all assume, and a second copy in `.env.local` could drift on rotation.
+ *
+ * Read per call rather than cached, so a vault pull that rewrites the agent's
+ * `.env` is picked up without a restart. Undefined when it isn't set there: a
+ * public repo still answers, a private one 404s and the warning says so.
+ */
+export async function githubToken(agentDir: string = AGENT_DIR): Promise<string | undefined> {
+  return (await loadAgentSecrets(agentDir)).GH_TOKEN?.trim() || undefined;
+}
+
 /** One GET against the REST API, or undefined with the reason logged. */
 async function get<T>(path: string): Promise<T | undefined> {
-  const token = process.env.GITHUB_TOKEN?.trim();
+  const token = await githubToken();
   try {
     // `fetch` follows the 301 GitHub answers a renamed repo's old name with,
     // and keeps the token on it because the redirect stays on api.github.com.
@@ -48,7 +71,9 @@ async function get<T>(path: string): Promise<T | undefined> {
       },
     });
     if (!response.ok) {
-      console.warn(`[GitHub] GET ${path} returned ${response.status}`);
+      // A private repo answers 404, not 401, to a request with no token.
+      const hint = token ? "" : " (no GH_TOKEN, so the request was unauthenticated)";
+      console.warn(`[GitHub] GET ${path} returned ${response.status}${hint}`);
       return undefined;
     }
     return (await response.json()) as T;
