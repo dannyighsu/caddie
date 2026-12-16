@@ -37,7 +37,8 @@ container, which is the point — see docs/EXECUTORS.md § Brokered control.
 
 `post_update` is how a coding session speaks in its own Slack Code channel
 *during* a turn — rarely: blocked, something unexpected, a decision taken, a PR
-opened; at most five a turn. The container is told only that it is a session
+opened, or once when the code is written and a long test run or check is about
+to start; at most five a turn. The container is told only that it is a session
 (`CADDIE_SESSION_CHANNEL=brokered`); the broker supplies the channel from the
 run's record, and the turn's final text is still relayed as its answer. See
 docs/SLACK-CODE.md § Mid-turn updates.
