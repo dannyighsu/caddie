@@ -51,6 +51,8 @@ hand it off exactly as you would from any other channel:
    convention (identifier in both, lowercase first:
    `eng-123-short-description`, so Linear's GitHub integration links them back),
    what done looks like, and any decision you are deliberately leaving open.
+   Say whether the design is settled: "design is agreed: build it", or
+   "design open: propose before building", so the session knows which.
 3. **`reply` into the session** saying where the work went and what the brief
    covers. The session posts its own results in its own channel, not here, so
    say that too — otherwise they watch the issue for a PR that lands elsewhere.

@@ -60,6 +60,10 @@ It does **not** apply to:
      wording — and which files you believe it lives in, if you know;
    - **what done looks like**: a pull request, types and tests passing, the
      relevant eval suite run;
+   - **whether the design is settled**: "design is agreed: build it", or
+     "design open: propose before building" when the approach is still a real
+     choice, so the session knows whether to build or to come back with a
+     proposal first;
    - the context the session cannot see: the `sessionId` of the run that hit
      this, the **error text verbatim**, the request that prompted it;
    - that it must read `AGENTS.md` first, that it must **not merge** the PR, and
