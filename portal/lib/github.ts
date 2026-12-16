@@ -43,23 +43,18 @@ const AGENT_DIR = resolve(process.cwd(), "..", "harness", "agent");
 
 /**
  * The install's GitHub token: `GH_TOKEN`, the one name the agent, cloud runs
- * and `gh` all use. Looked up in the portal's own environment first, then in
- * the agent's `.env` — which is where an install keeps it (vault
- * `AGENT__GH_TOKEN`), and which the portal does not otherwise load. Same
- * lookup as a command job's variables (see `buildEnv` in ./command-job).
+ * and `gh` all use, read from the agent's `.env` and nowhere else. That is
+ * where an install keeps it (vault `AGENT__GH_TOKEN`), and the portal does not
+ * otherwise load that file. Not from the portal's own environment: one place
+ * for the token is what `.env.example`, `make doctor` and `make vault-push`
+ * all assume, and a second copy in `.env.local` could drift on rotation.
  *
  * Read per call rather than cached, so a vault pull that rewrites the agent's
- * `.env` is picked up without a restart. Undefined when neither has it: a
+ * `.env` is picked up without a restart. Undefined when it isn't set there: a
  * public repo still answers, a private one 404s and the warning says so.
  */
-export async function githubToken(
-  env: NodeJS.ProcessEnv = process.env,
-  agentDir: string = AGENT_DIR
-): Promise<string | undefined> {
-  const own = env.GH_TOKEN?.trim();
-  if (own) return own;
-  const agent = (await loadAgentSecrets(agentDir)).GH_TOKEN?.trim();
-  return agent || undefined;
+export async function githubToken(agentDir: string = AGENT_DIR): Promise<string | undefined> {
+  return (await loadAgentSecrets(agentDir)).GH_TOKEN?.trim() || undefined;
 }
 
 /** One GET against the REST API, or undefined with the reason logged. */

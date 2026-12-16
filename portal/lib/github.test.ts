@@ -12,45 +12,45 @@ import { join } from "path";
 
 import { githubToken } from "./github.ts";
 
-async function agentDirWith(envFile: string | undefined): Promise<string> {
+async function withAgentDir(envFile: string | undefined, fn: (dir: string) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "github-token-"));
-  if (envFile !== undefined) await writeFile(join(dir, ".env"), envFile);
-  return dir;
+  try {
+    if (envFile !== undefined) await writeFile(join(dir, ".env"), envFile);
+    await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
-test("reads GH_TOKEN from the portal's own environment first", async () => {
-  const dir = await agentDirWith("GH_TOKEN=from-agent\n");
+test("reads GH_TOKEN from the agent's .env, where an install keeps it", async () => {
+  await withAgentDir("OTHER=x\nGH_TOKEN= from-agent \n", async (dir) => {
+    assert.equal(await githubToken(dir), "from-agent");
+  });
+});
+
+test("ignores the portal's own environment: the agent's .env is the one place", async () => {
+  const saved = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = "from-portal";
   try {
-    assert.equal(await githubToken({ GH_TOKEN: " from-portal " }, dir), "from-portal");
+    await withAgentDir("GH_TOKEN=from-agent\n", async (dir) => {
+      assert.equal(await githubToken(dir), "from-agent");
+    });
+    await withAgentDir(undefined, async (dir) => {
+      assert.equal(await githubToken(dir), undefined);
+    });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    if (saved === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = saved;
   }
 });
 
-test("falls through to the agent's .env, where an install keeps GH_TOKEN", async () => {
-  const dir = await agentDirWith("OTHER=x\nGH_TOKEN=from-agent\n");
-  try {
-    assert.equal(await githubToken({}, dir), "from-agent");
-    assert.equal(await githubToken({ GH_TOKEN: "  " }, dir), "from-agent");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("ignores the retired GITHUB_TOKEN name", async () => {
+  await withAgentDir("GITHUB_TOKEN=old\n", async (dir) => {
+    assert.equal(await githubToken(dir), undefined);
+  });
 });
 
-test("ignores the retired GITHUB_TOKEN name in both places", async () => {
-  const dir = await agentDirWith("GITHUB_TOKEN=old-agent\n");
-  try {
-    assert.equal(await githubToken({ GITHUB_TOKEN: "old-portal" }, dir), undefined);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("is undefined with no token and no agent .env", async () => {
-  const dir = await agentDirWith(undefined);
-  try {
-    assert.equal(await githubToken({}, dir), undefined);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("is undefined with no agent .env, or an empty value", async () => {
+  await withAgentDir(undefined, async (dir) => assert.equal(await githubToken(dir), undefined));
+  await withAgentDir("GH_TOKEN=\n", async (dir) => assert.equal(await githubToken(dir), undefined));
 });

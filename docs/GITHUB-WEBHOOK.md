@@ -133,8 +133,8 @@ names.
   internet-reachable by design and its payload starts an agent turn.
 - **`GH_TOKEN`** with `repo` scope, only if the repos are private. It is the
   install's one GitHub token, the same one the agent, cloud runs and `gh` use,
-  kept in `harness/agent/.env` (vault `AGENT__GH_TOKEN`); the portal reads it
-  from there on each lookup, or from its own environment if set there. It is
+  kept in `harness/agent/.env` (vault `AGENT__GH_TOKEN`). The portal reads it
+  from there on each lookup, and only from there, not from `portal/.env.local`. It is
   used for read-only lookups — a PR's head branch (the `issue_comment` path), a
   PR's mergeability and the open PRs against a branch (the conflict check), and
   what a repo is called now (renames). Without it a private repo's conflicts and
