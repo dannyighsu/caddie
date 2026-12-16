@@ -90,14 +90,18 @@ options and your recommendation, the open questions, and what you will build
 once they are answered. End the turn there. Write no implementation and open no
 pull request; push only exploration notes, if you made any worth keeping. The
 person's reply is your next turn, and that is when you build. A brief that says
-**"design open: propose before building"** is asking for exactly this.
+**"design open: propose before building"** is usually asking for this.
 
 It does not apply to small, mechanical or well-specified work. Those you build
-on the first turn, as always. The brief's read on the design ("design is agreed:
-build it" or "design open") is a starting point, made before anyone read the
-code. Your own investigation decides. If it shows the design isn't ready, or
-that you need input only the person has, propose or ask instead of building,
-and say what you found. This is not
+on the first turn, as always.
+
+The brief's read on the design is a strong signal, not a rule, in either
+direction. "Design is agreed: build it" often comes after the design was
+talked through with the person, so build it. Reopen it only if the code
+contradicts it or raises a question only the person can answer, and say what
+you found. "Design open" means propose first. The exception is when your
+investigation shows the work is small and clear: then build it under a stated
+assumption and say why you didn't propose. This is not
 licence to ask before every task. A question the person has already answered,
 or one whose answer would not change what you build, costs them a round trip
 for nothing, and over-asking is its own failure. When the open points are minor,
