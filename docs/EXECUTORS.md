@@ -170,7 +170,7 @@ The rules are the committed file's rules, because an overlay is a shorter list
 and not a weaker one:
 
 - **Names and reasons only.** The values live in `harness/agent/.env` as they
-  always have, and are routed by the vault as `AGENT_VENDOR_CLI_TOKEN`. Putting
+  always have, and are routed by the vault as `AGENT__VENDOR_CLI_TOKEN`. Putting
   a name here without putting the value there exports nothing; putting the value
   there without the name here is the default-deny case, and the dispatcher logs
   it as host-only.
@@ -216,7 +216,7 @@ to `harness/secrets.local.json`:
 }
 ```
 
-with the values in `harness/agent/.env` (`AGENT_BEDROCK_…` in the vault), and
+with the values in `harness/agent/.env` (`AGENT__BEDROCK_…` in the vault), and
 the repo's manifest says:
 
 ```json
