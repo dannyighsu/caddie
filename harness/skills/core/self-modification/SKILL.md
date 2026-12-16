@@ -51,7 +51,10 @@ It does **not** apply to:
 
 1. **Read before you brief, if you need to.** If you can't yet say precisely
    what has to change, mount the repo and read it — that part is inline, per
-   `repo-mount`. Quote what you found into the brief.
+   `repo-mount`. Quote what you found into the brief. If the design is still a
+   real open question, use your judgement: it is often better to talk it
+   through with the person first and open the session once the work is ready
+   to build, or as soon as they ask you to (capability 13 in `SYSTEM.md`).
 2. **Open a session** with `open_session` on the caddie repo. The `task` is the
    whole brief and the session has no memory of this conversation, so it has to
    stand alone:
