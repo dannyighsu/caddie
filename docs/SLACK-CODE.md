@@ -529,9 +529,14 @@ session say something *during* the turn — and only in its own channel:
   before. The update is recorded in the conversation as an `assistant` row
   marked `update`, rendered in later turns' history as a mid-turn update, and
   not counted as a reply.
-- **Rare.** The tool description and `CODING.md` § Mid-turn limit it to being
-  blocked, something unexpected, a decision taken, or a PR opened — not
-  progress. At most five per turn (a "turn" being one busy stretch, steers
+- **Rare.** The tool description and `CODING.md` § Mid-turn allow it for
+  four things: being blocked, something unexpected, a decision taken, or a PR
+  opened. The one routine exception is **the code being written, just before a
+  long wait** (suite, build, CI checks, a review subagent). That update goes out
+  once, foreground or background, pushed or not, so the person isn't waiting
+  through the test run to learn the work exists. The full rule is
+  `cloud-coding-session` § When the code is written. It is never a progress
+  log. At most five per turn (a "turn" being one busy stretch, steers
   included); past that it is refused.
 
 The tool is listed only for a run that is a code-channel session. It is in the

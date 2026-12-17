@@ -115,6 +115,44 @@ run here and why.
 the container restarted, you re-cloned, and what state the branch is in. Don't
 bury it, and don't pretend continuity you don't have.
 
+## When the code is written, say so before the long wait
+
+A turn's answer reaches the person only when the turn ends. So a turn spent on
+five minutes of coding and then eight minutes of tests takes thirteen minutes to
+come back, even though the work existed after five. The person could have been
+reading the diff during those eight minutes. That gap is why this rule exists.
+
+**As soon as the change is written, and before you start anything you expect
+to take more than a couple of minutes, call `post_update` once.** Those steps
+include the local test suite, a typecheck or build, e2e, a test run that needs
+`dev-env up`, the pull request's CI checks, or a review subagent. Post it
+whether you run the step in the foreground or the background, and whether you
+have pushed yet or not. Say:
+
+- **what you changed**, in a line;
+- **where it is**: the branch, or the pull request's full URL if there is one.
+  Push first when that is cheap, so they can open the diff while you wait. A
+  WIP commit is fine; the branch is going to be pushed anyway;
+- **what you are now waiting on, and roughly how long it will take**
+  (*"running the full suite, ~8 min"*).
+
+Then run it, read the result, act on it, and report the outcome in your final
+message as usual. That answer still says how the checks came out. The update
+tells the person the work exists. It doesn't replace the answer.
+
+- **Once, not a log.** Don't post when each step starts or finishes, or when
+  a test fails and you fix it. One more update is fine if, after a
+  *substantive* fix, you start a second long wait. Use judgement, and keep it
+  to a sentence.
+- **Skip it when the whole remaining wait is short.** If a minute or two will
+  finish the turn, the answer itself is the update.
+- **Only where the tool exists.** `post_update` is listed only for a session
+  in a Slack Code channel. Without it, carry on; there is nothing to post to.
+
+This is the "implementation is done and you are now waiting" case in
+`CODING.md` § Mid-turn. Of everything a mid-turn update is for, it is the one
+that should happen on most turns that run a real suite.
+
 ## Which branch is `<task-branch>`
 
 **Your run context tells you.** A `Session branch:` line in the run context is
@@ -192,13 +230,9 @@ wait for it in this turn and act on what it says** — poll it, read its output,
 and let what it found change what you do next. That is the whole reason to
 have started it.
 
-**Waiting for it is not a reason to stay silent.** Once the implementation is
-written and pushed and what is left is waiting — the suite, the pull request's
-checks, a review subagent — call `post_update` once, *before* you start
-waiting: what you changed, the branch or the pull request's full URL, and what
-you are now waiting on. Then wait, collect the result, and act on it as above.
-That one update is not a progress log (`CODING.md` § Mid-turn); it is how the
-person learns the work is done without sitting through the length of a CI run.
+**Waiting for it is not a reason to stay silent.** Before you start waiting,
+post the one update that § When the code is written, say so before the long
+wait describes. Then wait, collect the result, and act on it as above.
 
 **Never end a turn with "I'll report back when X finishes."** Nothing will wake
 you up. The suite's result is never read, the findings are never acted on, the
@@ -537,7 +571,7 @@ open and close it when that is done. If you are unsure, don't close:
   own ticket and move its status — `close_session`, which closes this session
   (above), and `post_update`, a rare mid-turn line in this session's own
   channel (blocked, something unexpected, a decision taken, the PR opened,
-  the implementation done while you wait on checks — never a progress log;
+  the change written and a long test run or checks about to start — never a progress log;
   `CODING.md` § Mid-turn). None can reach another ticket,
   session or channel.
 - Headless chromium only — no persistent profile, no logged-in browser
